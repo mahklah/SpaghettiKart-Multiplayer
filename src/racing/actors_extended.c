@@ -12,6 +12,7 @@
 #include "actors.h"
 #include "actors_extended.h"
 #include "audio/external.h"
+#include "racing/race_logic.h" // NetBroadcastThunder
 #include "update_objects.h"
 #include "effects.h"
 #include "sounds.h"
@@ -427,7 +428,11 @@ void update_actor_triple_shell(TripleShellParent* parent, s16 shellType) {
                 destroy_actor((struct Actor*) parent);
                 break;
             }
-            if ((gControllers[parent->playerId].buttonPressed & Z_TRIG) != 0) {
+            // Netplay: a replica of a remote puppet's triples must not react to
+            // this machine's input. The real shells fire on the owner's machine
+            // and the release travels back as a Use event.
+            if (!NetIsPuppetPlayer(parent->playerId) &&
+                (gControllers[parent->playerId].buttonPressed & Z_TRIG) != 0) {
                 /**
                  * Fires shell. Uses += 1.0f because this code is ran multiple times per frame.
                  * A bool would be turned on and off again resulting in no change
@@ -909,6 +914,9 @@ void use_thunder_item(Player* player) {
         // Play sound.
         func_800CAB4C(player - gPlayerOne);
     }
+    // Networked opponents aren't in this Player array; tell their machines to
+    // strike their own karts (no-op offline).
+    NetBroadcastThunder(player - gPlayerOne);
 
     for (index = 0; index < NUM_PLAYERS; index++) {
         otherPlayer = &gPlayers[index];
@@ -979,8 +987,15 @@ void check_player_use_item(void) {
     struct Controller* controller;
     struct Controller* loopController;
 
-    for (player = &gPlayers[0], loopController = &gControllers[0], target = &gControllers[4]; loopController != target;
-         player++, loopController++) {
+    // v17-era limit was 4 pads because vanilla's 1P/VS grid never makes more than
+    // four karts PLAYER_HUMAN. Client-server netplay does: the host drives every
+    // guest kart and a guest with 5+ karts on the grid lands on pid 4..7, whose pad
+    // (gControllers[pid], written by NetApplyRemotePads) nothing ever inspected -
+    // so such a guest could steer and accelerate but its Z press was simply never
+    // read, i.e. "items don't work". Iterating all 8 costs nothing offline: the
+    // PLAYER_HUMAN test below still rejects every CPU filler kart.
+    for (player = &gPlayers[0], loopController = &gControllers[0], target = &gControllers[NUM_PLAYERS];
+         loopController != target; player++, loopController++) {
         controller = loopController;
         if (prevent_item_use(player) == false) {
             if ((player->type & PLAYER_INVISIBLE_OR_BOMB) != 0) {

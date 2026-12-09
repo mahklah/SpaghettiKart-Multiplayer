@@ -15,6 +15,7 @@
 #include "render_player.h"
 #include "defines.h"
 #include "memory.h"
+#include "racing/race_logic.h" // NetCeremonyHolding
 
 #include "engine/Matrix.h"
 #include "engine/tracks/Track.h"
@@ -67,6 +68,17 @@ void func_80281D00(void) {
         func_80093A30(0); // Fill box for thunderbolt?
     }
     init_rdp();
+    // A net Grand Prix ceremony is unskippable: while the net layer owns the
+    // ending, this loop's own gate stays shut - whatever any engine writer
+    // put into gGotoMenu, and the black-frame counter is held at zero, so no
+    // number of stray open frames can add up and retire the ceremony. The
+    // net layer's own release (mCeremonyExiting) drops this guard and the
+    // gate below acts on gGotoMenu exactly as the vanilla single-player
+    // finale does.
+    if (NetCeremonyLoopPinned()) {
+        gGotoMenu = 0xFFFF;
+        D_80287554 = 0;
+    }
     if (gGotoMenu != 0xFFFF) {
         clear_framebuffer(0);
         if (D_80287554 >= 4) {

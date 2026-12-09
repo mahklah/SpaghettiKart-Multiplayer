@@ -1,0 +1,688 @@
+#include "NetOverlay.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cfloat>
+#include <cstdio>
+#include <cstring>
+
+#include <imgui.h>
+#include <libultraship/libultraship.h>
+#include <ship/Context.h>
+
+#include "engine/network/NetFeed.h"
+#include "engine/network/NetPuppet.h"
+#include "engine/network/NetSession.h"
+#include "port/Game.h" // gTrackRegistry, TrackInfo (map-by-map recap names)
+
+extern "C" {
+#include "defines.h" // PLAYER_EXISTS, NUM_PLAYERS
+#include "main.h"    // gPlayers, Player
+}
+
+namespace SK::Net {
+
+namespace {
+
+// One text row of the rank list.
+struct RankRow {
+    int16_t rank;
+    int pid;
+    bool human;
+    uint8_t character;
+    char name[kMaxNameLen];
+};
+
+// The overlay only makes sense while a race is live on this machine. A
+// spectator (client, race running elsewhere, no scene here) gets neither list
+// nor banners yet: its scene never built, so there is no field to rank.
+bool SessionRacesHere(NetSession& net) {
+    if (net.GetRole() == Role::Offline || net.IsSpectator()) {
+        return false;
+    }
+    // A GP intermission still shows the field: both machines sit on the finished
+    // race with the points panel until the next track loads underneath.
+    return net.RaceSceneLive();
+}
+
+// The human driver currently wearing this character, or nullptr when only a CPU
+// filler does. The grid roster survives the race scene, so the finale can still
+// say WHO won, not just which kart did.
+const char* DriverForChar(NetSession& net, uint8_t character) {
+    for (uint8_t s = 0; s < kMaxPlayers; s++) {
+        if (net.Slot(s).used && net.Slot(s).character == character) {
+            return net.Slot(s).name[0] ? net.Slot(s).name : "Player";
+        }
+    }
+    return nullptr;
+}
+
+// The HUD boxes scale with the WINDOW, not just the UI-scale setting (owner:
+// "same size no matter the window size"). win is 1.0 at 600 px of work height
+// and grows with the screen; every box is then drawn at fs px through the font
+// API, because ImGui's own text widgets render at the unscaled size and would
+// stop matching the layout. TextW/LineH/DrawScaledText are that pair.
+float WindowScale() {
+    return std::clamp(ImGui::GetMainViewport()->WorkSize.y / 600.0f, 1.0f, 3.0f);
+}
+
+float TextW(ImFont* font, float fs, const char* s) {
+    return font != nullptr ? font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s).x : ImGui::CalcTextSize(s).x;
+}
+
+float LineH(ImFont* font, float fs) {
+    if (font != nullptr && font->FontSize > 0.0f) {
+        return (font->Ascent + font->Descent) * (fs / font->FontSize);
+    }
+    return ImGui::GetTextLineHeight();
+}
+
+// One line at the panel's scaled size, at the window cursor (the caller
+// advances the cursor itself with a Dummy of LineH size).
+void DrawScaledText(ImDrawList* dl, ImFont* font, float fs, const char* s, const ImVec4& color) {
+    dl->AddText(font, fs, ImGui::GetCursorScreenPos(), ImGui::GetColorU32(color), s);
+}
+
+// A character's identity color (Mario red, Luigi green, ...) as used by every
+// board that names a character. kCharacterColors is the single source.
+ImVec4 CharacterColor(uint8_t character) {
+    const uint8_t* rgb = kCharacterColors[character < kNumCharacters ? character : 0];
+    return ImVec4(rgb[0] / 255.0f, rgb[1] / 255.0f, rgb[2] / 255.0f, 1.0f);
+}
+
+// Grand Prix finale. The race scene can only be left through the engine's quit-
+// to-menu transition, so after the last race both machines land on the title
+// menu with their session still up - and the settings-window scoreboard nobody
+// has open is the only thing standing between them and a bare title screen.
+// So the final standings are drawn here instead: centred, gold-bordered, on the
+// foreground list (it sits on top of the vanilla menus), for as long as the
+// session lives. Leave clears it; a new Grand Prix replaces it.
+// Track hash -> display name, resolved through the local registry the same way
+// the puppet layer resolves a race's track. Falls back to "map N" when a hash
+// has no local entry (a map that machine has not installed).
+const char* MapNameForHash(uint32_t hash, uint8_t race, char* fallback, size_t fallbackSize) {
+    for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
+        if (info != nullptr && Fnv1a(info->ResourceName.c_str()) == hash) {
+            return info->Name.empty() ? info->ResourceName.c_str() : info->Name.c_str();
+        }
+    }
+    snprintf(fallback, fallbackSize, "map %d", (int) race + 1);
+    return fallback;
+}
+
+uint64_t SteadyMs(); // defined below with the other layout helpers
+
+// "The host left" banner. Drawn from the session's disconnect notice (which
+// survives Leave(), unlike the status line) so the player who was kicked into a
+// dead session always learns WHY, wherever they are standing: on the menu, in
+// the multiplayer window's place, regardless of the overlay toggle.
+void DrawDisconnectNotice(NetSession& net) {
+    static constexpr uint64_t kNoticeMs = 8000;
+    const uint64_t born = net.DisconnectNoticeMs();
+    if (born == 0 || SteadyMs() - born > kNoticeMs) {
+        return;
+    }
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize() * WindowScale();
+    const char* text = net.DisconnectNotice();
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const ImVec2 ts(TextW(font, fs, text), LineH(font, fs));
+    const float padX = 14.0f * WindowScale();
+    const float padY = 8.0f * WindowScale();
+    const ImVec2 top(vp.x + (vs.x - ts.x) * 0.5f - padX, vp.y + vs.y * 0.30f);
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const ImVec2 bot(top.x + ts.x + 2.0f * padX, top.y + ts.y + 2.0f * padY);
+    fg->AddRectFilled(top, bot, ImGui::GetColorU32(ImVec4(0.10f, 0.05f, 0.06f, 0.92f)), 6.0f * WindowScale());
+    fg->AddRect(top, bot, ImGui::GetColorU32(ImVec4(0.95f, 0.35f, 0.30f, 0.95f)), 6.0f * WindowScale(), 0,
+                2.0f * WindowScale());
+    fg->AddText(font, fs, ImVec2(top.x + padX, top.y + padY), ImGui::GetColorU32(ImVec4(1.0f, 0.80f, 0.78f, 1.0f)),
+                text);
+}
+
+void DrawGrandPrixFinale(NetSession& net) {
+    static bool sDismissed = false;
+    if (net.GetRole() == Role::Offline) {
+        sDismissed = false;
+        return;
+    }
+    if (net.GpActive()) {
+        sDismissed = false; // a new Grand Prix is running: the next finale shows again
+        return;             // mid-GP: the points panel lives in the race box instead
+    }
+    uint8_t order[kNumCharacters];
+    const uint8_t n = net.GpStandings(order);
+    if (n == 0) {
+        return; // no Grand Prix has concluded on this session
+    }
+    // Shelf life: the finale is the GP's history, and a race started AFTER the
+    // GP closes that chapter (owner report: the old scoreboard "did not reset"
+    // into a fresh Versus). StartSeq counts every armed race identically on
+    // both machines, so this cuts over at the same race for both screens.
+    if (net.GpEndStartSeq() != 0 && net.StartSeq() > net.GpEndStartSeq()) {
+        return;
+    }
+
+    // Eligibility from the LOCAL engine state only. Every earlier version keyed
+    // off session bookkeeping (mState == Racing, the puppet layer's ceremony
+    // flag) and the host's board kept losing to a flag whose lifecycle that
+    // exit path owns; whether this machine is standing on a menu is a fact the
+    // game state already knows, identically on both rigs.
+    const bool inScene = gGamestate == RACING || gGamestate == ENDING || gGamestate == CREDITS_SEQUENCE;
+    if (inScene || sDismissed) {
+        return;
+    }
+
+    // Owner request: a LONG PRESS of any button hides the board (hint below the
+    // table). A tap can never do it, so the mashing that ends a race - which
+    // ate two earlier builds' boards on the host - cannot dismiss the summary.
+    // Held buttons, not pressed edges; ~1.2 s.
+    static uint32_t sHoldFrames = 0;
+    static constexpr uint32_t kHoldFramesToDismiss = 72;
+    uint16_t anyHeld = 0;
+    for (int i = 0; i < NUM_PLAYERS; i++) {
+        anyHeld |= gControllers[i].button;
+    }
+    if (anyHeld != 0 || ImGui::IsMouseDown(0)) {
+        if (++sHoldFrames >= kHoldFramesToDismiss) {
+            sDismissed = true;
+            sHoldFrames = 0;
+            return;
+        }
+    } else {
+        sHoldFrames = 0;
+    }
+
+    // Change-only diagnostic, emitted whenever a concluded GP exists so a
+    // reject reason stays visible (host LAN: "board never appears").
+    struct FinaleGates {
+        int gamestate;
+        bool dismissed;
+        uint8_t standings;
+    };
+    static FinaleGates lastGates = { -1, false, 0xFF };
+    const FinaleGates gates{ (int) gGamestate, sDismissed, n };
+    if (gates.gamestate != lastGates.gamestate || gates.dismissed != lastGates.dismissed ||
+        gates.standings != lastGates.standings) {
+        printf("[net] finale: gamestate=%d dismissed=%d standings=%d role=%d\n", gates.gamestate,
+               (int) gates.dismissed, (int) gates.standings, (int) net.GetRole());
+        fflush(stdout);
+        lastGates = gates;
+    }
+
+    ImFont* font = ImGui::GetFont();
+    const float win = WindowScale();
+    const float fs = ImGui::GetFontSize() * win * 0.85f; // a wider table, so a smaller face
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
+    const float lineH = LineH(font, fs) + ImGui::GetStyle().ItemSpacing.y;
+
+    char lines[3 + kNumCharacters + kMaxGpTracks * (2 + 5)][128];
+    int count = 0;
+    snprintf(lines[count], sizeof(lines[0]), "GRAND PRIX - final standings (%d races)", (int) net.GpNumRaces());
+    float widest = TextW(font, fs, lines[count]);
+    count++;
+    for (uint8_t i = 0; i < n; i++) {
+        const uint8_t c = order[i];
+        const char* driver = DriverForChar(net, c);
+        snprintf(lines[count], sizeof(lines[0]), "%d. %-8s %-14s %3u pts", (int) i + 1, kCharacterNames[c],
+                 driver != nullptr ? driver : "CPU", (unsigned) net.GpPointsByChar(c));
+        widest = std::max(widest, TextW(font, fs, lines[count]));
+        count++;
+    }
+
+    // Map-by-map recap: who scored where on each course, with the crossing time
+    // of the karts that actually crossed (a kart the closing timer placed shows
+    // dashes). Only the point-paying places get rows; the tail collapses so an
+    // 8-kart grid on 8 tracks still fits a screen.
+    const uint8_t races = std::min<uint8_t>(net.GpRacesPlayed(), net.GpNumRaces());
+    for (uint8_t r = 0; r < races; r++) {
+        lines[count][0] = 0;
+        count++; // spacer
+        char fallback[24];
+        const char* mapName = MapNameForHash(net.GpTrackHash(r), r, fallback, sizeof(fallback));
+        snprintf(lines[count], sizeof(lines[0]), "Map %d - %s", (int) r + 1, mapName);
+        widest = std::max(widest, TextW(font, fs, lines[count]));
+        count++;
+
+        // This race's participants, sorted by the place the host stamped.
+        uint8_t chars[kNumCharacters];
+        uint8_t places[kNumCharacters];
+        uint8_t m = 0;
+        for (uint8_t i = 0; i < n; i++) {
+            const uint8_t place = net.GpRacePlaceOfChar(r, order[i]);
+            if (place == kNoSlot) {
+                continue; // not on this grid (joined late, or a spare character)
+            }
+            uint8_t at = m++;
+            while (at > 0 && places[at - 1] > place) {
+                places[at] = places[at - 1];
+                chars[at] = chars[at - 1];
+                at--;
+            }
+            places[at] = place;
+            chars[at] = order[i];
+        }
+        uint8_t shown = 0;
+        while (shown < m && shown < 4) { // places 1-4 are the ones that score
+            const uint8_t c = chars[shown];
+            const uint32_t timeCs = net.GpRaceTimeCs(r, c);
+            char timeStr[16];
+            if (timeCs != 0) {
+                GpFormatTime(timeCs, timeStr, sizeof(timeStr));
+            } else {
+                snprintf(timeStr, sizeof(timeStr), "--:--.--"); // placed by the closing timer
+            }
+            const char* driver = DriverForChar(net, c);
+            snprintf(lines[count], sizeof(lines[0]), "  %d. %-8s %-14s %9s  +%u", (int) places[shown] + 1,
+                     kCharacterNames[c], driver != nullptr ? driver : "CPU", timeStr,
+                     (unsigned) net.GpPointsForPlace(places[shown]));
+            widest = std::max(widest, TextW(font, fs, lines[count]));
+            count++;
+            shown++;
+        }
+        if (shown < m) {
+            snprintf(lines[count], sizeof(lines[0]), "  5+. %s", "rest of the grid (no points)");
+            widest = std::max(widest, TextW(font, fs, lines[count]));
+            count++;
+        }
+    }
+
+    snprintf(lines[count], sizeof(lines[0]),
+             "HOLD any button to hide - Settings > Multiplayer: new Grand Prix, or Leave");
+    widest = std::max(widest, TextW(font, fs, lines[count]));
+    count++;
+
+    const float px = 22.0f * scale;
+    const float py = 16.0f * scale;
+    const float blockW = widest + 2.0f * px;
+    const float blockH = (float) count * lineH + 2.0f * py;
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.12f);
+
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    fg->AddRectFilled(top, ImVec2(top.x + blockW, top.y + blockH),
+                      ImGui::GetColorU32(ImVec4(0.03f, 0.03f, 0.05f, 0.92f)), 10.0f * scale);
+    fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.55f)),
+                10.0f * scale, 0, 1.5f * scale);
+    float y = top.y + py;
+    for (int i = 0; i < count; i++) {
+        ImU32 col;
+        if (i == 0) {
+            col = ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)); // heading
+        } else if (i >= 1 && i <= (int) n) {
+            col = ImGui::GetColorU32(CharacterColor(order[i - 1])); // standings: identity colors
+        } else if (lines[i][0] == 0) {
+            col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.0f)); // spacer
+        } else if (lines[i][0] == 'M' && lines[i][1] == 'a' && lines[i][2] == 'p') {
+            col = ImGui::GetColorU32(ImVec4(0.60f, 0.85f, 1.0f, 1.0f)); // map header
+        } else if (i == count - 1) {
+            col = ImGui::GetColorU32(ImVec4(0.62f, 0.64f, 0.70f, 1.0f)); // the hint
+        } else if (lines[i][0] == ' ' && lines[i][1] == ' ') {
+            // A per-map place row "  N. <name> ...": built as "  %d. %-8s" with
+            // single-digit places, so the (left-justified, %-8s) name always
+            // starts at offset 5. Match it against the name table for the color.
+            col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            for (uint8_t c = 0; c < kNumCharacters; c++) {
+                if (strncmp(lines[i] + 5, kCharacterNames[c], strlen(kCharacterNames[c])) == 0) {
+                    col = ImGui::GetColorU32(CharacterColor(c));
+                    break;
+                }
+            }
+        } else {
+            col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        fg->AddText(font, fs, ImVec2(top.x + px, y), col, lines[i]);
+        y += lineH;
+    }
+}
+
+// Championship totals, one row per CHARACTER, drawn inside the top-left box:
+// "Luigi 14" means the kart's points, whoever is driving it right now. All text
+// in the panel is drawn through the font API at fs, so width measurement has to
+// use the same pair (see WindowScale).
+float ChampionshipWidth(NetSession& net, const uint8_t (&order)[kNumCharacters], uint8_t n, ImFont* font, float fs) {
+    if (n == 0) {
+        return 0.0f;
+    }
+    char head[48];
+    snprintf(head, sizeof(head), "Points  race %d/%d", (int) net.GpRaceIndex() + 1, (int) net.GpNumRaces());
+    float w = TextW(font, fs, head);
+    for (uint8_t i = 0; i < n; i++) {
+        char line[40];
+        snprintf(line, sizeof(line), "%d. %-8s %u", (int) i + 1, kCharacterNames[order[i]],
+                 (unsigned) net.GpPointsByChar(order[i]));
+        w = std::max(w, TextW(font, fs, line));
+    }
+    return w;
+}
+
+void DrawChampionshipRows(NetSession& net, const uint8_t (&order)[kNumCharacters], uint8_t n, ImFont* font, float fs) {
+    if (n == 0) {
+        return;
+    }
+    ImGui::Separator();
+    const float lineH = LineH(font, fs);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    char head[48];
+    snprintf(head, sizeof(head), "Points  race %d/%d", (int) net.GpRaceIndex() + 1, (int) net.GpNumRaces());
+    DrawScaledText(dl, font, fs, head, ImVec4(0.80f, 0.86f, 0.72f, 1.0f));
+    ImGui::Dummy(ImVec2(0.0f, lineH));
+    for (uint8_t i = 0; i < n; i++) {
+        const uint8_t c = order[i];
+        char line[40];
+        snprintf(line, sizeof(line), "%d. %-8s %u", (int) i + 1, kCharacterNames[c],
+                 (unsigned) net.GpPointsByChar(c));
+        DrawScaledText(dl, font, fs, line, CharacterColor(c));
+        ImGui::Dummy(ImVec2(0.0f, lineH));
+    }
+}
+
+// Karts that have already crossed the line go at the bottom of the left box:
+// place, character, race time and the points that place is worth. Arrival order IS
+// the finishing order, so those rows are final the moment they appear - the
+// closing timer only decides the places of the karts still out there. Times ride
+// in on GpFinish packets from the host's race clock, so both screens print the
+// same numbers. Width first, because the panel is sized before it is begun.
+float FinishBoardWidth(NetSession& net, float scale, float colGap, ImFont* font, float fs) {
+    const uint8_t n = net.GpFinishCount();
+    if (n == 0) {
+        return 0.0f;
+    }
+    float w = TextW(font, fs, "Finished");
+    for (uint8_t i = 0; i < n; i++) {
+        char t[16];
+        GpFormatTime(net.GpFinishTimeCs(i), t, sizeof(t));
+        const float row = 22.0f * scale + TextW(font, fs, kCharacterNames[net.GpFinishChar(i)]) + colGap +
+                          TextW(font, fs, t) + colGap + TextW(font, fs, "+00 pts");
+        w = std::max(w, row);
+    }
+    return w;
+}
+
+// Draws those rows inside an already-open window. Each line is built with
+// snprintf rather than ImGui::Text's formatter so the column padding is plain C.
+void DrawFinishRows(NetSession& net, ImFont* font, float fs) {
+    const uint8_t n = net.GpFinishCount();
+    if (n == 0) {
+        return;
+    }
+    ImGui::Separator();
+    const float lineH = LineH(font, fs);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    char head[24];
+    snprintf(head, sizeof(head), "Finished %d", (int) n);
+    DrawScaledText(dl, font, fs, head, ImVec4(0.78f, 0.80f, 0.86f, 1.0f));
+    ImGui::Dummy(ImVec2(0.0f, lineH));
+    for (uint8_t i = 0; i < n; i++) {
+        const uint8_t c = net.GpFinishChar(i);
+        char t[16];
+        GpFormatTime(net.GpFinishTimeCs(i), t, sizeof(t));
+        char line[64];
+        snprintf(line, sizeof(line), "%d. %-8s %8s  +%u", (int) i + 1,
+                 c < kNumCharacters ? kCharacterNames[c] : "?", t, (unsigned) net.GpPointsForPlace(i));
+        DrawScaledText(dl, font, fs, line, CharacterColor(c));
+        ImGui::Dummy(ImVec2(0.0f, lineH));
+    }
+}
+
+// Big finish-line countdown, dead centre and larger than the rest of the HUD, so
+// a driver with their eyes on the track still sees how long is left to improve.
+// Drawn on the foreground list: it is session state, not part of the race scene.
+float DrawFinishCountdown(NetSession& net, float scale, float y) {
+    const uint32_t ms = net.GpCloseRemainingMs();
+    const int secs = (int) ((ms + 999) / 1000);
+    char text[48];
+    snprintf(text, sizeof(text), "FINISH LINE CLOSES IN %d", secs);
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize() * 1.6f * WindowScale();
+    const ImVec2 sz(TextW(font, size, text), LineH(font, size));
+    const float cx = ImGui::GetMainViewport()->WorkPos.x + ImGui::GetMainViewport()->WorkSize.x * 0.5f;
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const bool urgent = secs <= 10;
+    const ImU32 col = ImGui::GetColorU32(urgent ? ImVec4(1.0f, 0.35f, 0.25f, 1.0f) : ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+    const float x = cx - sz.x * 0.5f;
+    fg->AddRectFilled(ImVec2(x - 12.0f * scale, y - 6.0f * scale), ImVec2(x + sz.x + 12.0f * scale, y + sz.y + 6.0f * scale),
+                      ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.55f)), 6.0f * scale);
+    fg->AddText(nullptr, size, ImVec2(x, y), col, text);
+    return sz.y + 12.0f * scale;
+}
+
+void CollectRows(NetSession& net, RankRow (&rows)[kMaxPlayers], int& outCount) {
+    outCount = 0;
+    const uint8_t localSlot = net.LocalSlot();
+    const uint32_t puppetMask = NetPuppet::Instance().PuppetMask();
+    for (int pid = 0; pid < NUM_PLAYERS; pid++) {
+        const Player& pl = gPlayers[pid];
+        if (!(pl.type & PLAYER_EXISTS)) {
+            continue;
+        }
+        const bool puppet = (puppetMask >> pid) & 1u;
+        const bool humanHere = pid == 0; // this machine's driver is always playerId 0
+        RankRow& row = rows[outCount++];
+        // v11: currentRank is already host-authoritative on a client
+        // (NetPuppet::ApplyHostRanks overwrites the engine's local sort with the
+        // rank byte that rides in on the State packets), and is the host's own
+        // live value on the host. Both machines therefore list the same field
+        // in the same order, and the vanilla 1st/2nd HUD badge agrees too.
+        row.rank = pl.currentRank;
+        row.pid = pid;
+        row.character = (uint8_t) (pl.characterId & (kNumCharacters - 1));
+        // Puppethood is about WHO REPLICATES the kart, not who owns the row: a
+        // guest also puppet-drives the host's AI filler karts, so inferring
+        // "human" from that made every filler read "Player" on a join while the
+        // host (which drives its own fillers) correctly read "CPU". Ownership
+        // comes from the roster: a row is human only if a player holds its slot.
+        const uint8_t slot = humanHere ? localSlot : (uint8_t) (pid <= localSlot ? pid - 1 : pid);
+        const char* nm = net.Slot(slot).name;
+        if ((puppet || humanHere) && net.Slot(slot).used && nm != nullptr && nm[0] != 0) {
+            row.human = true;
+            strncpy(row.name, nm, kMaxNameLen - 1);
+            row.name[kMaxNameLen - 1] = 0;
+        } else {
+            row.human = false;
+            row.name[0] = 0;
+        }
+    }
+    std::sort(rows, rows + outCount, [](const RankRow& a, const RankRow& b) { return a.rank < b.rank; });
+}
+
+uint64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
+
+void NetOverlayWindow::Draw() {
+    NetSession& net = NetSession::Instance();
+
+    // The finale is a GAME event, not an HUD preference: it must show even when
+    // the player has toggled the netplay overlay (gMultiplayer.Overlay) off. A
+    // host that runs the race with the HUD hidden would otherwise never get its
+    // final standings - the one thing this board exists for. Draws nothing
+    // unless a net Grand Prix has actually concluded and this machine is on a
+    // menu (it gates itself), so leaving it un-gated costs nothing.
+    // A lost host is a game event too: the player needs to know even with the
+    // netplay HUD off, and especially because the session (and with it the
+    // multiplayer window's status line) is already gone by the time this fires.
+    DrawDisconnectNotice(net);
+
+    if (!SessionRacesHere(net)) {
+        DrawGrandPrixFinale(net);
+    }
+
+    if (!IsVisible()) {
+        return;
+    }
+    NetFeed::Instance().Prune();
+
+    if (!SessionRacesHere(net)) {
+        SyncVisibilityConsoleVariable();
+        return;
+    }
+
+    RankRow rows[kMaxPlayers];
+    int rowCount = 0;
+    CollectRows(net, rows, rowCount);
+
+    // The HUD scales with the WINDOW (see WindowScale) - on top of the UI-scale
+    // setting baked into the font - and its text is drawn through the font API at
+    // fs so it grows with the layout instead of staying at the widget size.
+    ImFont* font = ImGui::GetFont();
+    const float win = WindowScale();
+    const float fs = ImGui::GetFontSize() * win;
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
+    const float lineH = LineH(font, fs);
+    const float rowH = lineH * 1.85f;
+    const float badge = rowH * 1.1f;
+    const float pad = 10.0f * scale;
+    const float colGap = 12.0f * scale;
+    const float rowGap = 4.0f * scale;
+    const float blockH = lineH + ImGui::GetStyle().ItemSpacing.y;
+
+    int humans = 0;
+    for (int i = 0; i < rowCount; i++) {
+        humans += rows[i].human ? 1 : 0;
+    }
+
+    // Column widths from the widest strings actually in use.
+    float charColW = 0.0f;
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        charColW = std::max(charColW, TextW(font, fs, kCharacterNames[c]));
+    }
+    float nameColW = TextW(font, fs, "CPU");
+    for (int i = 0; i < rowCount; i++) {
+        if (rows[i].human) {
+            nameColW = std::max(nameColW, TextW(font, fs, rows[i].name));
+        }
+    }
+    char header[32];
+    snprintf(header, sizeof(header), "Players %d/%d", humans, (int) kMaxPlayers);
+    const float headerW = TextW(font, fs, header);
+
+    // Two extra blocks share this box: the running championship (points per
+    // character) and, below it, the karts that have already crossed the line.
+    // Both live ONLY while a Grand Prix is actually running (net.GpActive()).
+    // After GpOver the scoreboard data - mGpTracks, mGpPoints, mGpFinishers -
+    // deliberately survives so the finale can print its map-by-map recap, so
+    // counting races (GpNumRaces != 0) says nothing about whether one is live;
+    // the old gate leaked the last GP's points and finish board into the very
+    // next net Versus race on the same session (owner report: "not resetting
+    // after finishing a GP then starting a new versus").
+    // gMultiplayer.GpRevealPoints also lets a host hide all live scoring and
+    // hold the numbers for the finale; the finale board itself is never gated.
+    const bool gpLive = net.GpActive();
+    const bool showPoints = gpLive && CVarGetInteger("gMultiplayer.GpRevealPoints", 1) != 0;
+
+    const uint8_t finished = showPoints ? net.GpFinishCount() : 0;
+    const float finishW = FinishBoardWidth(net, scale, colGap, font, fs);
+    const float finishH =
+        finished ? blockH * 2.0f + rowGap + (float) finished * (lineH + ImGui::GetStyle().ItemSpacing.y) : 0.0f;
+
+    uint8_t champOrder[kNumCharacters];
+    const uint8_t champN = showPoints ? net.GpStandings(champOrder) : 0;
+    const float champW = ChampionshipWidth(net, champOrder, champN, font, fs);
+    const float champH =
+        champN ? blockH * 2.0f + rowGap + (float) champN * (lineH + ImGui::GetStyle().ItemSpacing.y) : 0.0f;
+
+    const float panelW = std::max(
+        std::max(badge + colGap + charColW + colGap + nameColW, std::max(finishW, champW)) + 2.0f * pad,
+        headerW + 2.0f * pad + ImGui::GetStyle().WindowPadding.x * 2.0f);
+    const float panelH = blockH + 6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) + finishH + champH +
+                         2.0f * pad;
+
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 16.0f * scale,
+                                   ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale));
+    ImGui::SetNextWindowSize(ImVec2(panelW, panelH));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(colGap, 4.0f * scale));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.82f));
+    if (ImGui::Begin("##NetRankList", nullptr, flags)) {
+        const float left = ImGui::GetCursorScreenPos().x;
+        DrawScaledText(ImGui::GetWindowDrawList(), font, fs, header, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        ImGui::Dummy(ImVec2(0.0f, lineH));
+        for (int i = 0; i < rowCount; i++) {
+            const RankRow& row = rows[i];
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+            // Row band for this machine's own kart so you can find yourself.
+            if (row.pid == 0) {
+                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + panelW - 2.0f * pad, rowMin.y + rowH),
+                                  ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.16f)), 4.0f * scale);
+            }
+
+            // Rank badge: filled rounded square, number centred inside.
+            const bool leading = row.rank == 0;
+            const ImU32 badgeBg = ImGui::GetColorU32(leading ? ImVec4(1.0f, 0.78f, 0.15f, 1.0f)
+                                                             : ImVec4(0.22f, 0.24f, 0.32f, 1.0f));
+            const ImU32 badgeFg =
+                ImGui::GetColorU32(leading ? ImVec4(0.08f, 0.06f, 0.0f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            const ImVec2 badgeMin = rowMin;
+            const ImVec2 badgeMax = ImVec2(rowMin.x + badge, rowMin.y + rowH);
+            dl->AddRectFilled(badgeMin, badgeMax, badgeBg, 4.0f * scale);
+            char rankText[8];
+            snprintf(rankText, sizeof(rankText), "%d", (int) row.rank + 1);
+            const ImVec2 rankSize(TextW(font, fs, rankText), lineH);
+            dl->AddText(font, fs, ImVec2(badgeMin.x + (badge - rankSize.x) * 0.5f, badgeMin.y + (rowH - rankSize.y) * 0.5f),
+                        badgeFg, rankText);
+
+            // Column 2: character, in its identity color (Mario red, Luigi
+            // green, ...). Column 3: the human's name, or "CPU".
+            const ImU32 charCol = ImGui::GetColorU32(CharacterColor(row.character));
+            const float charX = left + badge + colGap;
+            const ImU32 nameCol = ImGui::GetColorU32(row.human ? ImVec4(0.72f, 0.92f, 1.0f, 1.0f)
+                                                               : ImVec4(0.55f, 0.56f, 0.60f, 1.0f));
+            const float nameX = charX + charColW + colGap;
+            const float textY = rowMin.y + (rowH - lineH) * 0.5f;
+            dl->AddText(font, fs, ImVec2(charX, textY), charCol, kCharacterNames[row.character]);
+            dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
+
+            // Advance the cursor a full row; all content was absolute-drawn.
+            ImGui::Dummy(ImVec2(panelW - 2.0f * pad, rowH));
+        }
+        DrawChampionshipRows(net, champOrder, champN, font, fs);
+        DrawFinishRows(net, font, fs);
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+
+    // Finish-line countdown for everyone still racing, big and centred.
+    if (net.GpClosing()) {
+        DrawFinishCountdown(net, scale, ImGui::GetMainViewport()->WorkPos.y + 96.0f * scale);
+    }
+
+    // ---- top-center: join/leave banners ----
+    const auto& lines = NetFeed::Instance().Lines();
+    if (!lines.empty()) {
+        const float cx = ImGui::GetMainViewport()->WorkPos.x + ImGui::GetMainViewport()->WorkSize.x * 0.5f;
+        float y = ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale;
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        const uint64_t now = SteadyMs();
+        for (const FeedLine& line : lines) {
+            const uint64_t age = now - line.bornMs;
+            const uint64_t life = NetFeed::LineLifetimeMs();
+            // Hold full alpha, then fade over the last quarter of the lifetime.
+            const float fade = age > life * 3 / 4 ? 1.0f - (float) (age - life * 3 / 4) / (float) (life / 4) : 1.0f;
+            const ImVec2 size = ImGui::CalcTextSize(line.text.c_str());
+            const ImVec2 pos(cx - size.x * 0.5f, y);
+            const float px = 14.0f * scale;
+            const float py = 7.0f * scale;
+            fg->AddRectFilled(ImVec2(pos.x - px, pos.y - py), ImVec2(pos.x + size.x + px, pos.y + size.y + py),
+                              ImGui::GetColorU32(ImVec4(0.02f, 0.02f, 0.04f, 0.78f * fade)), 6.0f * scale);
+            fg->AddText(pos, ImGui::GetColorU32(ImVec4(1.0f, 0.92f, 0.55f, fade)), line.text.c_str());
+            y += size.y + py * 2.0f + 8.0f * scale;
+        }
+    }
+
+    SyncVisibilityConsoleVariable();
+}
+
+} // namespace SK::Net

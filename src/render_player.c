@@ -22,6 +22,7 @@
 #include <assets/models/common_data.h>
 #include "racing/skybox_and_splitscreen.h"
 #include "spawn_players.h"
+#include "racing/race_logic.h" // NetAuthoritativeSimPlayer (host must run off-screen physics)
 #include <assets/textures/karts/mario_kart.h>
 #include <assets/textures/karts/luigi_kart.h>
 #include <assets/textures/karts/peach_kart.h>
@@ -195,7 +196,18 @@ void init_render_player(Player* player, Camera* camera, s8 playerId, s8 screenId
     if ((player->type & PLAYER_EXISTS) == PLAYER_EXISTS) {
         func_8001F9E4(player, camera, screenId);
         temp_v0 = UNK_002_UNKNOWN_0x2 << (screenId << 2);
-        if (temp_v0 == (player->unk_002 & temp_v0)) {
+        // Netplay client-server (full host authority): a kart the HOST simulates for
+        // everyone's benefit must run its per-frame steering/physics (func_8002934C)
+        // EVERY frame, not only while it is inside this screen's camera cone. That
+        // cull gate is a render optimisation vanilla can afford because no other
+        // machine depends on its karts; an authoritative host cannot - every guest
+        // draws the host's pose, so a kart that leaves the HOST's view would freeze
+        // for everyone (observed: "line up both karts, run, then the guest is not
+        // seen on the host after a short while"). Render-enqueue below stays gated
+        // unchanged, so an off-screen kart still is NOT drawn - only its physics
+        // runs unconditionally. Offline/classic: NetAuthoritativeSimPlayer is 0, so
+        // the condition is exactly the original cull test and nothing changes.
+        if ((temp_v0 == (player->unk_002 & temp_v0)) || NetAuthoritativeSimPlayer(playerId)) {
             if (!(player->type & PLAYER_START_SEQUENCE)) {
                 func_8002934C(player, camera, screenId, playerId);
             } else {

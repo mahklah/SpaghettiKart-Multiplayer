@@ -1,0 +1,1080 @@
+#pragma once
+
+// Wire format for SpaghettiKart LAN multiplayer.
+//
+// Every frame on the wire is:  'S' 'K' <u8 type> <u16 length LE> <payload>
+//
+// Payloads are serialized explicitly (never memcpy'd structs) and everything
+// numeric crosses the wire as little-endian integers or 16.16 fixed point, so
+// floats are never reinterpreted across platforms and struct padding can never
+// leak into a packet.
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+// ultra64.h (pulled in by every game header) #defines u8/u16/u32, which would
+// mangle the stream methods below. Push them aside for this header's body.
+#pragma push_macro("u8")
+#pragma push_macro("u16")
+#pragma push_macro("u32")
+#undef u8
+#undef u16
+#undef u32
+
+namespace SK::Net {
+
+constexpr uint16_t kDefaultPort = 23516;
+constexpr uint8_t kProtocolVersion = 22; // v22: Bye packet (voluntary exit: reason + instant slot release)
+constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
+constexpr uint8_t kNumCharacters = 8; // Mario..Bowser, one per player max
+constexpr size_t kMaxNameLen = 16; // includes null terminator
+
+// Display names in engine order (gCharacterSelections indices): the single
+// source for the lobby combo, the takeover list and the race overlay.
+inline constexpr const char* kCharacterNames[kNumCharacters] = { "Mario", "Luigi", "Yoshi",      "Toad",
+                                                                 "D.k.", "Wario", "Peach",      "Bowser" };
+// Identity colors (0-255 RGB) for the same order - the "Mario is red, Luigi is
+// green" mapping the overlay paints names and score rows with. There is no
+// engine-side table to read (the colors live inside per-character kart
+// palettes), so this is the one source. Tuned for a dark panel background:
+// bright enough for the darker identities (D.k.'s brown), no two alike at a
+// glance (Yoshi sits clearly lighter than Luigi, Wario clearly purer than
+// D.k.'s yellow-browns).
+inline constexpr uint8_t kCharacterColors[kNumCharacters][3] = {
+    { 242, 71, 64 },  // Mario - red
+    { 77, 217, 107 }, // Luigi - green
+    { 154, 237, 96 }, // Yoshi - yellow-green
+    { 107, 158, 255 },// Toad - blue
+    { 199, 133, 71 }, // D.k. - brown
+    { 250, 217, 71 }, // Wario - yellow
+    { 255, 173, 209 },// Peach - pink
+    { 255, 158, 46 }, // Bowser - orange
+};
+constexpr uint8_t kNoSlot = 0xFF;
+constexpr uint8_t kNoRank = 0xFF; // StatePayload.rank when the host has no stamp yet
+
+// Dense ranking from per-kart sort keys (kKeyAbsent = kart not on this field;
+// ties break on lower index). The HOST keys by race progress, a CLIENT keys by
+// the host's stamps with unstamped karts sunk below every stamped one - both
+// produce a permutation of 0..n-1 into outRanks, never two karts in one place.
+constexpr int kKeyAbsent = 1 << 30;
+// KartBump (Phase C): "fire for pair (a,b) at tick T unless already fired for that
+// pair this window" - both machines judge a contact on their own poses and each
+// reports it, so without this the owner applies two visuals and two sounds for one
+// impact. The window swallows the machines' different tick counters (they can see
+// the same contact a few frames apart) and expires fast enough that a second real
+// bump seconds later is never swallowed.
+//
+// ponytail: a pure time window is a heuristic, not a contact identity - a pair
+// that grinds together for longer than the window re-fires. Accepted: the cost of
+// a duplicate visual is one animation on one kart, and the alternative (tracking
+// contact begin/end state across the wire) is a state machine for a cosmetic.
+constexpr int32_t kBumpWindowTicks = 30;
+// Caller owns the state so the rule is referentially transparent and pinnable in
+// net_selfcheck without a session (the NormalizeRanks precedent).
+inline bool KartBumpWindowOpen(const int32_t lastFire[8][8], uint8_t a, uint8_t b, int32_t tick) {
+    // A kart cannot bump itself, and out-of-range slots are junk from the wire.
+    if (a >= 8 || b >= 8 || a == b) {
+        return false;
+    }
+    if (a > b) {
+        const uint8_t t = a;
+        a = b;
+        b = t;
+    }
+    const int32_t last = lastFire[a][b];
+    if (last == kKeyAbsent) {
+        return true; // never fired for this pair
+    }
+    // Negative elapsed means the tick counter wrapped (or belongs to another
+    // window/race): treat as expired, never as "recently".
+    const int32_t since = tick - last;
+    return since >= kBumpWindowTicks || since < 0;
+}
+inline void NormalizeRanks(const int keys[kMaxPlayers], uint8_t outRanks[kMaxPlayers]) {
+    uint8_t live = 0;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        live += keys[i] != kKeyAbsent;
+    }
+    for (uint8_t a = 0; a < kMaxPlayers; a++) {
+        outRanks[a] = kNoRank;
+        if (keys[a] == kKeyAbsent) {
+            continue;
+        }
+        uint8_t ahead = 0;
+        for (uint8_t b = 0; b < kMaxPlayers; b++) {
+            if (b == a || keys[b] == kKeyAbsent) {
+                continue;
+            }
+            if (keys[b] < keys[a] || (keys[b] == keys[a] && b < a)) {
+                ahead++;
+            }
+        }
+        outRanks[a] = ahead < live ? ahead : (uint8_t) (live - 1);
+    }
+}
+
+// FREEZE THE FINISHERS. A kart that crossed the line is DONE: its place was
+// decided the moment it arrived and must stop moving. Without this the HUD's
+// 1st/2nd/3rd badge keeps shuffling after a driver finishes, because both sides
+// re-derive every rank from live progress each frame and a finished kart - now
+// CPU-driven - keeps accruing progress (owner: "after passing the finish line,
+// do not change the rank in the bottom left anymore").
+//
+// Each finisher is pinned to its arrival index, the very number the "Finished"
+// board already promised, so the two can never disagree. The karts still out
+// there keep their relative order and move up into the places nobody claimed, so
+// the result stays a dense permutation for the engine's rank arrays and its
+// position LUT. In place over ranks[] (already a permutation from NormalizeRanks
+// or PlaceAtHostRanks); characterOf[] is gPlayers[].characterId per playerId.
+inline void PlaceFinishers(const uint8_t* finishCharByIndex, uint8_t nFinish, const bool present[kMaxPlayers],
+                           const int characterOf[kMaxPlayers], uint8_t ranks[kMaxPlayers]) {
+    if (nFinish == 0) {
+        return;
+    }
+    bool claimed[kMaxPlayers] = {};
+    bool pinned[kMaxPlayers] = {};
+    // Claim in arrival order, so a duplicate character cannot take one place twice.
+    for (uint8_t i = 0; i < nFinish && i < kMaxPlayers; i++) {
+        for (uint8_t pid = 0; pid < kMaxPlayers; pid++) {
+            if (!present[pid] || pinned[pid] || claimed[i] || ranks[pid] == kNoRank) {
+                continue;
+            }
+            if (characterOf[pid] != (int) finishCharByIndex[i]) {
+                continue;
+            }
+            ranks[pid] = i;
+            claimed[i] = true;
+            pinned[pid] = true;
+            break;
+        }
+    }
+    // Survivors fill the unclaimed places, best progress first: gather them in
+    // rank order, then hand out free places in that order.
+    uint8_t survivors[kMaxPlayers];
+    uint8_t nSurvivors = 0;
+    for (uint8_t wantRank = 0; wantRank < kMaxPlayers; wantRank++) {
+        for (uint8_t pid = 0; pid < kMaxPlayers; pid++) {
+            if (present[pid] && !pinned[pid] && ranks[pid] == wantRank) {
+                survivors[nSurvivors++] = pid;
+            }
+        }
+    }
+    uint8_t next = 0;
+    for (uint8_t place = 0; place < kMaxPlayers && next < nSurvivors; place++) {
+        if (claimed[place]) {
+            continue;
+        }
+        ranks[survivors[next++]] = place;
+    }
+}
+
+// CLIENT placement of the host's authoritative ranks: a kart sits at EXACTLY
+// the rank the host stamped for its row - NO renumbering. Dense normalisation
+// over a client's locally-live karts is wrong: right after a mid-race rejoin
+// only the client's own kart has spawned (the puppets for the other rows land a
+// moment later), so a dense rank squeezes "3rd of 4" down to "0th of 1" and the
+// joiner is shown FIRST while the host already calls it LAST (owner LAN log
+// 2026-11-27, client line `engine[0] stamped[3]`). A kart with no stamp yet -
+// a row whose State packets have not arrived - takes the highest rank nobody
+// else holds (unknown sinks, never leads), so the output stays a permutation.
+inline void PlaceAtHostRanks(const uint8_t stamped[kMaxPlayers], const bool present[kMaxPlayers],
+                             uint8_t outRanks[kMaxPlayers]) {
+    bool used[kMaxPlayers] = { false };
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        outRanks[i] = kNoRank;
+        if (present[i] && stamped[i] < kMaxPlayers && !used[stamped[i]]) {
+            outRanks[i] = stamped[i];
+            used[stamped[i]] = true;
+        }
+    }
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (!present[i] || outRanks[i] != kNoRank) {
+            continue;
+        }
+        for (int r = kMaxPlayers - 1; r >= 0; r--) {
+            if (!used[r]) {
+                outRanks[i] = (uint8_t) r;
+                used[r] = true;
+                break;
+            }
+        }
+    }
+}
+constexpr size_t kHeaderSize = 5;
+
+enum class PacketType : uint8_t {
+    Hello = 1,  // client -> host: name, protocol version, modset hash
+    Welcome = 2, // host -> client: assigned slot
+    Lobby = 3,  // host -> all: authoritative roster/ready/track state
+    Start = 4,  // host -> all: race begins (mode, track, shared seed)
+    State = 5,  // all -> host -> all: per-player kart snapshot (~30 Hz)
+    Event = 6,  // item pickup/use/hit (host authoritative, relayed)
+    Result = 7, // host -> all: one race's finish order, per character (v13)
+    Ready = 8,  // client -> host: ready flag
+    Select = 9, // client -> host: character selection
+    Bye = 10, // client -> host: voluntary exit (Leave), with reason for the log
+    Pause = 11, // host -> all: race paused/unpaused (clients cannot pause alone)
+    Handoff = 12, // host -> joiner: the CPU kart this client now drives (mid-race join)
+    Takeover = 13, // spectator -> host: "give me the kart on that grid row"
+    GpStart = 14, // host -> all: a Grand Prix begins (map list + points table)
+    GpOver = 15,  // host -> all: the GP ended (final totals -> podium/scoreboard)
+    GpClose = 16, // host -> all: first kart finished, closing timer running
+    GpFinish = 17, // host -> all: one more kart crossed the line
+    Input = 18, // client -> host: this slot's raw controller state (client-server).
+                // Phase 0: sent by every client, host LOGS only. The authoritative
+                // sim does not read it yet, so this changes no gameplay - it exists
+                // to prove input reaches the host, in order, tagged with the right
+                // slot, before Phases 1+ depend on it.
+};
+
+enum class GameMode : uint8_t { GrandPrix = 0, Battle = 1 };
+
+enum class ItemEvent : uint8_t {
+    Pickup = 1, // player received an item (host decides item id, broadcasts)
+    Use = 2,    // entity became free (shell fired, banana dropped); receivers
+                // flip their held replica of the owner's item to the free
+                // state (or spawn one when the replica is already gone)
+    Hit = 3,    // a victim collided with a puppet's held-item replica; the
+                // owner machine destroys the real item so it cannot hit twice
+    Equip = 4,  // item picked up / actor attached (also triple parents and
+                // bunches, reported once per pickup); receivers spawn a
+                // held-state replica that follows the puppet kart
+    Stow = 5,   // held item destroyed without ever being released (hit on a
+                // third machine, fell off course); receivers remove their
+                // held replica. Parent actors self-heal and never Stow.
+    BooSteal = 6, // a rolled Boo picked victim slot (targetSlot) and stole
+                  // itemId from them. Victim machine clears its real item
+                  // window + held actor and Stow-broadcasts; everyone updates
+                  // their known-item mirror.
+    Consume = 7,  // a FREE replica (ground banana, rolling shell, placed box)
+                  // owned by slot was destroyed on the emitter's machine; every
+                  // machine kills its own copy nearest to the impact position.
+                  // Without this the owner's real item survives forever and
+                  // third peers keep a ghost (v8).
+    KartBump = 8, // two karts touched. slot = emitter, targetSlot = the other kart,
+                  // extra = emitter's logic tick when it confirmed the overlap.
+                  // Receivers that own the other kart apply the bump ONCE (the
+                  // bump visual + sound); no position is ever written - see
+                  // race_logic.c:1153 and ApplyRemoteBumps. This is the fix for
+                  // "I hit him and he didn't react": previously each machine
+                  // judged the contact on its own pose and the other kart's
+                  // reaction never crossed the wire.
+};
+
+// Wire ids for replicated item entities; values match the game's ITEMS enum.
+// Separate enum so the protocol stays testable without game headers.
+enum class NetItem : uint8_t {
+    Banana = 1,
+    BananaBunch = 2,
+    GreenShell = 3,
+    TripleGreenShell = 4,
+    RedShell = 5,
+    TripleRedShell = 6,
+    BlueSpinyShell = 7,
+    Thunderbolt = 8,
+    FakeItemBox = 9,
+    Boo = 11, // 0x0B: matches ITEM_BOO; ITEM_STAR (10) has no wire id (flags bit)
+};
+
+// ---------------------------------------------------------------- conversion
+
+inline int32_t ToFix16(float v) { return (int32_t) lroundf(v * 65536.0f); }
+inline float FromFix16(int32_t v) { return (float) v * (1.0f / 65536.0f); }
+// Binary angles, same convention as the rest of the engine (0..2pi = 0..65535)
+inline uint16_t ToBinaryAngle(float degrees) { return (uint16_t)(degrees * (65536.0f / 360.0f)); }
+inline float FromBinaryAngle(uint16_t angle) { return (float) angle * (360.0f / 65536.0f); }
+
+// The engine's field of view is VERTICAL: guPerspectiveF(..., fovy, aspect, ...)
+// scales tan(fovy/2) by the aspect to get the horizontal extent. So a target at
+// horizontal half-angle `horizHalfDeg` needs vertical FOV
+// 2*atan(tan(horizHalf)/aspect) to sit inside the frame. Getting the aspect
+// direction backwards is silent and makes the view open the wrong way, hence the
+// self-check in tests/net_selfcheck.cpp.
+inline float VerticalFovForHorizontalHalfAngle(float horizHalfDeg, float aspect) {
+    const float kPi = 3.14159265358979f;
+    if (aspect <= 0.0f) {
+        return 180.0f; // degenerate: treat as "everything is in frame"
+    }
+    return 2.0f * atanf(tanf(horizHalfDeg * (kPi / 180.0f)) / aspect) * (180.0f / kPi);
+}
+// Inverse: the horizontal half-angle a given vertical FOV actually covers.
+inline float HorizontalHalfAngleForVerticalFov(float verticalFovDeg, float aspect) {
+    const float kPi = 3.14159265358979f;
+    return atanf(tanf(verticalFovDeg * 0.5f * (kPi / 180.0f)) * aspect) * (180.0f / kPi);
+}
+
+inline uint32_t Fnv1a(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) {
+        h ^= (uint8_t) *s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// ------------------------------------------------------------------- streams
+
+struct ByteWriter {
+    std::vector<uint8_t> buf;
+
+    void u8(uint8_t v) { buf.push_back(v); }
+    void u16(uint16_t v) {
+        buf.push_back((uint8_t) v);
+        buf.push_back((uint8_t)(v >> 8));
+    }
+    void i16(int16_t v) { u16((uint16_t) v); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; i++) {
+            buf.push_back((uint8_t)(v >> (8 * i)));
+        }
+    }
+    void i32(int32_t v) { u32((uint32_t) v); }
+    void str(const char* s, size_t len) {
+        size_t l = strlen(s);
+        if (l > len) {
+            l = len;
+        }
+        size_t off = buf.size();
+        buf.resize(off + len, 0);
+        memcpy(buf.data() + off, s, l);
+    }
+};
+
+struct ByteReader {
+    const uint8_t* p;
+    size_t n;
+    size_t i = 0;
+    bool ok = true;
+
+    uint8_t u8() {
+        if (i + 1 > n) {
+            ok = false;
+            return 0;
+        }
+        return p[i++];
+    }
+    uint16_t u16() {
+        uint32_t a = u8(), b = u8();
+        return (uint16_t)(a | (b << 8));
+    }
+    int16_t i16() { return (int16_t) u16(); }
+    uint32_t u32() {
+        uint32_t a = u8(), b = u8(), c = u8(), d = u8();
+        return a | (b << 8) | (c << 16) | (d << 24);
+    }
+    int32_t i32() { return (int32_t) u32(); }
+    void str(char* out, size_t len) {
+        if (i + len > n) {
+            ok = false;
+            out[0] = 0;
+            return;
+        }
+        memcpy(out, p + i, len);
+        out[len - 1] = 0;
+        i += len;
+    }
+};
+
+// ------------------------------------------------------------------ payloads
+
+struct HelloPayload {
+    char name[kMaxNameLen];
+    uint8_t protocol;
+    uint32_t modsetHash;
+};
+
+struct WelcomePayload {
+    uint8_t slot;      // assigned player slot, kNoSlot if rejected
+    uint32_t modsetHash; // host echo, client double-checks
+    // v10: connecting while a race is running admits the client as a
+    // spectator (slot stays kNoSlot): it gets Lobby snapshots only, browses the
+    // takeable grid, and picks a kart with Takeover. No race scene until then.
+    uint8_t spectating;
+};
+
+struct LobbySlot {
+    char name[kMaxNameLen];
+    uint8_t slot;
+    uint8_t ready;
+    uint8_t character;
+    uint8_t used;
+    // v10: host-authoritative "a live AI kart is standing on this free row and
+    // nobody has claimed it yet", so a spectator's Take-over list matches what
+    // the host can actually hand over. Only meaningful while a race runs.
+    uint8_t takeable;
+};
+
+struct LobbyPayload {
+    uint8_t numSlots;
+    uint8_t gameMode; // GameMode
+    uint32_t trackId;
+    uint8_t cpuCount; // host's current AI-opponent pick, so guests can display it
+    LobbySlot slots[kMaxPlayers];
+};
+
+struct StartPayload {
+    uint8_t gameMode; // GameMode
+    uint32_t trackId;
+    uint32_t seed; // shared RNG seed: item boxes, battle spawns, CPU fill
+    uint8_t cpuCount; // AI filler karts to spawn in unclaimed grid rows
+    // Bitmask of lobby slots occupied when the race started. The grid layout
+    // (which free rows got a filler kart) must be decided from THIS mask, not
+    // from the live roster, or a player who joins mid-race would shift every
+    // spare character and free-row answer behind it.
+    uint8_t startMask;
+    // Which Grand Prix race this Start arms; kNoSlot outside a Grand Prix. Riding
+    // on the packet that arms EVERY race is what keeps the index honest on every
+    // machine: it used to advance only on the host (AdvanceGpRace), so a client's
+    // board was stuck reading "race 1/N" for the whole event, and a mid-session
+    // joiner had nothing to learn it from at all.
+    uint8_t gpRaceIndex;
+    // v17 client-server: 1 when the HOST declared this race authoritative (it owns
+    // every kart's physics and broadcasts the field; guests send input and are
+    // reconciled toward the host's pose). Declared rather than inferred because a
+    // client cannot tell the two apart from traffic alone: the host normally
+    // RELAYS a guest's own State back to it (that echo is how a client learns its
+    // own rank), so "I see a packet for my slot" is true in both modes.
+    uint8_t clientServer;
+};
+
+struct StatePayload {
+    uint8_t slot;
+    uint8_t lap;
+    uint8_t pathIndex;
+    uint8_t flags; // bit0 drift, bit2 obj hit, bit3 low tumble, bit4 item hit, bit5 lightning, bit6 recovery, bit7 star
+    uint8_t lightning;   // owner's unk_0B0 tick counter, clamped; bounds the flash while bit5 is set
+    uint8_t size;        // player->size * 128 (1.0 -> 128); the thunderbolt shrink
+    int16_t angX, angY, angZ;
+    int32_t x, y, z;
+    int32_t speed;
+    uint16_t tumbleFrame; // 8.8 frame counter used by the kart tumble textures
+    uint8_t flags2;     // bit0: BOO_EFFECT (invisible + intangible to items)
+    uint8_t windowItem; // NetItem id in the kart's item window (0 = empty). The
+                        // window, not the actors, is the inventory between
+                        // pickup and use - the Boo steal reads this mirror.
+    // v11: race rank 0..7 (0 = leader). Guests send 0; THE HOST OVERWRITES this
+    // byte on every State packet it forwards (and stamps its own + filler
+    // packets at emit). v12: the stamp is the host's PROGRESS order (laps + lap
+    // fraction via gCourseCompletionPercentByPlayerId), not the engine's
+    // currentRank - the engine sorts by finish-line touch TIMESTAMPS, which
+    // ranks a stalled/offline kart FIRST instead of last. Rank belongs to the
+    // kart: whoever drives it, a kart a lap behind is LAST. kNoRank = unknown.
+    uint8_t rank;
+    // v18: the owner's slide/lean angle (player->unk_0C0, signed binary angle,
+    // engine-clamped to +/-0x1C70 ~ +/-40 deg). This is the angle BETWEEN where
+    // the kart points and where it is actually travelling, and it is the ONLY
+    // input the render path has for sideways attitude: it rotates the kart body
+    // (render_player.c spC0 = -rotation[1] - unk_0C0) and selects the lean
+    // animation frames (:1207, :1280, :1342). A puppet runs no movement
+    // integrator, so nothing ever wrote it and every network kart drew dead
+    // ahead - "stiff as a board, no leaning, no side view when turning".
+    // Mirroring the field (instead of recomputing it from interpolated
+    // positions) reproduces the owner's look exactly and costs two bytes.
+    int16_t lean;
+    // v19: the owner's steering accumulator (player->unk_078). The camera's drift
+    // branch (camera.c func_8001E45C) swings the view using ONLY this value: with
+    // DRIFTING_EFFECT set but unk_078 == 0 it parks camera->unk_B0 at 0 and slows
+    // its tracking limit to 100, so a puppet that "is drifting" without this field
+    // gets a locked, sluggish camera - which feels exactly like "I cannot steer".
+    // The lean byte is not a substitute: the camera halves/scales unk_078 directly.
+    int16_t steer;
+    // v20: the owner's drift charge tier (player->driftState: 0 white, 1 yellow,
+    // 2+ orange) and how long it has been drifting (player->driftDuration, capped
+    // at 0x64 by vanilla so it fits a byte). Both are written only inside the
+    // movement path (func_8002A8A4 via :3870, func_8002C11C via :1864), which a
+    // puppet never runs, so a client's own kart could never show more than white
+    // smoke no matter how long it drifted - and the mini-turbo boost it announces
+    // was invisible for the same reason. The particle colour itself is chosen at
+    // spawn time from player->driftState (set_drift_particles) and the 32x32
+    // texture from driftDuration >= 0x32 (render_player_drift_particles), so
+    // mirroring these two bytes makes a remote kart's smoke escalate correctly.
+    uint8_t driftState;
+    uint8_t driftTimer;
+};
+
+// One-shot briefing for a client that joins a race already in progress: the
+// host hands it one of its AI filler karts, so the joiner must place its own
+// fresh kart where that one is standing instead of behind the start line.
+struct HandoffPayload {
+    uint8_t slot;       // the slot the host just assigned (sanity check)
+    uint8_t character;  // engine character id of the kart being taken over
+    uint8_t lap;        // that kart's lap count
+    uint8_t windowItem; // game ITEM_* in its item window, 0 = empty (carried over)
+    uint8_t pathIndex;  // gPathIndexByPlayerId of the taken-over kart
+    uint16_t nearestPoint; // gNearestPathPointByPlayerId (rank/hud continuity)
+    int16_t angY;       // yaw, binary angle
+    int32_t x, y, z;    // world position of the kart right now
+    int32_t speed;      // 16.16
+};
+
+struct EventPayload {
+    uint8_t type;       // ItemEvent
+    uint8_t slot;       // actor (validated against sender by the host)
+    uint8_t itemId;     // NetItem
+    uint8_t targetSlot; // kNoSlot for Use
+    int32_t x, y, z;    // world position of the entity at release
+    int32_t vx, vy, vz; // entity velocity at release (16.16)
+    int32_t extra;      // banana settle timer (unk_04); 0 otherwise
+};
+
+// v10: a spectator asks for the kart on a specific grid row (the row it saw
+// listed as takeable). Slot, not character: the row is what the list shows, and
+// it avoids guessing which spare character the host gave that filler kart.
+struct TakeoverPayload {
+    uint8_t slot;
+};
+
+struct ReadyPayload {
+    uint8_t ready;
+};
+
+struct SelectPayload {
+    uint8_t character;
+};
+
+struct PausePayload {
+    uint8_t paused;
+};
+
+// v22: a client telling the host it is LEAVING on purpose (its Leave() button),
+// as opposed to a socket that just died. The reason is free-form for the log
+// only; the wire meaning is "release this slot NOW, before TCP teardown is
+// noticed", which lets the host hand the kart to an AI filler a frame earlier
+// and drop the roster entry without waiting for the disconnect event.
+struct ByePayload {
+    char reason[kMaxNameLen];
+};
+
+// A client's raw controller state, one per snapshot tick. The fields mirror the
+// subset of struct Controller the race driver path reads (steer stick, the held /
+// edge-triggered button words, and the stick-press word that carries accelerate on
+// some control setups), so Phase 1 can write them straight onto the host's
+// gControllers slot without a second protocol bump. seq is a client-local counter
+// the host uses to detect dropped / out-of-order input (and, later, to time-align).
+struct InputPayload {
+    uint8_t slot;
+    uint16_t rawStickX;
+    uint16_t rawStickY;
+    uint16_t button;         // held
+    uint16_t buttonPressed;  // edge(s) since the last packet, not one tick
+    uint16_t buttonDepressed;
+    uint16_t stickDirection;
+    uint16_t stickPressed;
+    uint32_t seq;
+};
+
+// Accumulates controller EDGES between two network samples so a press that starts
+// and ends inside one sample interval still reaches the host. Needed because the
+// sim advances per LOGIC tick while a packet leaves per SAMPLE: at the pacing net
+// races use (60 fps x 1 tick, 16 ms send interval) the two line up, but the
+// default 30 fps x 2 ticks runs the sim 60x/s against a 30 Hz feed, and reading
+// buttonPressed instantaneously at send time then drops every press that both
+// starts and ends between two sends. The item-use path fires on that rising edge
+// (use_triple_shell_item spends one shell per press), so the host would
+// legitimately fire fewer items than the player saw - observed as the host holding
+// no shells while the client still showed one.
+// ponytail: OR-ing edges collapses TWO presses of the SAME button inside one
+// sample window into one, so a double-tap faster than the interval still
+// under-fires. Ceiling is one sample of input resolution; the upgrade path is a
+// per-press event queue with a repeat count, which costs a variable-length packet
+// for a case faster than the game's own item-use cooldown.
+struct InputEdgeLatch {
+    uint16_t pressed = 0;
+    uint16_t depressed = 0;
+    uint16_t stickPressed = 0;
+
+    void Accumulate(uint16_t btnPressed, uint16_t btnDepressed, uint16_t stickDown) {
+        pressed |= btnPressed;
+        depressed |= btnDepressed;
+        stickPressed |= stickDown;
+    }
+    // Hand the accumulated edges to the packet and start collecting again.
+    void Take(uint16_t& btnPressed, uint16_t& btnDepressed, uint16_t& stickDown) {
+        btnPressed = pressed;
+        btnDepressed = depressed;
+        stickDown = stickPressed;
+        pressed = depressed = stickPressed = 0;
+    }
+};
+
+struct ResultPayload {
+    // Championship standings of the race that just ended, one entry PER
+    // CHARACTER (see the GP block below): charOrder[r] is the characterId that
+    // finished r-th, kNoSlot for a grid row nobody wore. Ordering is the host's
+    // authoritative v12 progress rank, so the receiver needs no rank maths.
+    uint8_t charOrder[kMaxPlayers];
+};
+
+// ---- Netplay Grand Prix (v13) ------------------------------------------------
+// A GP is a host-owned sequence of single Versus races. The engine's own Grand
+// Prix mode stays out of netplay (it is entangled with the cup/save/cursor
+// screens), so the host keeps its own scoreboard and drives the sequence:
+// GpStart freezes the map list and the points table, a Result lands after every
+// race, and GpOver carries the final totals.
+//
+// Totals are keyed by CHARACTER, which is exactly the owner's rule "the points
+// stick to Luigi, not to the player": a CPU filler wearing Luigi can lead the
+// championship, a human who takes that kart over inherits Luigi's points, and
+// the scoreboard can print a character name without knowing who drove it. The
+// roster is locked for the whole GP (the lobby is only re-entered after the
+// finale), so no two karts ever wear the same character across the sequence.
+constexpr uint8_t kMaxGpTracks = 8;
+
+// Owner's championship distribution: 9/6/3/1 for the first four places and
+// nothing below. Sent inside GpStart so every machine derives identical totals
+// from the same Results.
+constexpr uint8_t kGpDefaultPoints[kMaxPlayers] = { 9, 6, 3, 1, 0, 0, 0, 0 };
+
+// Closing window: when the FIRST kart crosses the line a countdown starts for
+// everybody still on track. When it expires each racer keeps the place it was
+// in at that moment and scores accordingly. Host-configurable (multiplayer
+// menu), default two minutes.
+constexpr uint16_t kGpDefaultCloseSeconds = 120;
+
+struct GpStartPayload {
+    uint8_t numTracks;                    // 1..kMaxGpTracks
+    uint32_t trackHashes[kMaxGpTracks];   // FNV-1a resource hashes, race order
+    uint8_t points[kMaxPlayers];          // points per finishing place (0..7)
+    uint8_t cpuCount;                     // AI fillers, identical every race
+    uint16_t closeSeconds;                // finish-line closing timer
+    // The same packet doubles as the GP catch-up snapshot for a client that
+    // joins a RUNNING session (mid-race spectator/takeover): GpStart is the only
+    // thing that establishes a client's GP state, so a joiner that missed the
+    // original must receive it again with the GP's current standing. At GP start
+    // these are 0.
+    uint8_t raceIndex;                    // race currently being decided
+    uint32_t pointsByChar[kNumCharacters];// totals banked so far, per character
+    // Bit c set = character c has taken part in this GP, so it belongs on the
+    // championship board (kNumCharacters == 8, so a byte is exactly enough).
+    // Without it a joiner's board can only list characters that have SCORING on
+    // the totals above, and a mid-race joiner of a GP that has not awarded
+    // points yet sees an empty board until the first Result lands.
+    uint8_t presentMask;
+};
+
+// host -> all: the first kart has finished, the closing timer runs. Every
+// machine shows the countdown; the host alone decides when it expires and sends
+// the Result. Second resolution is plenty (LAN).
+struct GpClosePayload {
+    uint16_t seconds;
+};
+
+// host -> all: this kart crossed the line at this race clock. Recorded in finish
+// order so both machines can show "who is already in, at what time, for how many
+// points" while the closing timer is still running.
+struct GpFinishPayload {
+    uint8_t character; // who finished
+    // gCourseTimer x 100, the HUD's centisecond unit. Deliberately 32-bit: a
+    // uint16 would cap at 655 s, and a full grid plus the closing timer on a long
+    // track can pass that, which would wrap the displayed finish time.
+    uint32_t timeCs;
+};
+
+struct GpOverPayload {
+    uint32_t pointsByChar[kNumCharacters]; // final championship totals per character
+};
+
+// Add one race's points to the running totals. placeByChar[c] is that character's
+// finish place (0 = winner) or kNoSlot if it was not on the grid; any other
+// out-of-range value scores nothing. Pure: the scoreboard arithmetic is
+// unit-testable and every machine computes identical totals from one Result.
+inline void GpAwardPoints(const uint8_t placeByChar[kNumCharacters], const uint8_t points[kMaxPlayers],
+                          uint32_t totalsByChar[kNumCharacters]) {
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        if (placeByChar[c] < kMaxPlayers) {
+            totalsByChar[c] += points[placeByChar[c]];
+        }
+    }
+}
+
+// Render a race-clock time (centiseconds, the unit the HUD timer uses - see
+// func_8004F6D0 in render_objects.c, which divides the same value by 60000/6000/
+// 1000/100/10) as "M:SS.CC". out must hold at least 12 bytes. Shared by the
+// overlay and the scoreboard so both print identical times, and unit-testable.
+inline void GpFormatTime(uint32_t timeCs, char* out, size_t outSize) {
+    const uint32_t minutes = timeCs / 6000u;
+    const uint32_t seconds = (timeCs / 100u) % 60u;
+    const uint32_t centis = timeCs % 100u;
+    snprintf(out, outSize, "%u:%02u.%02u", minutes, seconds, centis);
+}
+
+// Invert a Result's finish order into the place-by-character form GpAwardPoints
+// wants. order[] is the (already host-sorted) character per finishing place,
+// kNoSlot-padded.
+inline void GpPlaceByChar(const uint8_t order[kMaxPlayers], uint8_t placeByChar[kNumCharacters]) {
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        placeByChar[c] = kNoSlot;
+    }
+    for (uint8_t place = 0; place < kMaxPlayers; place++) {
+        if (order[place] < kNumCharacters) {
+            placeByChar[order[place]] = place;
+        }
+    }
+}
+
+// Championship order: highest total first. Ties keep ascending characterId, which
+// makes the result deterministic and identical on every machine. Fills outOrder
+// with the karts that took part (others kNoSlot) and returns how many there were.
+// present[c] marks characters that raced at least once, so a kart that never
+// appeared cannot show up at 0 points.
+// ponytail: a tie-break by race wins would be nicer; upgrade path is a second
+// key passed alongside totalsByChar.
+inline uint8_t GpStandingsOrder(const uint32_t totalsByChar[kNumCharacters], const bool present[kNumCharacters],
+                                uint8_t outOrder[kNumCharacters]) {
+    uint8_t n = 0;
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        if (present[c]) {
+            outOrder[n++] = c;
+        }
+    }
+    // Selection sort: (points desc, character asc). n <= 8, so keep it dumb.
+    for (uint8_t i = 0; i + 1 < n; i++) {
+        uint8_t best = i;
+        for (uint8_t j = i + 1; j < n; j++) {
+            if (totalsByChar[outOrder[j]] > totalsByChar[outOrder[best]]) {
+                best = j;
+            }
+        }
+        uint8_t t = outOrder[i];
+        outOrder[i] = outOrder[best];
+        outOrder[best] = t;
+    }
+    for (uint8_t i = n; i < kNumCharacters; i++) {
+        outOrder[i] = kNoSlot;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------- serialization
+
+inline void Write(ByteWriter& w, const HelloPayload& p) {
+    w.str(p.name, kMaxNameLen);
+    w.u8(p.protocol);
+    w.u32(p.modsetHash);
+}
+inline void Read(ByteReader& r, HelloPayload& p) {
+    r.str(p.name, kMaxNameLen);
+    p.protocol = r.u8();
+    p.modsetHash = r.u32();
+}
+
+inline void Write(ByteWriter& w, const WelcomePayload& p) {
+    w.u8(p.slot);
+    w.u8(p.spectating);
+    w.u32(p.modsetHash);
+}
+inline void Read(ByteReader& r, WelcomePayload& p) {
+    p.slot = r.u8();
+    p.spectating = r.u8();
+    p.modsetHash = r.u32();
+}
+
+inline void Write(ByteWriter& w, const TakeoverPayload& p) { w.u8(p.slot); }
+inline void Read(ByteReader& r, TakeoverPayload& p) { p.slot = r.u8(); }
+
+inline void Write(ByteWriter& w, const LobbySlot& p) {
+    w.str(p.name, kMaxNameLen);
+    w.u8(p.slot);
+    w.u8(p.ready);
+    w.u8(p.character);
+    w.u8(p.used);
+    w.u8(p.takeable);
+}
+inline void Read(ByteReader& r, LobbySlot& p) {
+    r.str(p.name, kMaxNameLen);
+    p.slot = r.u8();
+    p.ready = r.u8();
+    p.character = r.u8();
+    p.used = r.u8();
+    p.takeable = r.u8();
+}
+
+inline void Write(ByteWriter& w, const LobbyPayload& p) {
+    w.u8(p.numSlots);
+    w.u8(p.gameMode);
+    w.u32(p.trackId);
+    w.u8(p.cpuCount);
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        Write(w, p.slots[i]);
+    }
+}
+inline void Read(ByteReader& r, LobbyPayload& p) {
+    p.numSlots = r.u8();
+    p.gameMode = r.u8();
+    p.trackId = r.u32();
+    p.cpuCount = r.u8();
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        Read(r, p.slots[i]);
+    }
+}
+
+inline void Write(ByteWriter& w, const StartPayload& p) {
+    w.u8(p.gameMode);
+    w.u32(p.trackId);
+    w.u32(p.seed);
+    w.u8(p.cpuCount);
+    w.u8(p.startMask);
+    w.u8(p.gpRaceIndex);
+    w.u8(p.clientServer);
+}
+inline void Read(ByteReader& r, StartPayload& p) {
+    p.gameMode = r.u8();
+    p.trackId = r.u32();
+    p.seed = r.u32();
+    p.cpuCount = r.u8();
+    p.startMask = r.u8();
+    p.gpRaceIndex = r.u8();
+    p.clientServer = r.u8();
+}
+
+inline void Write(ByteWriter& w, const StatePayload& p) {
+    w.u8(p.slot);
+    w.u8(p.lap);
+    w.u8(p.pathIndex);
+    w.u8(p.flags);
+    w.u8(p.lightning);
+    w.u8(p.size);
+    w.i16(p.angX);
+    w.i16(p.angY);
+    w.i16(p.angZ);
+    w.i32(p.x);
+    w.i32(p.y);
+    w.i32(p.z);
+    w.i32(p.speed);
+    w.u16(p.tumbleFrame);
+    w.u8(p.flags2);
+    w.u8(p.windowItem);
+    w.u8(p.rank);
+    w.i16(p.lean);
+    w.i16(p.steer);
+    w.u8(p.driftState);
+    w.u8(p.driftTimer);
+}
+inline void Read(ByteReader& r, StatePayload& p) {
+    p.slot = r.u8();
+    p.lap = r.u8();
+    p.pathIndex = r.u8();
+    p.flags = r.u8();
+    p.lightning = r.u8();
+    p.size = r.u8();
+    p.angX = r.i16();
+    p.angY = r.i16();
+    p.angZ = r.i16();
+    p.x = r.i32();
+    p.y = r.i32();
+    p.z = r.i32();
+    p.speed = r.i32();
+    p.tumbleFrame = r.u16();
+    p.flags2 = r.u8();
+    p.windowItem = r.u8();
+    p.rank = r.u8();
+    p.lean = r.i16();
+    p.steer = r.i16();
+    p.driftState = r.u8();
+    p.driftTimer = r.u8();
+}
+
+inline void Write(ByteWriter& w, const HandoffPayload& p) {
+    w.u8(p.slot);
+    w.u8(p.character);
+    w.u8(p.lap);
+    w.u8(p.windowItem);
+    w.u8(p.pathIndex);
+    w.u16(p.nearestPoint);
+    w.i16(p.angY);
+    w.i32(p.x);
+    w.i32(p.y);
+    w.i32(p.z);
+    w.i32(p.speed);
+}
+inline void Read(ByteReader& r, HandoffPayload& p) {
+    p.slot = r.u8();
+    p.character = r.u8();
+    p.lap = r.u8();
+    p.windowItem = r.u8();
+    p.pathIndex = r.u8();
+    p.nearestPoint = r.u16();
+    p.angY = r.i16();
+    p.x = r.i32();
+    p.y = r.i32();
+    p.z = r.i32();
+    p.speed = r.i32();
+}
+
+inline void Write(ByteWriter& w, const EventPayload& p) {
+    w.u8(p.type);
+    w.u8(p.slot);
+    w.u8(p.itemId);
+    w.u8(p.targetSlot);
+    w.i32(p.x);
+    w.i32(p.y);
+    w.i32(p.z);
+    w.i32(p.vx);
+    w.i32(p.vy);
+    w.i32(p.vz);
+    w.i32(p.extra);
+}
+inline void Read(ByteReader& r, EventPayload& p) {
+    p.type = r.u8();
+    p.slot = r.u8();
+    p.itemId = r.u8();
+    p.targetSlot = r.u8();
+    p.x = r.i32();
+    p.y = r.i32();
+    p.z = r.i32();
+    p.vx = r.i32();
+    p.vy = r.i32();
+    p.vz = r.i32();
+    p.extra = r.i32();
+}
+
+inline void Write(ByteWriter& w, const ReadyPayload& p) { w.u8(p.ready); }
+inline void Read(ByteReader& r, ReadyPayload& p) { p.ready = r.u8(); }
+
+inline void Write(ByteWriter& w, const SelectPayload& p) { w.u8(p.character); }
+inline void Read(ByteReader& r, SelectPayload& p) { p.character = r.u8(); }
+
+inline void Write(ByteWriter& w, const PausePayload& p) { w.u8(p.paused); }
+inline void Read(ByteReader& r, PausePayload& p) { p.paused = r.u8(); }
+
+inline void Write(ByteWriter& w, const ByePayload& p) { w.str(p.reason, kMaxNameLen); }
+inline void Read(ByteReader& r, ByePayload& p) { r.str(p.reason, kMaxNameLen); }
+
+inline void Write(ByteWriter& w, const InputPayload& p) {
+    w.u8(p.slot);
+    w.u16(p.rawStickX);
+    w.u16(p.rawStickY);
+    w.u16(p.button);
+    w.u16(p.buttonPressed);
+    w.u16(p.buttonDepressed);
+    w.u16(p.stickDirection);
+    w.u16(p.stickPressed);
+    w.u32(p.seq);
+}
+inline void Read(ByteReader& r, InputPayload& p) {
+    p.slot = r.u8();
+    p.rawStickX = r.u16();
+    p.rawStickY = r.u16();
+    p.button = r.u16();
+    p.buttonPressed = r.u16();
+    p.buttonDepressed = r.u16();
+    p.stickDirection = r.u16();
+    p.stickPressed = r.u16();
+    p.seq = r.u32();
+}
+
+inline void Write(ByteWriter& w, const ResultPayload& p) {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        w.u8(p.charOrder[i]);
+    }
+}
+inline void Read(ByteReader& r, ResultPayload& p) {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.charOrder[i] = r.u8();
+    }
+}
+
+inline void Write(ByteWriter& w, const GpStartPayload& p) {
+    w.u8(p.numTracks);
+    for (uint8_t i = 0; i < kMaxGpTracks; i++) {
+        w.u32(p.trackHashes[i]);
+    }
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        w.u8(p.points[i]);
+    }
+    w.u8(p.cpuCount);
+    w.u16(p.closeSeconds);
+    w.u8(p.raceIndex);
+    for (uint8_t i = 0; i < kNumCharacters; i++) {
+        w.u32(p.pointsByChar[i]);
+    }
+    w.u8(p.presentMask);
+}
+inline void Read(ByteReader& r, GpStartPayload& p) {
+    p.numTracks = r.u8();
+    for (uint8_t i = 0; i < kMaxGpTracks; i++) {
+        p.trackHashes[i] = r.u32();
+    }
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.points[i] = r.u8();
+    }
+    p.cpuCount = r.u8();
+    p.closeSeconds = r.u16();
+    p.raceIndex = r.u8();
+    for (uint8_t i = 0; i < kNumCharacters; i++) {
+        p.pointsByChar[i] = r.u32();
+    }
+    p.presentMask = r.u8();
+}
+
+inline void Write(ByteWriter& w, const GpClosePayload& p) { w.u16(p.seconds); }
+inline void Read(ByteReader& r, GpClosePayload& p) { p.seconds = r.u16(); }
+
+inline void Write(ByteWriter& w, const GpFinishPayload& p) {
+    w.u8(p.character);
+    w.u32(p.timeCs);
+}
+inline void Read(ByteReader& r, GpFinishPayload& p) {
+    p.character = r.u8();
+    p.timeCs = r.u32();
+}
+
+inline void Write(ByteWriter& w, const GpOverPayload& p) {
+    for (uint8_t i = 0; i < kNumCharacters; i++) {
+        w.u32(p.pointsByChar[i]);
+    }
+}
+inline void Read(ByteReader& r, GpOverPayload& p) {
+    for (uint8_t i = 0; i < kNumCharacters; i++) {
+        p.pointsByChar[i] = r.u32();
+    }
+}
+
+// --------------------------------------------------------------------- frame
+
+template <typename T>
+std::vector<uint8_t> Pack(PacketType type, const T& payload) {
+    ByteWriter w;
+    Write(w, payload);
+    std::vector<uint8_t> out;
+    out.reserve(kHeaderSize + w.buf.size());
+    out.push_back('S');
+    out.push_back('K');
+    out.push_back((uint8_t) type);
+    uint16_t len = (uint16_t) w.buf.size();
+    out.push_back((uint8_t) len);
+    out.push_back((uint8_t)(len >> 8));
+    out.insert(out.end(), w.buf.begin(), w.buf.end());
+    return out;
+}
+
+struct FrameHeader {
+    PacketType type;
+    uint16_t len;
+};
+
+inline bool ParseHeader(const uint8_t* p, size_t n, FrameHeader& out) {
+    if (n < kHeaderSize || p[0] != 'S' || p[1] != 'K') {
+        return false;
+    }
+    out.type = (PacketType) p[2];
+    out.len = (uint16_t)(p[3] | (p[4] << 8));
+    return true;
+}
+
+template <typename T>
+bool UnpackPayload(const uint8_t* p, size_t n, T& out) {
+    ByteReader r{ p, n };
+    Read(r, out);
+    return r.ok;
+}
+
+} // namespace SK::Net
+
+#pragma pop_macro("u8")
+#pragma pop_macro("u16")
+#pragma pop_macro("u32")

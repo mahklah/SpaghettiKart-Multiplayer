@@ -2440,6 +2440,20 @@ s32 func_8007B040(s32 objectIndex, s32 playerId) {
         var_t3 = 1;
         gObjectList[objectIndex].textureListIndex = gObjectList[objectIndex].unk_0A2 = item;
     } else {
+        // Netplay: steal from a remote human first. The scan below can only
+        // see item windows this machine simulates (CPU filler while hosting),
+        // so remote players are invisible to it; NetBooStealTarget picks a
+        // random remote slot from the event-stream mirror and broadcasts
+        // BooSteal, which makes the victim's machine clear its real window
+        // and held actor. Only the local human kart is handled this way: a
+        // guest's only human kart is playerId 0, and on a host the scan below
+        // already covers its own CPU filler as the requested fallback.
+        s32 netStolen = 0;
+        if (playerId == 0 && NetplaySessionActive() && NetBooStealTarget(playerId, &netStolen)) {
+            gObjectList[objectIndex].unk_0A2 = netStolen;
+            gObjectList[objectIndex].textureListIndex = netStolen;
+            return 1;
+        }
         for (var_v1_2 = 0; var_v1_2 < gPlayerCountSelection1; var_v1_2++) {
             temp_a0 = gItemWindowObjectByPlayerId[var_v1_2];
             if (var_v1_2 != playerId) {

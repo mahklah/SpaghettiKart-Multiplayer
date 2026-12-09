@@ -1,0 +1,5 @@
+# Staged test instances (exe + .o2r archives, re-created by common.bat sync)
+host/
+client/
+# Console transcripts
+*.log

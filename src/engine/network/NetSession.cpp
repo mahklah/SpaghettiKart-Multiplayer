@@ -1,0 +1,1504 @@
+#include "NetSession.h"
+
+#include "NetFeed.h"
+
+#include <chrono>
+#include <cstring>
+
+#include <spdlog/spdlog.h>
+
+namespace SK::Net {
+
+namespace {
+
+uint64_t NowMs() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Host rejects guests whose mod content differs. P0 simplification: only the
+// protocol version participates; the modset hash is carried but a zero hash
+// on either side is treated as "don't check".
+// ponytail: hash real o2r/mod list once the UI exposes it.
+uint32_t LocalModsetHash() {
+    return 0;
+}
+
+// Kart pose snapshots. Every field is 1-4 bytes and the payload is ~36 B, so one
+// peer costs ~2 KB/s at this rate and the host's relay of a full 8-kart field
+// stays under 20 KB/s - noise on a LAN, and the whole point is that a peer's pose
+// is at most this many ms old on someone else's screen. The puppet's dead-
+// reckoning lead is measured from consecutive packet deltas, so it shortens
+// automatically with this number; nothing else keys off the cadence (no
+// staleness/timeout threshold does).
+// Race feed: pose snapshots AND client input share this interval. 33 ms (30 Hz)
+// matched the N64 frame rate, but it is the number that decides two things players
+// complain about: how stale a remote kart looks, and how wrong the overlap is when
+// two karts separate themselves (each machine measures the OTHER kart one interval
+// late, so they push by different amounts - "bumps are completely wrong when close").
+// Halving it costs ~1 extra small packet per kart per 33 ms, which is noise on a LAN.
+// Ceiling to know about: NetSession::Tick runs once per rendered frame, so on a
+// machine holding 30 fps the real interval is still ~33 ms regardless of this value.
+constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots and input
+constexpr uint64_t kLobbyIntervalMs = 250; // lobby heartbeat
+constexpr uint64_t kGpIntermissionMs = 6000; // pause on the results before the next GP race
+
+// A rank is only meaningful for a live grid row; the provider is allowed to
+// report kNoRank and anything outside 0..7 is normalised to it.
+uint8_t ClampRank(uint8_t r) {
+    return r < kMaxPlayers ? r : kNoRank;
+}
+
+constexpr uint8_t kSoloGhostSlot = 1; // synthetic peer used by the solo test
+
+} // namespace
+
+NetSession& NetSession::Instance() {
+    static NetSession instance;
+    return instance;
+}
+
+// ------------------------------------------------------------- UI actions
+
+bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
+    // "Host game" while already hosting/joined means "start over": leave the old
+    // session first (sockets closed, roster and points wiped, old peers notice).
+    // The old silent no-op left the click sitting on the PREVIOUS session - the
+    // owner's "new game still shows last game's players".
+    if (mRole != Role::Offline) {
+        Leave();
+    }
+    mPlayerName = playerName;
+    if (!mTransport.StartHost(port)) {
+        SetStatus("Failed to open port");
+        return false;
+    }
+    mRole = Role::Host;
+    mState = SessionState::Lobby;
+    mLocalSlot = 0;
+    memset(mSlots, 0, sizeof(mSlots));
+    ResetStampedRanks();
+    mSlots[0].used = true;
+    mSlots[0].isLocal = true;
+    mSlots[0].peer = -1;
+    strncpy(mSlots[0].name, mPlayerName.c_str(), kMaxNameLen - 1);
+    NetFeed::Instance().ResetShadow();
+    SetStatus("Hosting");
+    return true;
+}
+
+bool NetSession::JoinGame(const std::string& ip, const std::string& playerName, uint16_t port) {
+    // Same "start over" semantics as HostGame: re-joining cleanly replaces the
+    // old session instead of silently doing nothing.
+    if (mRole != Role::Offline) {
+        Leave();
+    }
+    mPlayerName = playerName;
+    if (!mTransport.ConnectTo(ip, port)) {
+        SetStatus("Connection failed");
+        return false;
+    }
+    mRole = Role::Client;
+    mState = SessionState::Lobby;
+    mLocalSlot = kNoSlot;
+    memset(mSlots, 0, sizeof(mSlots));
+    memset(mRemote, 0, sizeof(mRemote));
+    ResetStampedRanks();
+    NetFeed::Instance().ResetShadow();
+    SetStatus("Connected, waiting for slot...");
+    HelloPayload hello{};
+    strncpy(hello.name, mPlayerName.c_str(), kMaxNameLen - 1);
+    hello.protocol = kProtocolVersion;
+    hello.modsetHash = LocalModsetHash();
+    SendPacket(mHostPeer, PacketType::Hello, hello);
+    return true;
+}
+
+void NetSession::StartSoloTest(const std::string& playerName) {
+    if (mRole != Role::Offline) {
+        return;
+    }
+    mPlayerName = playerName;
+    mRole = Role::Host; // no sockets: Tick() skips Poll when solo
+    mState = SessionState::Lobby;
+    mLocalSlot = 0;
+    mSoloTest = true;
+    memset(mSlots, 0, sizeof(mSlots));
+    ResetStampedRanks();
+    mSlots[0].used = true;
+    mSlots[0].isLocal = true;
+    mSlots[0].peer = -1;
+    strncpy(mSlots[0].name, mPlayerName.c_str(), kMaxNameLen - 1);
+    mSlots[kSoloGhostSlot].used = true;
+    mSlots[kSoloGhostSlot].character = 1; // Luigi, so it never shadows the local pick
+    strncpy(mSlots[kSoloGhostSlot].name, "Ghost", kMaxNameLen - 1);
+    SetStatus("Solo test: start to spawn the ghost puppet");
+}
+
+void NetSession::Leave() {
+    if (mRole == Role::Offline) {
+        return;
+    }
+    // P4a: tell the host we are leaving ON PURPOSE before the socket dies, so
+    // it can release our slot (and hand the kart to an AI) without waiting for
+    // TCP teardown detection. SendTo only QUEUES; plain Disconnect() joins the
+    // IO thread and closes the sockets, which can drop the Bye that is still
+    // sitting in sendBuf - the rig run of 2026-12-06 showed exactly that (the
+    // host saw only PeerDisconnected, never a Bye). DisconnectFlushed waits
+    // for the queue to drain (bounded), so the packet actually goes out.
+    SendBye("left the game");
+    mTransport.DisconnectFlushed();
+    mRole = Role::Offline;
+    mState = SessionState::Offline;
+    mLocalSlot = kNoSlot;
+    NetFeed::Instance().ResetShadow();
+    mSoloTest = false;
+    mGhostProvider = nullptr;
+    mResultProvider = nullptr;
+    mGpActive = false;
+    mGpTracks.clear();
+    mGpRace = 0;
+    mGpClosing = false;
+    mGpCloseEndMs = 0;
+    mGpFinishers.clear();
+    memset(mGpPoints, 0, sizeof(mGpPoints));
+    memset(mGpPresent, 0, sizeof(mGpPresent));
+    mCpuCount = kMaxPlayers - 1;
+    mHasPendingPause = false;
+    mPendingPaused = 0;
+    mHasHandoff = false;
+    mStartMask = 0;
+    mMidRaceMask = 0;
+    mAwaitHandoff = false;
+    mMidRaceJoin = false;
+    mSentRealState = false;
+    mClientServerRace = false; // next session re-declares it at StartRace
+    mSpectating = false;
+    mSpectatorNames.clear();
+    mHandoffProvider = nullptr;
+    mTakeableProbe = nullptr;
+    memset(mSlots, 0, sizeof(mSlots));
+    memset(mRemote, 0, sizeof(mRemote));
+    ResetStampedRanks();
+    mItemEvents.clear();
+    SetStatus("Offline");
+}
+
+bool NetSession::IsCharacterTaken(uint8_t character, uint8_t exceptSlot) const {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (i != exceptSlot && mSlots[i].used && mSlots[i].character == character) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Host is authoritative: it just writes its own slot. Clients ask and wait for
+// the lobby snapshot to confirm, so the roster can never diverge.
+bool NetSession::SetCharacter(uint8_t character) {
+    if (mRole == Role::Client) {
+        if (IsCharacterTaken(character, mLocalSlot)) {
+            return false;
+        }
+        SelectPayload p{ character };
+        SendPacket(mHostPeer, PacketType::Select, p);
+        return true;
+    }
+    if (mRole != Role::Host || mLocalSlot == kNoSlot) {
+        return false;
+    }
+    if (IsCharacterTaken(character, mLocalSlot)) {
+        return false;
+    }
+    mSlots[mLocalSlot].character = character;
+    SendLobbySnapshot();
+    return true;
+}
+
+void NetSession::StartRace() {
+    // A GP advance re-arms Start from GpIntermission: the machines are still
+    // sitting in a race scene, which is exactly the case NetPuppet's hot-swap
+    // path handles (gGotoMode = RACING), so no lobby visit is needed.
+    const bool allowed = mState == SessionState::Lobby ||
+                         (mGpActive && mState == SessionState::GpIntermission);
+    if (mRole != Role::Host || !allowed) {
+        return;
+    }
+    // Never leave the host's slider stranded above the number of free rows
+    // (a guest may have joined after the last clamp).
+    const uint8_t freeRows = (uint8_t) (kMaxPlayers - NumOccupiedSlots());
+    if (mCpuCount > freeRows) {
+        mCpuCount = freeRows;
+    }
+    StartPayload start{};
+    start.gameMode = 0; // Versus, single race (net sessions do not run Grand Prix)
+    start.trackId = mTrackHash;
+    start.seed = (uint32_t) (NowMs() ^ 0x5EED);
+    start.cpuCount = mCpuCount;
+    uint8_t mask = 0;
+    for (uint8_t s = 0; s < kMaxPlayers; s++) {
+        if (mSlots[s].used) {
+            mask |= (uint8_t) (1u << s);
+        }
+    }
+    start.startMask = mask;
+    mStartMask = mask; // v9: the grid layout everyone spawns on is frozen here
+    mMidRaceMask = 0;   // fresh race, no mid-race admits yet
+    // A fresh race starts with an empty "Finished" board on EVERY machine; the
+    // clients drop their previous race's rows in HandleStart. (It used to be
+    // cleared only between GP races, host-only, so a client entered race 2
+    // still showing race 1's finish times - owner LAN report, 2026-11-28.)
+    mGpFinishers.clear();
+    mRaceSeed = start.seed;
+    // Tell every machine which GP race it is arming (kNoSlot for a plain race).
+    start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
+    // Phase 2: stamp the mode this host was put into by the game layer
+    // (SetClientServerMode, driven from the gNetClientServer cvar in NetPuppet).
+    start.clientServer = mClientServerRace ? 1 : 0;
+    mState = SessionState::Racing;
+    mStartSeq++;
+    auto bytes = Pack(PacketType::Start, start);
+    mTransport.Broadcast(bytes, -1);
+    SetStatus("Race started");
+}
+
+// v10: a client that connects while a race runs becomes a SPECTATOR. It gets a
+// slot only when it picks a kart (HandleTakeover), so until then it receives
+// nothing but roster snapshots - no scene build, no puppet, no phantom. The
+// per-row "takeable" flags in those snapshots are what its Take-over list
+// shows. Protocol/mod gates are identical to the lobby path.
+void NetSession::AdmitSpectator(int peer, const HelloPayload& p) {
+    WelcomePayload welcome{};
+    welcome.modsetHash = LocalModsetHash();
+    welcome.slot = kNoSlot;
+    if (p.protocol != kProtocolVersion) {
+        SetStatus("Client protocol mismatch");
+        SendPacket(peer, PacketType::Welcome, welcome);
+        return;
+    }
+    if (p.modsetHash != 0 && welcome.modsetHash != 0 && p.modsetHash != welcome.modsetHash) {
+        SetStatus("Client mod set mismatch");
+        SendPacket(peer, PacketType::Welcome, welcome);
+        return;
+    }
+    if (!HasTakeableKart()) {
+        SetStatus("Race full, client rejected");
+        SendPacket(peer, PacketType::Welcome, welcome); // spectating stays 0: rejected
+        return;
+    }
+    const size_t nameLen = strnlen(p.name, kMaxNameLen - 1);
+    mSpectatorNames[peer] = std::string(p.name, nameLen);
+    welcome.spectating = 1;
+    SendPacket(peer, PacketType::Welcome, welcome);
+    SendLobbySnapshot(); // immediately, so the take-over list appears without waiting for a heartbeat
+    SendGpSnapshot(peer); // GP state replay: see the function's comment
+    SetStatus("Spectator watching the race");
+}
+
+// v10: commit a spectator to the kart on the requested grid row. From here on
+// this is the v9 mid-race join path verbatim: reserve the row, snapshot (and
+// disarm) its AI kart through the handoff provider, then replay
+// Welcome(slot) -> Start(frozen grid) -> Handoff so the joiner's scene builds
+// the same table every other machine froze at race start.
+void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
+    if (mRole != Role::Host || mState != SessionState::Racing || p.slot >= kMaxPlayers) {
+        return;
+    }
+    auto it = mSpectatorNames.find(peer);
+    if (it == mSpectatorNames.end() || !IsRowTakeable(p.slot)) {
+        return; // not a registered spectator, or the row is not ours to hand
+    }
+    HandoffPayload handoff = mHandoffProvider(p.slot);
+    if (handoff.slot != p.slot) {
+        SendLobbySnapshot(); // the kart vanished (finished/reset); refresh the list
+        SetStatus("That kart is gone, spectator list refreshed");
+        return;
+    }
+    const uint8_t slot = p.slot;
+    const std::string spectatorName = it->second;
+    mSpectatorNames.erase(it);
+    mSlots[slot].used = true;
+    mSlots[slot].peer = peer;
+    mMidRaceMask |= (uint8_t) (1u << slot); // host: keep its CPU broadcast until first State
+    strncpy(mSlots[slot].name, spectatorName.c_str(), kMaxNameLen - 1);
+    mSlots[slot].name[kMaxNameLen - 1] = 0;
+    mSlots[slot].character = handoff.character; // they take over that kart, look included
+    WelcomePayload welcome{};
+    welcome.modsetHash = LocalModsetHash();
+    welcome.slot = slot; // spectating stays 0: they are a player from here
+    SendPacket(peer, PacketType::Welcome, welcome);
+
+    // Refresh the GP picture at the moment they become a driver: the copy sent at
+    // spectate time may be a race out of date (totals, and the closing timer's
+    // remaining seconds, both moved on while they watched).
+    SendGpSnapshot(peer);
+
+    StartPayload start{}; // replay of the frozen race parameters
+    start.gameMode = 0;
+    start.trackId = mTrackHash;
+    start.seed = mRaceSeed;
+    start.cpuCount = mCpuCount;
+    start.startMask = mStartMask;
+    start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
+    // Phase 2: replay the mode too. A joiner arriving mid-race must adopt whatever
+    // this race already is; omitting it would hand a client-server race's newcomer
+    // puppet-mode instructions, so it would drive its own physics and broadcast
+    // poses the host promptly drops - a kart that looks fine to him and frozen to
+    // everyone else.
+    start.clientServer = mClientServerRace ? 1 : 0;
+    SendPacket(peer, PacketType::Start, start);
+    SendPacket(peer, PacketType::Handoff, handoff);
+    SendLobbySnapshot(); // names/characters for the roster (and name tags)
+    SetStatus("Player took over a kart mid-race");
+}
+
+// Client-server Phase 0. Deliberately does nothing to the simulation: it proves the
+// input path carries a packet from a client pad to the host, attributed to the
+// SENDER's slot rather than whatever slot the packet claims (a client must not be
+// able to drive someone else's kart by lying about the slot - Phase 1 inherits this
+// guard). The log line is the Phase 0 acceptance test: while a guest holds a
+// direction, the host log shows its slot's stick moving and seq advancing by ~1 per
+// packet (a jump = loss, a repeat = a stall worth knowing about before Phase 1).
+void NetSession::HandleInput(int peer, const InputPayload& p) {
+    const int8_t slot = SlotOfPeer(peer);
+    if (slot < 0 || slot >= kMaxPlayers) {
+        return; // not a connection we assigned a kart to
+    }
+    const uint32_t prevSeq = mInputLastSeq[slot];
+    mInputLastSeq[slot] = p.seq;
+    mInputCount[slot]++;
+    // Client-server Phase 1: keep the freshest packet per slot. Always stored (it
+    // is cheap and side-effect-free) so the session layer needs no knowledge of the
+    // gNetClientServer cvar; only NetApplyRemotePads reads it, and only when that
+    // flag is on. Replayed onto gControllers every pad-refresh until a newer packet
+    // lands, so held input (accelerate/steer) persists across the idle frames
+    // between packets.
+    mInputBySlot[slot] = p;
+    mInputHas[slot] = true;
+    // One line per packet at 30 Hz per client is too loud to read, so report only
+    // when something changed on the pad or the sequence skipped a value.
+    const bool padActive = p.button != 0 || p.rawStickX != 0 || p.rawStickY != 0 || p.stickPressed != 0;
+    // Forward skips only. A client that restarted its process runs its seq from 0
+    // again while our baseline is still high: "!= prev + 1" would call that a gap and
+    // print an unsigned-wrapped nonsense size. Ignoring backward jumps also ignores a
+    // duplicate/out-of-order packet, which TCP cannot deliver anyway.
+    const bool seqGap = mInputCount[slot] > 1 && p.seq > prevSeq + 1;
+    if (padActive || seqGap) {
+        SPDLOG_INFO("[NetInput] slot={} seq={} gap={} stick=({},{}) btn=0x{:04X}/0x{:04X} stickBtn=0x{:04X} n={}",
+                    (int) slot, p.seq, seqGap ? (int) (p.seq - prevSeq - 1) : 0, (int16_t) p.rawStickX,
+                    (int16_t) p.rawStickY, p.button, p.buttonPressed, p.stickPressed, mInputCount[slot]);
+    }
+}
+
+// One bit per free row that currently holds a handable kart. The host reads
+// its own karts through the probe (so a Takeover request is validated against
+// the kart, never a spectator's stale view); a client reads the takeable flags
+// the host stamped into the last roster snapshot.
+uint32_t NetSession::TakeableFlags() const {
+    uint32_t flags = 0;
+    for (uint8_t s = 0; s < kMaxPlayers; s++) {
+        bool canTake = false;
+        if (!mSlots[s].used) {
+            if (mRole == Role::Host) {
+                uint8_t c = 0;
+                canTake = mTakeableProbe && mTakeableProbe(s, c);
+            } else {
+                canTake = mSlots[s].takeable != 0;
+            }
+        }
+        if (canTake) {
+            flags |= 1u << s;
+        }
+    }
+    return flags;
+}
+
+bool NetSession::IsRowTakeable(uint8_t slot) const {
+    return slot < kMaxPlayers && (TakeableFlags() & (1u << slot)) != 0;
+}
+
+bool NetSession::HasTakeableKart() const {
+    return TakeableFlags() != 0;
+}
+
+// --------------------------------------------------------------- per frame
+
+void NetSession::Tick() {
+    if (mRole == Role::Offline) {
+        return;
+    }
+    if (!mSoloTest) {
+        mTransport.Poll(mEventQueue);
+    }
+    while (!mEventQueue.empty()) {
+        NetEvent ev = std::move(mEventQueue.front());
+        mEventQueue.pop_front();
+        HandleEvent(ev);
+    }
+
+    uint64_t now = NowMs();
+
+    if (mRole == Role::Host) {
+        // Lobby heartbeat keeps clients in sync cheaply. During a race we keep
+        // sending it ONLY while spectators are watching, so their take-over
+        // list stays current as rows get claimed; drivers are not spammed.
+        static uint64_t sLastLobby = 0;
+        const bool wantLobbyFeed = mState == SessionState::Lobby ||
+                                   (mState == SessionState::Racing && !mSpectatorNames.empty());
+        if (wantLobbyFeed && now - sLastLobby > kLobbyIntervalMs) {
+            sLastLobby = now;
+            SendLobbySnapshot();
+        }
+        // Finish-line closing timer: when it expires the race is scored from the
+        // places the karts hold AT THAT MOMENT (host's live progress ranks).
+        if (mGpActive && mGpClosing && now >= mGpCloseEndMs) {
+            HostFinishGpRace();
+        }
+        // GP intermission: hold on the results briefly, then arm the next track.
+        if (mGpActive && mState == SessionState::GpIntermission && now >= mGpNextRaceMs) {
+            AdvanceGpRace();
+        }
+    }
+    // (No stuck-state watchdog here: only NetPuppet::Tick can see gGamestate,
+    // and any recovery must know the race scene is really gone. See there.)
+
+    if (mSoloTest && mState == SessionState::Racing && mGhostProvider &&
+        now - mLastStateSendMs >= kStateIntervalMs) {
+        // Same seam as a received State packet, no sockets involved.
+        RemoteState& rs = mRemote[kSoloGhostSlot];
+        rs.snap = mGhostProvider();
+        rs.snap.slot = kSoloGhostSlot;
+        rs.lastUpdateMs = now;
+        rs.valid = true;
+    }
+
+    // Client-server Phase 0: ship our controller state to the host on the same
+    // ~33 Hz seam as State. Client only - the host drives its own kart from its own
+    // pad and would log nothing from itself. Deliberately ordered BEFORE the State
+    // emit: that block bails out of Tick early in two places (a kart that has not
+    // spawned yet, and a guest in a client-server race), and the pad stream a guest
+    // depends on must survive both. Phase 1 has no other source of guest input.
+    if (mRole == Role::Client && mState == SessionState::Racing && mInputProvider &&
+        now - mLastInputSendMs >= kStateIntervalMs) {
+        mLastInputSendMs = now;
+        InputPayload in = mInputProvider();
+        in.slot = mLocalSlot; // authoritative attribution is the SENDER's slot
+        SendPacket(mHostPeer, PacketType::Input, in);
+    }
+
+    // Client-server Phase 2: a guest's pose is produced by the host, so broadcasting
+    // our own is not just redundant - the host would relay our stale view back to
+    // the OTHER guests as authoritative. Skipping the emit is expressed as a
+    // condition rather than an early return precisely so it cannot take the pad send
+    // above (or anything added after it) down with it. mSentRealState stays false:
+    // it gates the mid-race-join stand-in path, and a CS client must keep accepting
+    // the host's poses for its own slot for the whole race.
+    if (mState == SessionState::Racing && mStateProvider &&
+        !(mRole == Role::Client && mClientServerRace) && now - mLastStateSendMs >= kStateIntervalMs) {
+        mLastStateSendMs = now;
+        StatePayload p = mStateProvider();
+        if (p.slot == kNoSlot) {
+            return; // sentinel: our kart is not spawned yet (scene still loading)
+        }
+        mSentRealState = true; // stop accepting the host's stand-in for our slot
+        p.slot = mLocalSlot;
+        if (mRole == Role::Host) {
+            ApplyRankStamp(p); // v11: stamp our own kart's rank from our field
+            auto bytes = Pack(PacketType::State, p);
+            mTransport.Broadcast(bytes, -1); // host relays to every guest
+            // AI filler karts ride the same snapshot seam so guests puppet the
+            // host's traffic instead of simulating their own diverging AI.
+            if (mFillerProvider) {
+                std::vector<StatePayload> fillers;
+                mFillerProvider(fillers);
+                for (const StatePayload& f : fillers) {
+                    StatePayload stamped = f;
+                    ApplyRankStamp(stamped);
+                    auto fbytes = Pack(PacketType::State, stamped);
+                    mTransport.Broadcast(fbytes, -1);
+                }
+            }
+        } else {
+            SendPacket(mHostPeer, PacketType::State, p);
+        }
+    }
+
+}
+
+bool NetSession::ConsumeRemoteState(uint8_t slot, RemoteState& out) {
+    if (slot >= kMaxPlayers || !mRemote[slot].valid) {
+        return false;
+    }
+    out = mRemote[slot];
+    mRemote[slot].valid = false; // consume (puppet layer applies + interpolates)
+    return true;
+}
+
+bool NetSession::ConsumeItemEvent(RemoteItemEvent& out) {
+    if (mItemEvents.empty()) {
+        return false;
+    }
+    out = mItemEvents.front();
+    mItemEvents.pop_front();
+    return true;
+}
+
+void NetSession::BroadcastItemEvent(const EventPayload& ev) {
+    if (mState != SessionState::Racing) {
+        return;
+    }
+    EventPayload relay = ev;
+    // Guests may only ever speak for themselves, so their claim is replaced
+    // with the slot the session assigned them. The host also serializes AI
+    // filler karts, whose events legitimately carry someone else's slot.
+    // Hit and Stow name the *reported owner* rather than the sender (the
+    // victim emits for the puppet whose replica it touched), so their slot
+    // must survive the relay untouched.
+    if (mRole != Role::Host && ev.type != (uint8_t) ItemEvent::Hit &&
+        ev.type != (uint8_t) ItemEvent::Stow) {
+        relay.slot = mLocalSlot;
+    }
+    if (mRole == Role::Host) {
+        auto bytes = Pack(PacketType::Event, relay);
+        mTransport.Broadcast(bytes, -1);
+    } else if (mRole == Role::Client) {
+        // Client proposals go to the host, which relays them once validated.
+        SendPacket(mHostPeer, PacketType::Event, relay);
+    }
+}
+
+void NetSession::BroadcastPause(bool paused) {
+    if (mState != SessionState::Racing || mRole == Role::Offline) {
+        return;
+    }
+    if (mSoloTest) {
+        return; // nothing to tell: no peers, and the local flag is already set
+    }
+    PausePayload p{ paused ? 1 : 0 };
+    auto bytes = Pack(PacketType::Pause, p);
+    mTransport.Broadcast(bytes, -1);
+}
+
+bool NetSession::ConsumeHostPause(bool& paused) {
+    if (!mHasPendingPause) {
+        return false;
+    }
+    mHasPendingPause = false;
+    paused = mPendingPaused != 0;
+    return true;
+}
+
+// -------------------------------------------------------------- inspection
+
+uint8_t NetSession::NumOccupiedSlots() const {
+    uint8_t n = 0;
+    for (const auto& s : mSlots) {
+        if (s.used) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// Picks the lowest character index no occupied slot holds.
+uint8_t NetSession::FirstFreeCharacter(uint8_t exceptSlot) const {
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        if (!IsCharacterTaken(c, exceptSlot)) {
+            return c;
+        }
+    }
+    return 0; // all 8 taken; kMaxPlayers can't exceed that in practice
+}
+
+// -------------------------------------------------------------- internals
+
+void NetSession::HandleEvent(NetEvent& ev) {
+    switch (ev.kind) {
+        case NetEvent::Kind::PeerConnected:
+            SPDLOG_INFO("[Net] Peer {} connected", ev.peer);
+            break;
+        case NetEvent::Kind::PeerDisconnected: {
+            SPDLOG_INFO("[Net] Peer {} disconnected", ev.peer);
+            int8_t slot = SlotOfPeer(ev.peer);
+            if (mRole == Role::Client) {
+                // The host's socket is gone (it Left, or it crashed / the LAN
+                // dropped). Leave() below wipes the status line, so the words go
+                // into the notice that outlives it - see DisconnectNotice().
+                SetDisconnectNotice("Disconnected - the host has left the game");
+                SetStatus("Disconnected from host");
+                Leave();
+                break;
+            }
+            if (slot != -1) {
+                mSlots[slot].used = false;
+                mSlots[slot].peer = -1;
+                memset(&mRemote[slot], 0, sizeof(mRemote[slot]));
+                SendLobbySnapshot();
+                SetStatus("A player left");
+            }
+            mSpectatorNames.erase(ev.peer); // a spectator that left before picking
+            break;
+        }
+        case NetEvent::Kind::Packet:
+            switch (ev.type) {
+                case PacketType::Hello: {
+                    HelloPayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        if (mState == SessionState::Racing) {
+                            AdmitSpectator(ev.peer, p); // v10: spectate, then pick a kart
+                        } else {
+                            HandleHello(ev.peer, p);
+                        }
+                    }
+                    break;
+                }
+                case PacketType::Takeover: {
+                    TakeoverPayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleTakeover(ev.peer, p); // v10: spectator commits to a kart
+                    }
+                    break;
+                }
+                case PacketType::Handoff: {
+                    HandoffPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleHandoff(p);
+                    }
+                    break;
+                }
+                case PacketType::Welcome: {
+                    WelcomePayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleWelcome(p);
+                    }
+                    break;
+                }
+                case PacketType::Lobby: {
+                    LobbyPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleLobby(p);
+                    }
+                    break;
+                }
+                case PacketType::Start: {
+                    StartPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleStart(p);
+                    }
+                    break;
+                }
+                case PacketType::State: {
+                    StatePayload p{};
+                    if (UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleState(p);
+                    }
+                    break;
+                }
+                case PacketType::Event: {
+                    EventPayload p{};
+                    if (UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleEventPacket(p);
+                    }
+                    break;
+                }
+                case PacketType::Select: {
+                    SelectPayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleSelect(ev.peer, p);
+                    }
+                    break;
+                }
+                case PacketType::Input: {
+                    InputPayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleInput(ev.peer, p); // Phase 0: log only
+                    }
+                    break;
+                }
+                case PacketType::Pause: {
+                    PausePayload p{};
+                    if (mRole == Role::Client && mState == SessionState::Racing &&
+                        UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        mPendingPaused = p.paused;
+                        mHasPendingPause = true;
+                    }
+                    break;
+                }
+                case PacketType::Result: {
+                    ResultPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleResult(p);
+                    }
+                    break;
+                }
+                case PacketType::GpStart: {
+                    GpStartPayload p{};
+                    const bool ok = UnpackPayload(ev.payload.data(), ev.payload.size(), p);
+                    if (mRole == Role::Client && ok) {
+                        HandleGpStart(p);
+                    }
+                    // The whole GP overlay on a client (countdown, times, points)
+                    // hangs off mGpActive, which ONLY HandleGpStart sets. Log the
+                    // handshake so a "clients see no GP UI" report is one line to
+                    // interpret instead of a re-reading of every handler.
+                    SPDLOG_INFO("[NetGP] GpStart recv role={} len={} ok={} -> active={} races={}", (int) mRole,
+                                ev.payload.size(), ok, mGpActive, (int) mGpTracks.size());
+                    break;
+                }
+                case PacketType::GpOver: {
+                    GpOverPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleGpOver(p);
+                    }
+                    break;
+                }
+                case PacketType::GpClose: {
+                    GpClosePayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleGpClose(p);
+                    }
+                    SPDLOG_INFO("[NetGP] GpClose recv role={} -> closing={} remainingMs={}", (int) mRole, mGpClosing,
+                                GpCloseRemainingMs());
+                    break;
+                }
+                case PacketType::GpFinish: {
+                    GpFinishPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleGpFinish(p);
+                    }
+                    SPDLOG_INFO("[NetGP] GpFinish recv role={} char={} timeCs={} -> finishers={}", (int) mRole,
+                                p.character, p.timeCs, (int) mGpFinishers.size());
+                    break;
+                }
+                case PacketType::Bye: {
+                    ByePayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleBye(ev.peer, p);
+                    }
+                    break;
+                }
+            }
+            break;
+    }
+}
+
+void NetSession::HandleHello(int peer, const HelloPayload& p) {
+    WelcomePayload welcome{};
+    welcome.slot = kNoSlot;
+    welcome.modsetHash = LocalModsetHash();
+    if (p.protocol != kProtocolVersion) {
+        SetStatus("Client protocol mismatch");
+    } else if (p.modsetHash != 0 && welcome.modsetHash != 0 && p.modsetHash != welcome.modsetHash) {
+        SetStatus("Client mod set mismatch");
+    } else {
+        int8_t slot = FindFreeSlot();
+        if (slot >= 0) {
+            welcome.slot = (uint8_t) slot;
+            mSlots[slot].used = true;
+            mSlots[slot].isLocal = false;
+            mSlots[slot].peer = peer;
+            strncpy(mSlots[slot].name, p.name, kMaxNameLen - 1);
+            mSlots[slot].name[kMaxNameLen - 1] = 0;
+            // Hand out a character right away so two joiners never spawn as
+            // the same racer before either has touched the combo.
+            mSlots[slot].character = FirstFreeCharacter((uint8_t) slot);
+            // One fewer free row for AI: keep the host's CPU pick feasible.
+            const uint8_t freeRows = (uint8_t) (kMaxPlayers - NumOccupiedSlots());
+            if (mCpuCount > freeRows) {
+                mCpuCount = freeRows;
+            }
+            SetStatus("Player joined");
+        } else {
+            SetStatus("Game full, client rejected");
+        }
+    }
+    SendPacket(peer, PacketType::Welcome, welcome);
+    SendLobbySnapshot();
+    // A client arriving while a GP sits between races (GpIntermission is not the
+    // Racing state, so this - not AdmitSpectator - is its entry point) must learn
+    // it joined a Grand Prix too. No-op when mGpActive is false.
+    if (welcome.slot != kNoSlot) {
+        SendGpSnapshot(peer);
+    }
+}
+
+void NetSession::HandleWelcome(const WelcomePayload& p) {
+    if (p.modsetHash != 0 && LocalModsetHash() != 0 && p.modsetHash != LocalModsetHash()) {
+        SetDisconnectNotice("Rejected: the host is running a different set of mods");
+        SetStatus("Host has different mods");
+        Leave();
+        return;
+    }
+    if (p.spectating) {
+        // v10: the host is racing and let us in to watch. No slot yet, so we
+        // stay out of the Racing state (no scene build, no puppet); the roster
+        // snapshots carry the take-over list.
+        mSpectating = true;
+        SetStatus("Spectating - pick a kart to take over");
+        return;
+    }
+    if (p.slot == kNoSlot) {
+        SetDisconnectNotice("The host rejected the join (game full?)");
+        SetStatus("Host rejected us (full?)");
+        Leave();
+        return;
+    }
+    mLocalSlot = p.slot;
+    mSpectating = false;
+    SetStatus("Joined lobby");
+}
+
+void NetSession::HandleLobby(const LobbyPayload& p) {
+    mTrackHash = p.trackId; // clients learn the host's track pick
+    mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        mSlots[i].used = p.slots[i].used != 0;
+        mSlots[i].ready = p.slots[i].ready;
+        mSlots[i].character = p.slots[i].character;
+        mSlots[i].takeable = p.slots[i].takeable; // v10: which karts a spectator may grab
+        strncpy(mSlots[i].name, p.slots[i].name, kMaxNameLen - 1);
+        mSlots[i].name[kMaxNameLen - 1] = 0;
+    }
+    FeedSlot view[kMaxPlayers];
+    FillRosterView(view);
+    NetFeed::Instance().Observe(view);
+}
+
+// Roster in the flat shape NetFeed diffs. Names/characters only; the ready and
+// takeable flags are UI-local concerns that would only produce noise.
+void NetSession::FillRosterView(FeedSlot (&out)[kMaxPlayers]) const {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        out[i].used = mSlots[i].used;
+        out[i].character = mSlots[i].character;
+        memcpy(out[i].name, mSlots[i].name, kMaxNameLen);
+        out[i].name[kMaxNameLen - 1] = 0;
+    }
+}
+
+void NetSession::HandleStart(const StartPayload& p) {
+    // A client still holding no slot is a spectator: this race has no row for it,
+    // so building a race scene would invent a phantom driver. It keeps watching
+    // the take-over list instead. (A mid-race joiner is assigned its slot by
+    // HandleTakeover before its Start arrives, so it is not affected.)
+    if (mRole == Role::Client && mLocalSlot == kNoSlot) {
+        return;
+    }
+    mRaceSeed = p.seed;
+    mTrackHash = p.trackId;
+    mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
+    mStartMask = p.startMask; // v9: every machine must spawn the frozen grid
+    // Phase 2: adopt the host's mode declaration for THIS race. The local cvar is
+    // irrelevant from here on: the host's physics is the truth whether or not this
+    // machine asked for it (a client whose cvar is off still reconciles, or its
+    // puppet would fight a host it cannot see).
+    mClientServerRace = p.clientServer != 0;
+    // Adopt the host's race index rather than counting locally: this is the one
+    // packet that arms every race on every machine, so it is the only place the
+    // number can be kept true for clients and for mid-session joiners alike.
+    if (mGpActive && p.gpRaceIndex != kNoSlot && p.gpRaceIndex < (uint8_t) mGpTracks.size()) {
+        mGpRace = p.gpRaceIndex;
+    }
+    // v9 mid-race join signature: our own slot was still a free row when the
+    // race started, so the Handoff (character + where the kart stands) must
+    // land before the scene builds. The packet order Welcome->Start->Handoff
+    // makes this rarely observable; gate anyway, the packets can straddle a
+    // frame boundary.
+    mAwaitHandoff = mRole == Role::Client && mLocalSlot != kNoSlot &&
+                    (p.startMask & (uint8_t) (1u << mLocalSlot)) == 0;
+    mMidRaceJoin = mAwaitHandoff;
+    // Fresh race: drop the previous race's "Finished" board, exactly as the host
+    // does in StartRace. The exception is the mid-race joiner, for whom this
+    // Start is a REPLAY - its finisher rows just arrived on the GpFinish
+    // snapshot and a clear here would wipe the board it is joining mid-race.
+    if (!mAwaitHandoff) {
+        mGpFinishers.clear();
+    }
+    mSentRealState = false;
+    mSpectating = false; // a spectator that received Start committed via Takeover
+    mState = SessionState::Racing;
+    mStartSeq++;
+    SetStatus("Race started");
+}
+
+void NetSession::HandleHandoff(const HandoffPayload& p) {
+    if (p.slot == kNoSlot || p.slot >= kMaxPlayers) {
+        return;
+    }
+    mHandoff = p;
+    mHasHandoff = true;
+    mAwaitHandoff = false;
+    SetStatus("Taking over a kart mid-race");
+}
+
+void NetSession::SetSelectedTrack(uint32_t trackHash) {
+    if (mRole != Role::Host) {
+        return;
+    }
+    mTrackHash = trackHash;
+    SendLobbySnapshot();
+}
+
+// ------------------------------------------------------------ Grand Prix v13
+//
+// The host owns the map sequence and the scoreboard; clients receive GpStart once,
+// one Result per race and a final GpOver. Every machine recomputes the totals from
+// those Results with the points table GpStart carried, so the standings on the two
+// screens cannot diverge and the host never has to re-send a scoreboard.
+//
+// Between races nobody visits the engine's single-player lobby (that would mean
+// inventing a net lobby scene inside it): both machines stay in a race scene and
+// the next track is loaded underneath it by the hot-swap path that mid-race track
+// changes already use. Only the GP finale leaves the scene.
+
+void NetSession::StartGrandPrix(const std::vector<uint32_t>& trackHashes) {
+    if (mRole != Role::Host || mState != SessionState::Lobby) {
+        return;
+    }
+    GpStartPayload gp{};
+    gp.numTracks = (uint8_t) (trackHashes.size() > kMaxGpTracks ? kMaxGpTracks : trackHashes.size());
+    if (gp.numTracks == 0) {
+        return;
+    }
+    for (uint8_t i = 0; i < gp.numTracks; i++) {
+        gp.trackHashes[i] = trackHashes[i];
+    }
+    memcpy(gp.points, kGpDefaultPoints, sizeof(kGpDefaultPoints));
+    gp.cpuCount = mCpuCount;
+    gp.closeSeconds = mGpCloseSeconds;
+    BeginGp(gp);
+    if (!mSoloTest) {
+        mTransport.Broadcast(Pack(PacketType::GpStart, gp), -1);
+    }
+    StartRace(); // arms race 0 on the GP's first track
+}
+
+void NetSession::BeginGp(const GpStartPayload& p) {
+    mGpTracks.clear();
+    const uint8_t n = p.numTracks > kMaxGpTracks ? kMaxGpTracks : p.numTracks;
+    for (uint8_t i = 0; i < n; i++) {
+        mGpTracks.push_back(p.trackHashes[i]);
+    }
+    memcpy(mGpPointsTable, p.points, sizeof(mGpPointsTable));
+    mCpuCount = p.cpuCount;
+    mGpCloseSeconds = p.closeSeconds != 0 ? p.closeSeconds : kGpDefaultCloseSeconds;
+    // A GP begun from the menu carries zeros here; the same packet replayed to a
+    // mid-session joiner (SendGpSnapshot) carries the CURRENT race index and the
+    // totals banked so far, so the joiner's board starts from the true standing
+    // rather than a wiped one. Presence is seeded from "has scored"; karts that
+    // have not scored yet get registered when this machine's grid arms.
+    mGpRace = p.raceIndex < (uint8_t) mGpTracks.size() ? p.raceIndex : 0;
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        mGpPoints[c] = p.pointsByChar[c];
+        // The host's own participation set, not "has points": a GP that has not
+        // scored yet still has a full field on the board. Derived from points
+        // alone, a client that joins mid-race-1 saw only its own kart until the
+        // first Result arrived.
+        mGpPresent[c] = ((p.presentMask >> c) & 1u) != 0;
+    }
+    mGpExitToLobby = false;
+    mGpClosing = false;
+    mGpCloseEndMs = 0;
+    mGpFinishers.clear();
+    mGpRaceOrders.clear(); // fresh summary for the fresh event (also on a joiner's replay)
+    mGpRaceFinishTimes.clear();
+    mGpEndStartSeq = 0; // a running GP needs no finale watermark
+    mGpActive = true;
+    mTrackHash = mGpTracks.empty() ? 0 : mGpTracks[mGpRace];
+    SetStatus(p.raceIndex == 0 ? "Grand Prix started" : "Joined the Grand Prix");
+}
+
+// GP state replay for a client that joins a RUNNING session. GpStart is the only
+// packet that sets mGpActive, and every client-side GP handler (GpClose, GpFinish,
+// Result) early-returns without it - so a joiner that missed the original
+// broadcast shows no countdown, no finish times and no points forever, even
+// though racing itself works (the track rides in on Start). The host therefore
+// replays the whole GP picture to this one peer: the snapshot (GpStart with the
+// live race index and totals), the closing timer if one runs (GpClose with
+// REMAINING seconds), and every finisher logged this race (GpFinish in arrival
+// order, so the joiner's board ends up byte-identical).
+void NetSession::SendGpSnapshot(int peer) {
+    if (mRole != Role::Host || !mGpActive || mSoloTest) {
+        return;
+    }
+    GpStartPayload gp{};
+    gp.numTracks = (uint8_t) (mGpTracks.size() > kMaxGpTracks ? kMaxGpTracks : mGpTracks.size());
+    for (uint8_t i = 0; i < gp.numTracks; i++) {
+        gp.trackHashes[i] = mGpTracks[i];
+    }
+    memcpy(gp.points, mGpPointsTable, sizeof(gp.points));
+    gp.cpuCount = mCpuCount;
+    gp.closeSeconds = mGpCloseSeconds;
+    gp.raceIndex = mGpRace;
+    memcpy(gp.pointsByChar, mGpPoints, sizeof(gp.pointsByChar));
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        if (mGpPresent[c]) {
+            gp.presentMask |= (uint8_t) (1u << c);
+        }
+    }
+    SendPacket(peer, PacketType::GpStart, gp);
+    if (mGpClosing) {
+        GpClosePayload close{};
+        const uint64_t now = NowMs();
+        const uint64_t rem = mGpCloseEndMs > now ? mGpCloseEndMs - now : 0;
+        close.seconds = (uint16_t) ((rem + 999) / 1000); // round up, never zero
+        if (close.seconds == 0) {
+            close.seconds = 1;
+        }
+        SendPacket(peer, PacketType::GpClose, close);
+    }
+    for (const auto& f : mGpFinishers) {
+        GpFinishPayload fp{};
+        fp.character = f.first;
+        fp.timeCs = f.second;
+        SendPacket(peer, PacketType::GpFinish, fp);
+    }
+}
+
+void NetSession::HandleGpStart(const GpStartPayload& p) {
+    BeginGp(p);
+}
+
+// Score one race locally from a finish order. Host and clients run this on
+// identical data (the host's own provider / the same Result packet), which is why
+// the two scoreboards always agree.
+void NetSession::GpAwardCharOrder(const ResultPayload& res) {
+    uint8_t placeByChar[kNumCharacters];
+    GpPlaceByChar(res.charOrder, placeByChar);
+    GpAwardPoints(placeByChar, mGpPointsTable, mGpPoints);
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        if (placeByChar[c] != kNoSlot) {
+            mGpPresent[c] = true;
+        }
+    }
+    // Archive this race for the finale's map-by-map summary (both machines, one
+    // call each per race, same payload -> identical archives). Indexed by race
+    // number so a stray duplicate could never mis-order the summary; a gap
+    // (shouldn't happen) simply never fills.
+    const size_t slot = mGpRace < kMaxGpTracks ? mGpRace : 0;
+    if (mGpRaceOrders.size() <= slot) {
+        mGpRaceOrders.resize(slot + 1);
+        mGpRaceFinishTimes.resize(slot + 1);
+    }
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        mGpRaceOrders[slot][c] = placeByChar[c];
+        mGpRaceFinishTimes[slot][c] = 0;
+    }
+    for (const auto& f : mGpFinishers) {
+        if (f.first < kNumCharacters) {
+            mGpRaceFinishTimes[slot][f.first] = f.second;
+        }
+    }
+}
+
+void NetSession::HostFinishGpRace() {
+    if (mRole != Role::Host || !mGpActive || mState != SessionState::Racing) {
+        return;
+    }
+    ResultPayload res{};
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        res.charOrder[i] = kNoSlot;
+    }
+    if (mResultProvider) {
+        mResultProvider(res); // authoritative finish order, per character
+    }
+    GpAwardCharOrder(res);
+    mState = SessionState::GpIntermission;
+    mGpClosing = false;
+    mGpNextRaceMs = NowMs() + kGpIntermissionMs;
+    if (!mSoloTest) {
+        mTransport.Broadcast(Pack(PacketType::Result, res), -1);
+    }
+    SetStatus("Race done");
+}
+
+// Owner's rule: the FIRST kart across the line starts a closing countdown for
+// everyone still on track; when it expires each racer keeps the place it was in
+// at that moment. Only the host's clock decides; clients mirror it for display.
+void NetSession::HostBeginGpClose() {
+    if (mRole != Role::Host || !mGpActive || mState != SessionState::Racing || mGpClosing) {
+        return;
+    }
+    mGpClosing = true;
+    mGpCloseEndMs = NowMs() + (uint64_t) mGpCloseSeconds * 1000;
+    if (!mSoloTest) {
+        GpClosePayload close{};
+        close.seconds = mGpCloseSeconds;
+        mTransport.Broadcast(Pack(PacketType::GpClose, close), -1);
+    }
+    SetStatus("Finish line open - closing timer running");
+}
+
+void NetSession::HandleGpClose(const GpClosePayload& p) {
+    // No Racing-state gate: a replayed GpClose from SendGpSnapshot arrives while
+    // this machine is still a spectator with no scene yet. The countdown only
+    // draws once a race scene is live, and a scene that loads a second late just
+    // starts a second lower - cheaper than a second deadline channel.
+    if (!mGpActive || mGpClosing) {
+        return;
+    }
+    mGpClosing = true;
+    mGpCloseEndMs = NowMs() + (uint64_t) (p.seconds ? p.seconds : mGpCloseSeconds) * 1000;
+    SetStatus("First kart finished - finish-line timer running");
+}
+
+uint32_t NetSession::GpCloseRemainingMs() const {
+    const uint64_t now = NowMs();
+    return mGpCloseEndMs > now ? (uint32_t) (mGpCloseEndMs - now) : 0;
+}
+
+// A kart crossed the line. Its place is simply its position in the log, which is
+// why no rank maths is involved anywhere here: the first across IS the winner, and
+// the closing timer only decides the places of the karts still out there.
+void NetSession::HostRecordGpFinish(uint8_t character, uint32_t timeCs) {
+    if (mRole != Role::Host || !mGpActive || character >= kNumCharacters) {
+        return;
+    }
+    for (const auto& f : mGpFinishers) {
+        if (f.first == character) {
+            return; // a kart is recorded once, no matter how often the flag stays up
+        }
+    }
+    mGpFinishers.emplace_back(character, timeCs);
+    if (!mSoloTest) {
+        GpFinishPayload p{};
+        p.character = character;
+        p.timeCs = timeCs;
+        mTransport.Broadcast(Pack(PacketType::GpFinish, p), -1);
+    }
+}
+
+void NetSession::HandleGpFinish(const GpFinishPayload& p) {
+    if (!mGpActive || p.character >= kNumCharacters) {
+        return;
+    }
+    for (const auto& f : mGpFinishers) {
+        if (f.first == p.character) {
+            return;
+        }
+    }
+    mGpFinishers.emplace_back(p.character, p.timeCs);
+}
+
+void NetSession::HandleResult(const ResultPayload& p) {
+    if (!mGpActive || mState != SessionState::Racing) {
+        return; // duplicate/late Result after we already moved on
+    }
+    GpAwardCharOrder(p);
+    mState = SessionState::GpIntermission;
+    mGpClosing = false;
+    SetStatus("Race done");
+}
+
+void NetSession::AdvanceGpRace() {
+    if (mRole != Role::Host || !mGpActive) {
+        return;
+    }
+    if (mGpRace + 1 >= mGpTracks.size()) {
+        GpOverPayload over{};
+        memcpy(over.pointsByChar, mGpPoints, sizeof(over.pointsByChar));
+        mGpActive = false;
+        mGpExitToLobby = true; // race_logic.c seam takes us out of the scene
+        mGpEndStartSeq = mStartSeq; // the finale's shelf-life starts here
+        SetStatus("Grand Prix over");
+        if (!mSoloTest) {
+            mTransport.Broadcast(Pack(PacketType::GpOver, over), -1);
+        }
+        return;
+    }
+    mGpRace++;
+    mGpFinishers.clear(); // fresh board for the next race
+    mTrackHash = mGpTracks[mGpRace];
+    // Spectators skip HandleStart (they have no slot, so no scene to build), which
+    // means the Start carrying the new race index does not reach their bookkeeping.
+    // Hand each one a fresh GP snapshot so their points board stays truthful for as
+    // long as they watch before taking a kart.
+    for (const auto& spectator : mSpectatorNames) {
+        SendGpSnapshot(spectator.first);
+    }
+    StartRace();
+}
+
+void NetSession::HandleGpOver(const GpOverPayload& p) {
+    memcpy(mGpPoints, p.pointsByChar, sizeof(mGpPoints));
+    mGpActive = false;
+    mGpClosing = false;
+    mGpExitToLobby = true;
+    mGpEndStartSeq = mStartSeq; // the finale's shelf-life starts here
+    SetStatus("Grand Prix over");
+}
+
+bool NetSession::GpCharPresent(uint8_t character) const {
+    return character < kNumCharacters && mGpPresent[character];
+}
+
+uint8_t NetSession::GpStandings(uint8_t outOrder[kNumCharacters]) const {
+    return GpStandingsOrder(mGpPoints, mGpPresent, outOrder);
+}
+
+bool NetSession::ConsumeGpExitToLobby() {
+    if (!mGpExitToLobby) {
+        return false;
+    }
+    mGpExitToLobby = false;
+    mState = SessionState::Lobby;
+    return true;
+}
+
+void NetSession::ReturnToLobby() {
+    if (mRole == Role::Offline || mState == SessionState::Lobby || mState == SessionState::Offline) {
+        return;
+    }
+    mState = SessionState::Lobby;
+    mGpExitToLobby = false;
+    mAwaitHandoff = false;
+    // Roster truth resumes immediately: the heartbeat (250 ms) would otherwise
+    // leave a freshly unstuck session looking empty for a quarter second.
+    if (mRole == Role::Host) {
+        SendLobbySnapshot();
+    }
+}
+
+void NetSession::SetCpuCount(uint8_t n) {
+    if (mRole != Role::Host) {
+        return;
+    }
+    const uint8_t freeRows = (uint8_t) (kMaxPlayers - NumOccupiedSlots());
+    mCpuCount = n <= freeRows ? n : freeRows;
+}
+
+// v10: a spectator commits to the kart on that row. Host-authoritative: we just
+// ask and wait for the Welcome(slot) + Start + Handoff that turns us into a
+// driver; the local takeable flag is cleared optimistically so the button does
+// not stay live while the round trip is in flight.
+void NetSession::RequestTakeover(uint8_t slot) {
+    if (mRole != Role::Client || !mSpectating || slot >= kMaxPlayers) {
+        return;
+    }
+    TakeoverPayload p{ slot };
+    SendPacket(mHostPeer, PacketType::Takeover, p);
+    mSlots[slot].takeable = 0;
+    SetStatus("Taking that kart...");
+}
+
+// v11: the host owns the ranking (its field is the only one that has always
+// simulated every kart; a guest's local sort keys on finish-line history it
+// lacks for karts that only exist there as puppets). Every State packet that
+// leaves the host - its own kart, its filler karts, and a relayed guest packet -
+// carries the host's currentRank for that lobby slot.
+void NetSession::ApplyRankStamp(StatePayload& p) {
+    p.rank = kNoRank;
+    if (mRankProvider && p.slot < kMaxPlayers) {
+        p.rank = ClampRank(mRankProvider(p.slot));
+        mStampedRank[p.slot] = p.rank;
+    }
+}
+
+void NetSession::HandleState(const StatePayload& p) {
+    if (p.slot >= kMaxPlayers) {
+        return;
+    }
+    // Client-server Phase 2: on an authoritative host every kart's pose is produced
+    // HERE, so any State a client sends is stale by definition - storing it would
+    // feed the host a guest's divergent view, and relaying it would spread that view
+    // to every other client as gospel. Dropped before store and before relay.
+    // (The host's own karts never come through this door: Tick sends them directly.)
+    if (mRole == Role::Host && mClientServerRace) {
+        return;
+    }
+    // A client records the host's stamp from every packet it sees - including
+    // the echo of its own kart (the host broadcasts relays to all peers), which
+    // is how a client learns ITS OWN rank. The host records through
+    // ApplyRankStamp instead, from its own field.
+    if (mRole != Role::Host) {
+        mStampedRank[p.slot] = ClampRank(p.rank);
+    }
+    if (p.slot == mLocalSlot) {
+        // v9 mid-race join: the host keeps driving the AI kart we are about to
+        // take over and broadcasts it tagged with OUR slot until our first real
+        // snapshot lands. Keep the freshest one so the drop-in lands where
+        // that kart actually is by the time our track finished loading, not
+        // where it stood when we said Hello.
+        // Phase 2: in a client-server race this packet is the host's pose for OUR
+        // slot rather than a stand-in, and we are not broadcasting our own, so it
+        // keeps being stored. Nothing reconciles our kart toward it any more (the
+        // Phase 2 "leash" was removed in rig run 3 - see NetPuppet::UpdatePuppets);
+        // what still needs it is ApplyPendingHandoff, which places a mid-race
+        // joiner on the host's live pose for the kart it is taking over.
+        // mSentRealState stays false on a CS client, which would otherwise latch
+        // this path shut after the first join.
+        if ((!mMidRaceJoin || mSentRealState) && !mClientServerRace) {
+            return; // never puppet ourselves
+        }
+        RemoteState& rs = mRemote[p.slot];
+        rs.snap = p;
+        rs.lastUpdateMs = NowMs();
+        rs.valid = true;
+        return;
+    }
+    StatePayload stored = p;
+    RemoteState& rs = mRemote[p.slot];
+    rs.snap = stored;
+    rs.lastUpdateMs = NowMs();
+    rs.valid = true;
+    if (mRole == Role::Host) {
+        // relay to every other guest, overwriting the sender's rank claim with
+        // the host's authoritative one (a guest cannot rank the field anyway)
+        ApplyRankStamp(stored);
+        auto bytes = Pack(PacketType::State, stored);
+        mTransport.Broadcast(bytes, -1);
+    }
+}
+
+void NetSession::HandleEventPacket(const EventPayload& p) {
+    if (mRole == Role::Host) {
+        // host-side validation: only slots that actually exist may act
+        if (p.slot >= kMaxPlayers || !mSlots[p.slot].used) {
+            return; // unknown slot, drop
+        }
+        auto bytes = Pack(PacketType::Event, p);
+        mTransport.Broadcast(bytes, -1);
+        mItemEvents.push_back({ p }); // host observes its own game too
+    } else {
+        mItemEvents.push_back({ p });
+    }
+}
+
+void NetSession::HandleSelect(int peer, const SelectPayload& p) {
+    int8_t slot = SlotOfPeer(peer);
+    if (slot == -1) {
+        return;
+    }
+    // first-come lock: don't overwrite if another slot already holds it
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (i != (uint8_t) slot && mSlots[i].used && mSlots[i].character == p.character) {
+            return;
+        }
+    }
+    mSlots[slot].character = p.character;
+    SendLobbySnapshot();
+}
+
+// P4a: a client said Bye - it pressed Leave on purpose. Release the slot the
+// same way the PeerDisconnected path does (the used->unused flip is what arms
+// the puppet layer's AI hand-back), with the client's reason in the log so a
+// voluntary exit is distinguishable from a dropped link. The socket teardown
+// that follows will queue one more PeerDisconnected for this peer, which is
+// harmless: SlotOfPeer no longer matches it once the slot is cleared.
+void NetSession::HandleBye(int peer, const ByePayload& p) {
+    const int8_t slot = SlotOfPeer(peer);
+    // WARN so it survives the Release log filter (see SendBye): this line and the
+    // client's SendBye line are the two ends of the same packet, and a report of
+    // "Leave did nothing" is only diagnosable with both present or one absent.
+    SPDLOG_WARN("[Net] Peer {} said Bye: {}", peer, p.reason);
+    if (slot == -1) {
+        return; // already gone, or never had a slot (spectator)
+    }
+    mSlots[slot].used = false;
+    mSlots[slot].peer = -1;
+    memset(&mRemote[slot], 0, sizeof(mRemote[slot]));
+    SendLobbySnapshot();
+    SetStatus("A player left");
+    mSpectatorNames.erase(peer); // a spectator that left before picking
+}
+
+void NetSession::SendLobbySnapshot() {
+    if (mRole != Role::Host) {
+        return;
+    }
+    LobbyPayload p{};
+    p.numSlots = kMaxPlayers;
+    p.gameMode = 0;
+    p.trackId = mTrackHash;
+    p.cpuCount = mCpuCount;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.slots[i].slot = i;
+        p.slots[i].used = mSlots[i].used ? 1 : 0;
+        p.slots[i].ready = mSlots[i].ready;
+        p.slots[i].character = mSlots[i].character;
+        // v10: which free rows hold a kart the host could hand to a spectator.
+        p.slots[i].takeable = (TakeableFlags() & (1u << i)) != 0 ? 1 : 0;
+        // A free row's ROSTER character is meaningless during a race - it is
+        // either the last driver's stale pick or the untouched default (0 =
+        // Mario). A spectator's take-over button names the kart, so publish the
+        // character of the AI kart actually standing on that row (the probe is
+        // the same source the host validates the request against). Without this
+        // every vacant row reads "Mario", and the duplicate labels also trip
+        // ImGui's duplicate-ID assert in the take-over list.
+        if (mState == SessionState::Racing && p.slots[i].takeable && mTakeableProbe != nullptr) {
+            uint8_t kartChar = 0;
+            if (mTakeableProbe(i, kartChar)) {
+                p.slots[i].character = kartChar;
+            }
+        }
+        strncpy(p.slots[i].name, mSlots[i].name, kMaxNameLen - 1);
+    }
+    auto bytes = Pack(PacketType::Lobby, p);
+    mTransport.Broadcast(bytes, -1);
+    // The host never receives its own broadcasts, so it diffs the roster it
+    // just published: guests' joins (and its own rename/pick) appear on its
+    // banner stack the same way they do for everyone else.
+    FeedSlot view[kMaxPlayers];
+    FillRosterView(view);
+    NetFeed::Instance().Observe(view);
+}
+
+int8_t NetSession::FindFreeSlot() const {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (!mSlots[i].used) {
+            return (int8_t) i;
+        }
+    }
+    return -1;
+}
+
+int8_t NetSession::SlotOfPeer(int peer) const {
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (mSlots[i].used && mSlots[i].peer == peer) {
+            return (int8_t) i;
+        }
+    }
+    return -1;
+}
+
+uint8_t NetSession::CountPlayers() const {
+    uint8_t n = 0;
+    for (const auto& s : mSlots) {
+        if (s.used) {
+            n++;
+        }
+    }
+    return n;
+}
+
+void NetSession::SetDisconnectNotice(const char* msg) {
+    strncpy(mDisconnectNotice, msg, sizeof(mDisconnectNotice) - 1);
+    mDisconnectNotice[sizeof(mDisconnectNotice) - 1] = 0;
+    mDisconnectNoticeMs = NowMs();
+}
+
+// P4a: the voluntary-exit notification. Client -> host only; the host never
+// needs to say bye to itself. Queued through the transport, so it flushes on
+// the IO thread before Leave()'s Disconnect() closes the socket.
+void NetSession::SendBye(const char* reason) {
+    if (mRole != Role::Client) {
+        return;
+    }
+    ByePayload p{};
+    strncpy(p.reason, reason, kMaxNameLen - 1);
+    p.reason[kMaxNameLen - 1] = 0;
+    // WARN so it survives the Release log filter: without a line on BOTH ends a
+    // "the host never saw my Leave" report cannot be told apart from "the client
+    // never sent it" (or "the client was an older exe" - see the version line in
+    // Engine.cpp, also WARN for the same reason).
+    SPDLOG_WARN("[Net] SendBye to host peer {} reason='{}'", mHostPeer, p.reason);
+    SendPacket(mHostPeer, PacketType::Bye, p);
+}
+
+void NetSession::SetStatus(const char* msg) {
+    strncpy(mStatus, msg, sizeof(mStatus) - 1);
+    mStatus[sizeof(mStatus) - 1] = 0;
+    SPDLOG_INFO("[Net] {}", mStatus);
+}
+
+} // namespace SK::Net

@@ -1,6 +1,7 @@
 #include "PortMenu.h"
 #include "UIWidgets.h"
 #include "port/Game.h"
+#include "port/Engine.h" // GameEngine::NetplayFpsOverride (frame-rate label)
 #include "ship/window/gui/GuiMenuBar.h"
 #include "ship/window/gui/GuiElement.h"
 #include <variant>
@@ -275,10 +276,47 @@ void PortMenu::AddSettings() {
             }
         })
         .PreFunc([](WidgetInfo& info) {
+            // Label rebuilt every frame, because a live net race raises the frame
+            // rate WITHOUT touching this setting (GameEngine::NetplayFpsOverride, so
+            // it can never leak into config.yml). Left as-is, the menu would read
+            // "Current FPS: Original (30)" while the race was genuinely running 60
+            // and look like the netplay change had not taken effect.
+            // Exactly ONE %d must survive: UIWidgets renders this string with
+            // ImGui::Text(label, *value), i.e. one argument, and that argument is the
+            // saved cvar the slider thumb sits on - so %d stays the saved number and
+            // the boosted one is folded in as literal text by fmt, which leaves the
+            // %d untouched. Otherwise the label and its own thumb would disagree.
+            const int saved = CVarGetInteger("gInterpolationFPS", 30);
+            const uint32_t boosted = GameEngine::NetplayFpsOverride;
+            if (boosted > static_cast<uint32_t>(saved)) {
+                info.name = fmt::format("Current FPS: %d - a net race is running it at {}", saved, boosted);
+            } else {
+                info.name = saved == std::static_pointer_cast<IntSliderOptions>(info.options)->defaultValue
+                                ? "Current FPS: Original (%d)"
+                                : "Current FPS: %d";
+            }
             if (mPortMenu->disabledMap.at(DISABLE_FOR_MATCH_REFRESH_RATE_ON).active)
                 info.activeDisables.push_back(DISABLE_FOR_MATCH_REFRESH_RATE_ON);
         })
         .Options(IntSliderOptions().Tooltip(tooltip).Min(30).Max(maxFps).DefaultValue(30));
+    // Lives here, under the frame rate it affects, rather than down in Developer:
+    // "did the netplay change take effect?" is answered by the slider right above it.
+    AddWidget(path, "Netplay Race Frame Rate", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetNetplay60Hz")
+        // DefaultValue MUST mirror the runtime read, CVarGetInteger("gNetNetplay60Hz",
+        // 1). CheckboxOptions defaults to false, and CVarCheckbox only READS that
+        // default (it never writes it), so leaving it out showed this box unticked
+        // while the code still treated an unset cvar as ON - two different answers to
+        // "is it on?" from one setting.
+        .Options(CheckboxOptions().DefaultValue(true).Tooltip(
+            "On by default, and only ever active while a net race is running. Raises the race to 60 fps at ONE "
+            "logic tick per frame, from the 30 fps at two ticks it would otherwise use. Game speed is unchanged "
+            "(both are 60 logic steps per second); what doubles is how often the network sends and how often "
+            "remote karts are updated, which is what a snapshot's age is measured against. Your Current FPS "
+            "setting above is never modified - the race just runs higher while it lasts, and the slider says so. "
+            "A machine already at 60 or above is left alone. Caveat: the logic rate now depends on holding the "
+            "frame rate, so a PC that cannot reach 60 fps runs the race slow and this switches itself off - most "
+            "likely when two test instances share one machine. Turn off to go back to 30 fps at two ticks."));
     AddWidget(path, "Match Refresh Rate", WIDGET_CVAR_CHECKBOX)
         .CVar("gMatchRefreshRate")
         .Options(CheckboxOptions().Tooltip("Matches interpolation value to the refresh rate of your display."));
@@ -494,6 +532,62 @@ void PortMenu::AddDevTools() {
     AddWidget(path, "Popout Menu", WIDGET_CVAR_CHECKBOX)
         .CVar("gSettings.Menu.Popout")
         .Options(CheckboxOptions().Tooltip("Changes the menu display from overlay to windowed."));
+    AddWidget(path, "Netplay Puppet Debug", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetPuppetDebug")
+        .Options(CheckboxOptions().Tooltip(
+            "Logs one line every 250 ms per remote (puppeted) kart to the console: its distance and angle off the "
+            "camera heading, its height relative to the camera, how far it still has to interpolate, the age of its "
+            "last snapshot in ms, and whether the render pass currently has it inside the camera cull cone. Diagnoses "
+            "a remote kart dropping out of view during an overtake."));
+    AddWidget(path, "Netplay Client-Server (experimental)", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetClientServer")
+        .Options(CheckboxOptions().Tooltip(
+            "ONE machine simulates EVERY kart - the host runs the whole field, guests forward their controller input "
+            "and draw everything they see (their own kart included) from the host's snapshots. One simulation per "
+            "kart means both screens agree on every position, contact and item, so this is the arrangement that makes "
+            "a genuine wheel-to-wheel fight possible: there is no second world to disagree with. Trade-off on the "
+            "guest: its own kart is driven by the host, so a control input shows up about one snapshot later; the "
+            "'Client-Server Own Kart Follow' slider below tunes how tightly it is tracked. Off = classic netplay: "
+            "each machine simulates its own kart at native feel, but the two karts are then simulated on two "
+            "different machines, so each screen naturally draws its own kart in front and a bump can register on one "
+            "screen only - the host still owns item rolls, ranks and race end. Both modes are fully supported; pick "
+            "per what you are testing. Requires the same build on both machines (protocol v20)."));
+    AddWidget(path, "Netplay Force Puppet Model Refresh", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetForcePuppetModelRefresh")
+        .Options(CheckboxOptions().Tooltip(
+            "Workaround for network karts blinking out when they pass close alongside you. A remote kart's animation "
+            "state only mirrors what arrives over the wire, so the engine's own 'reload this kart's model' condition "
+            "can stay unsatisfied while the kart is near enough to fall outside the render cull cones. This raises that "
+            "request every frame instead. On by default; turn it off to compare."));
+    AddWidget(path, "Client-Server Own Kart Follow", WIDGET_CVAR_SLIDER_INT)
+        .CVar("gNetOwnFollowAlphaPercent")
+        .Options(IntSliderOptions()
+                     .Tooltip("Client-server mode only, and only THIS machine's own kart as the guest: how tightly it "
+                              "tracks the position, facing and lean the host sends. Measured effect: 25 % leaves the "
+                              "kart about 5 units behind the host's true pose, 100 % about 1 unit. Diagnostic value: "
+                              "at 100 % we add no smoothing at all, so if the controls still feel wrong the cause is "
+                              "not our filtering (it is that a client-server guest kart is simulated by the host). "
+                              "Frames to close 90 % of one snapshot's step: 25 % takes 8 frames (~265 ms at 30 fps), "
+                              "the 60 % default 2.5 (~84 ms), 100 % snaps on arrival. Read during a client-server "
+                              "race as the guest; harmless elsewhere.")
+                     .Min(25)
+                     .Max(100)
+                     .DefaultValue(60));
+    AddWidget(path, "Remote Kart Follow", WIDGET_CVAR_SLIDER_INT)
+        .CVar("gNetRemoteFollowAlphaPercent")
+        .Options(IntSliderOptions()
+                     .Tooltip("How tightly every REMOTE (network-driven) kart tracks the pose its owner sends - the "
+                              "other player's kart in classic mode. Measured on a two-instance race: at the old 25 % "
+                              "default a following kart settles 3 follow-steps behind its owner, about 5 units - a "
+                              "full contact band - almost entirely ALONG the direction of travel. Both players then "
+                              "see themselves in front, the two machines agree on only a fraction of bumps, and the "
+                              "phantom offset walks karts in and out of the view cone. 75 % settles the lag at a "
+                              "third of a step, under a unit. Lower is smoother but puts the other kart visibly "
+                              "behind him; 100 % removes the lag entirely and instead shows every network update "
+                              "directly, which can look steppy when packets arrive unevenly.")
+                     .Min(25)
+                     .Max(100)
+                     .DefaultValue(75));
     AddWidget(path, "Debug Mode", WIDGET_CVAR_CHECKBOX)
         .CVar("gEnableDebugMode")
         .Callback([](WidgetInfo& info) {

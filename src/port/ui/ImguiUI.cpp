@@ -7,6 +7,7 @@
 #include "Properties.h"
 #include "TrackProperties.h"
 #include "ContentBrowser.h"
+#include "NetOverlay.h"
 
 #include <spdlog/spdlog.h>
 #include <imgui.h>
@@ -86,6 +87,10 @@ void SetupGuiElements() {
     mContentBrowserWindow =
         std::make_shared<TrackEditor::ContentBrowserWindow>("gEditorEnabled", "Content Browser");
     gui->AddGuiWindow(mContentBrowserWindow);
+
+    // LAN race HUD (rank list + join/leave banners). Draws over gameplay;
+    // gated internally to only paint while a net race runs.
+    gui->AddGuiWindow(std::make_shared<SK::Net::NetOverlayWindow>());
 }
 
 void Destroy() {

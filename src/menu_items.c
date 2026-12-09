@@ -319,13 +319,16 @@ const s16 gGlyphDisplayWidth[] = {
 };
 
 char* gCupNames[] = {
-    "mushroom cup",
+    // The net Grand Prix finale prints gCupNames[D_800DC540]; the owner wanted the
+    // cup title they actually see renamed. Lower-case like every other entry - the
+    // glyph table upper-cases on draw - so the ending reads "2 GIRLS 1 CUP".
+    "2 girls 1 cup",
     "flower cup",
     "star cup",
     "special cup",
     "battle",
-    // ????
-    "mushroom cup",
+    // ???? second block (same four cups; index = cup under another CC path)
+    "2 girls 1 cup",
     "flower cup",
     "star cup",
     "special cup",
@@ -2851,7 +2854,11 @@ void func_80095574(void) {
     // in the last moments before the attract timeout let this overwrite the
     // press-start fade's gMenuFadeType mid-fade, hijacking it into the demo
     // with the menu music already faded out. (Vanilla bug.)
-    if (gMenuTimingCounter >= 0x12D && is_screen_being_faded() == 0) {
+    // A netplay lobby keeps no controller activity on this timer, so the
+    // attract reel would otherwise hijack the net race its fade launches:
+    // gDemoMode skips the countdown, drives the karts as AI, and quits to the
+    // start menu on any button press.
+    if (gMenuTimingCounter >= 0x12D && is_screen_being_faded() == 0 && !NetplaySessionActive()) {
         func_8009E230();
         func_800CA0A0();
     }
@@ -5090,12 +5097,20 @@ void func_8009CE64(s32 arg0) {
             var_a1 = 1;
         }
     func_8009CE64_label1:
-        if (var_a1) {
-            gGotoMenu = 9;
-            gCreditsCourseId = TRACK_LUIGI_RACEWAY;
-        } else {
-            gGotoMenu = 1;
-            gMenuSelection = MAIN_MENU;
+        // A net Grand Prix ceremony owns its own ending (NetPuppet::Tick opens
+        // the gate on its schedule). This branch is otherwise the ceremony's
+        // ONLY exit writer, and the still-running race-fade drawer calls it
+        // EVERY frame once the fade completes - unguarded, the ceremony's
+        // 4-frame black counter maxes out the moment the karts reach the
+        // podium and the whole finale blinks away.
+        if (!NetCeremonyHolding()) {
+            if (var_a1) {
+                gGotoMenu = 9;
+                gCreditsCourseId = TRACK_LUIGI_RACEWAY;
+            } else {
+                gGotoMenu = 1;
+                gMenuSelection = MAIN_MENU;
+            }
         }
     } else if (gGamestate == 4) {
         if (gTransitionType[arg0] == 2) {
@@ -12136,7 +12151,9 @@ void func_800ADF48(MenuItem* arg0) {
             case 42:
             case 43:
             case 44:
-                if (is_screen_being_faded() == 0) {
+                // Netplay guests show the pause menu but cannot navigate or
+                // resume it; only the host's Pause packet clears the pause.
+                if (is_screen_being_faded() == 0 && !NetIsGuestClient()) {
                     controller = &gControllers[gIsGamePaused - 1];
                     if ((controller->buttonPressed | controller->stickPressed) & 0x800) {
                         if (D_800F0B50[gModeSelection] < arg0->state) {

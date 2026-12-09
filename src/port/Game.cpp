@@ -31,6 +31,9 @@
 #include "engine/cameras/TourCamera.h"
 #include "engine/cameras/LookBehindCamera.h"
 
+#include "engine/network/NetPuppet.h"
+#include "engine/network/NetSession.h"
+
 #include "engine/TrackBrowser.h"
 #include "engine/RandomItemTable.h"
 #include "engine/sky/Sky.h"
@@ -676,11 +679,12 @@ void CM_SpawnStarterLakitu() {
     }
 
     for (size_t i = 0; i < gPlayerCountSelection1; i++) {
-        // Retry does not respawn actors, therefore, re-use lakitu.
-        if (auto it = GetWorld()->Lakitus.find(i); it != GetWorld()->Lakitus.end()) {
-            if (it->second) {
-                it->second->Activate(OLakitu::STARTER);
-            }
+        // Retry does not respawn actors, therefore, re-use lakitu. A NULL entry
+        // is NOT a lakitu, though: the old CM_Activate* callers below poisoned
+        // this map with operator[] on a missing kart (see ActivateLakitu), so
+        // treat a null entry as absent and spawn.
+        if (auto it = GetWorld()->Lakitus.find(i); it != GetWorld()->Lakitus.end() && it->second) {
+            it->second->Activate(OLakitu::STARTER);
             continue; // Already exists, skip spawning
         }
 
@@ -690,33 +694,49 @@ void CM_SpawnStarterLakitu() {
     }
 }
 
+// Lakitus exist only for this machine's screen-mode players (CM_SpawnStarter-
+// Lakitu spawns i < gPlayerCountSelection1), but on a netplay field the engine's
+// lap/finish announcements run for karts that have none - a mid-race joiner
+// whose kart enters the scene already on lap 2 announces that lap before the
+// starter Lakitu exists at all. Lakitus is a std::unordered_map, so the old
+// Lakitus[playerId]->Activate form INSERTED a null and dereferenced it
+// (joiner crash 2026-11-28, this=NULL in OLakitu::Activate). Look the kart up
+// instead: no Lakitu simply means nobody draws this player's lap sign right now.
+static void ActivateLakitu(s32 playerId, OLakitu::LakituType type) {
+    const auto& lakitus = GetWorld()->Lakitus;
+    const auto it = lakitus.find(playerId);
+    if (it != lakitus.end() && it->second != nullptr) {
+        it->second->Activate(type);
+    }
+}
+
 // Checkered flag lakitu
 void CM_ActivateFinishLakitu(s32 playerId) {
     if ((gDemoMode) || (gGamestate == CREDITS_SEQUENCE)) {
         return;
     }
-    GetWorld()->Lakitus[playerId]->Activate(OLakitu::LakituType::FINISH);
+    ActivateLakitu(playerId, OLakitu::LakituType::FINISH);
 }
 
 void CM_ActivateSecondLapLakitu(s32 playerId) {
     if ((gDemoMode) || (gGamestate == CREDITS_SEQUENCE)) {
         return;
     }
-    GetWorld()->Lakitus[playerId]->Activate(OLakitu::LakituType::SECOND_LAP);
+    ActivateLakitu(playerId, OLakitu::LakituType::SECOND_LAP);
 }
 
 void CM_ActivateFinalLapLakitu(s32 playerId) {
     if ((gDemoMode) || (gGamestate == CREDITS_SEQUENCE)) {
         return;
     }
-    GetWorld()->Lakitus[playerId]->Activate(OLakitu::LakituType::FINAL_LAP);
+    ActivateLakitu(playerId, OLakitu::LakituType::FINAL_LAP);
 }
 
 void CM_ActivateReverseLakitu(s32 playerId) {
     if ((gDemoMode) || (gGamestate == CREDITS_SEQUENCE)) {
         return;
     }
-    GetWorld()->Lakitus[playerId]->Activate(OLakitu::LakituType::REVERSE);
+    ActivateLakitu(playerId, OLakitu::LakituType::REVERSE);
 }
 
 size_t GetCupCursorPosition() {
@@ -988,6 +1008,8 @@ void push_frame() {
     GameEngine::StartAudioFrame();
     GameEngine::Instance->StartFrame();
     thread5_iteration();
+    SK::Net::NetSession::Instance().Tick();
+    SK::Net::NetPuppet::Instance().Tick();
     GameEngine::EndAudioFrame();
     // thread5_game_loop();
     // Graphics_ThreadUpdate();w
@@ -1019,6 +1041,212 @@ void CM_ThrowRuntimeError(const char* fmt, ...) {
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #endif
+
+#include <cctype>
+#include <cstdlib>
+#include <string>
+
+// ---- LAN netplay launch options -------------------------------------------
+// Spaghettify --host [--port N] [--name X] [--char <0-7|name>] [--track <id>]
+// Spaghettify --join <ip> [--port N] [--name X]
+// Runs after CustomEngineInit() so the track registry is populated; anything
+// not passed falls back to the Multiplayer menu page for the rest of the setup.
+namespace {
+
+// Engine character order (gCharacterSelections indices), same list the lobby
+// combo shows. Extra aliases map to their index.
+int ParseNetCharacter(const std::string& s) {
+    if (!s.empty() && isdigit((unsigned char) s[0])) {
+        int i = atoi(s.c_str());
+        return (i >= 0 && i < (int) SK::Net::kNumCharacters) ? i : -1;
+    }
+    static const char* const names[] = { "mario", "luigi", "yoshi", "toad",
+                                         "dk",    "wario", "peach", "bowser" };
+    std::string lower = s;
+    for (char& c : lower) {
+        c = (char) tolower((unsigned char) c);
+    }
+    if (lower == "donkeykong" || lower == "donkey kong") {
+        lower = "dk";
+    }
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (lower == names[i]) {
+            return (int) i;
+        }
+    }
+    return -1;
+}
+
+void ApplyNetLaunchArgs(int argc, char** argv) {
+    using namespace SK::Net;
+    bool host = false, join = false, gotName = false, gotPort = false;
+    bool csMode = false, classicMode = false, puppetDebug = false;
+    bool pace60 = false, noPace60 = false;
+    std::string ip, name = "Player", track, character;
+    uint16_t port = kDefaultPort;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto value = [&](const char* opt) -> const char* {
+            if (i + 1 >= argc) {
+                printf("[net] %s requires a value\n", opt);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (a == "--host") {
+            host = true;
+        } else if (a == "--join") {
+            join = true;
+            if (const char* v = value("--join")) {
+                ip = v;
+            }
+        } else if (a == "--port") {
+            if (const char* v = value("--port")) {
+                port = (uint16_t) atoi(v);
+                gotPort = true;
+            }
+        } else if (a == "--name") {
+            if (const char* v = value("--name")) {
+                name = v;
+                gotName = true;
+            }
+        } else if (a == "--char") {
+            if (const char* v = value("--char")) {
+                character = v;
+            }
+        } else if (a == "--track") {
+            if (const char* v = value("--track")) {
+                track = v;
+            }
+        } else if (a == "--cs") {
+            csMode = true;
+        } else if (a == "--classic") {
+            classicMode = true;
+        } else if (a == "--puppetdebug") {
+            puppetDebug = true;
+        } else if (a == "--60hz") {
+            pace60 = true;
+        } else if (a == "--no60hz") {
+            noPace60 = true;
+        }
+    }
+    // Launcher-pinned toggles. A test run must not depend on a menu checkbox that
+    // survived from some earlier session: the client-server box is read on one
+    // machine only, so a stale tick there silently changes what the OTHER machine
+    // experiences (this cost more than one rig cycle). netplay.bat passes exactly
+    // one of --cs/--classic; a plain double-click launch passes neither and keeps
+    // honouring whatever the Multiplayer menu last saved.
+    if (csMode || classicMode) {
+        CVarSetInteger("gNetClientServer", csMode ? 1 : 0);
+        CVarSave();
+        printf("[net] client-server mode %s (launcher-pinned)\n", csMode ? "ON" : "off");
+    }
+    if (puppetDebug) {
+        CVarSetInteger("gNetPuppetDebug", 1);
+        CVarSave();
+    }
+    // Same stale-checkbox trap as the mode above, and the reason the netplay bats
+    // pass --60hz explicitly: a tick left over in one instance's config from some
+    // earlier comparison run would otherwise silently decide whether this race runs
+    // at 30 or 60 fps, and the two machines would be compared against each other on
+    // different pacing. --no60hz is the escape hatch for a deliberate A/B pass; edit
+    // BOTH bats so the pair stays symmetric, or the comparison means nothing.
+    if (pace60 || noPace60) {
+        // --no60hz wins if both were somehow passed: the conservative choice is the
+        // behaviour that has always worked.
+        const int on = noPace60 ? 0 : 1;
+        CVarSetInteger("gNetNetplay60Hz", on);
+        CVarSave();
+        printf("[net] race frame pacing %s (launcher-pinned for this run)\n", on ? "ON" : "OFF");
+    }
+    if (!host && !join) {
+        // No explicit role on the command line: auto-start whatever the
+        // Multiplayer menu last saved (gMultiplayer.LastRole), so the two test
+        // copies launch straight into their roles without any parameters.
+        const std::string lastRole = CVarGetString("gMultiplayer.LastRole", "");
+        if (lastRole == "host") {
+            host = true;
+        } else if (lastRole == "join") {
+            join = true;
+            if (ip.empty()) {
+                ip = CVarGetString("gMultiplayer.HostIp", "127.0.0.1");
+            }
+        } else {
+            return;
+        }
+        if (!gotName) {
+            name = CVarGetString("gMultiplayer.Name", "Player");
+        }
+        if (!gotPort) {
+            port = (uint16_t) CVarGetInteger("gMultiplayer.Port", (int) kDefaultPort);
+        }
+    }
+    NetSession& net = NetSession::Instance();
+    if (join) {
+        if (!net.JoinGame(ip, name, port)) {
+            printf("[net] --join %s:%u failed\n", ip.c_str(), port);
+        }
+        // Seed the config so a later parameterless launch repeats this role.
+        CVarSetString("gMultiplayer.LastRole", "join");
+        CVarSetString("gMultiplayer.HostIp", ip.c_str());
+        CVarSetString("gMultiplayer.Name", name.c_str());
+        CVarSetInteger("gMultiplayer.Port", port);
+        CVarSave();
+        return;
+    }
+    if (!net.HostGame(name, port)) {
+        printf("[net] --host failed to open port %u\n", port);
+        return;
+    }
+    CVarSetString("gMultiplayer.LastRole", "host");
+    CVarSetString("gMultiplayer.Name", name.c_str());
+    CVarSetInteger("gMultiplayer.Port", port);
+    CVarSave();
+    if (!track.empty()) {
+        std::string want = track;
+        for (char& c : want) {
+            c = (char) tolower((unsigned char) c);
+        }
+        const TrackInfo* found = nullptr;
+        for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
+            if (!info) {
+                continue;
+            }
+            std::string res = info->ResourceName;
+            std::string disp = info->Name;
+            for (char& c : res) {
+                c = (char) tolower((unsigned char) c);
+            }
+            for (char& c : disp) {
+                c = (char) tolower((unsigned char) c);
+            }
+            if (res == want || disp == want) {
+                found = info;
+                break;
+            }
+        }
+        if (found != nullptr) {
+            net.SetSelectedTrack(Fnv1a(found->ResourceName.c_str()));
+        } else {
+            printf("[net] track '%s' not found, host keeps current track\n", track.c_str());
+        }
+    }
+    if (!character.empty()) {
+        int c = ParseNetCharacter(character);
+        if (c >= 0) {
+            net.SetCharacter((uint8_t) c);
+            // Keep the lobby combo restore (MultiplayerWindow) from undoing an
+            // explicit command-line pick.
+            CVarSetInteger("gMultiplayer.Character", c);
+            CVarSave();
+        } else {
+            printf("[net] unknown character '%s'\n", character.c_str());
+        }
+    }
+    printf("[net] hosting on port %u as '%s'\n", port, name.c_str());
+}
+
+} // namespace
 
 #ifdef _WIN32
 int SDL_main(int argc, char** argv) {
@@ -1056,6 +1284,8 @@ extern "C"
 
     CustomEngineInit();
 
+    ApplyNetLaunchArgs(argc, argv);
+
     switch(CVarGetInteger("gSkipIntro", 0)) {
         case 0:
             gMenuSelection = HARBOUR_MASTERS_MENU;
@@ -1081,6 +1311,11 @@ extern "C"
     while (WindowIsRunning()) {
         push_frame();
     }
+    // Persist the window rect: LUS only writes Window.Width/Height/Position on
+    // API-driven resizes, so a dragged window would otherwise reset to the
+    // defaults on the next launch.
+    Ship::Context::GetRawInstance()->GetWindow()->SaveWindowToConfig();
+    Ship::Context::GetRawInstance()->GetConfig()->Save();
     CustomEngineDestroy();
     // GameEngine::Instance->ProcessFrame(push_frame);
     GameEngine::Instance->Destroy();

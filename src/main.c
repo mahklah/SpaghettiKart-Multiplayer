@@ -416,6 +416,16 @@ void read_controllers(void) {
     gControllerFive->stickDepressed =
         (s16) (((gControllerOne->stickDepressed | gControllerTwo->stickDepressed) | gControllerThree->stickDepressed) |
                gControllerFour->stickDepressed);
+    // Client-server: bank our own button edges BEFORE anything can consume them
+    // (check_player_use_item clears Z_TRIG the instant it fires an item) and before
+    // the remote overlay below touches the other pads. No-op offline.
+    NetRecordLocalEdges();
+    // Client-server Phase 1: overlay the pads of guest karts the host drives from
+    // network input. Last, so a guest mapped onto a physical pad index (gControllers
+    // [1..3]) is not clobbered by update_controller, and the sim that runs later in
+    // this frame reads the guest's input the same frame it was applied. Self-gated to
+    // an experimental host; a no-op otherwise and offline.
+    NetApplyRemotePads();
 }
 
 void func_80000BEC(void) {

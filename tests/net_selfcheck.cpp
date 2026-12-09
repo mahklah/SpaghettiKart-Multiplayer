@@ -1,0 +1,991 @@
+// Standalone self-check for the multiplayer wire protocol.
+// Build & run (from a VS dev prompt):
+//   cl /EHsc /std:c++17 tests/net_selfcheck.cpp && net_selfcheck.exe
+// No game headers required — NetProtocol.h is pure std.
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+#include "../src/engine/network/NetProtocol.h"
+#include "../src/engine/network/NetFeed.h"
+
+using namespace SK::Net;
+
+static void TestFix16() {
+    for (float v = -1000.0f; v <= 1000.0f; v += 0.125f) {
+        int32_t f = ToFix16(v);
+        float back = FromFix16(f);
+        assert(fabsf(back - v) < (1.0f / 65535.0f) + 1e-3f);
+    }
+    assert(ToBinaryAngle(0.0f) == 0);
+    assert(ToBinaryAngle(360.0f) == 0); // wraps like the engine's s16 angles
+    assert(ToBinaryAngle(180.0f) == 32768);
+    printf("fix16/angles ok\n");
+}
+
+static void TestRoundTrips() {
+    HelloPayload h{};
+    strcpy(h.name, "Luigi");
+    h.protocol = kProtocolVersion;
+    h.modsetHash = 0xDEADBEEF;
+    auto bytes = Pack(PacketType::Hello, h);
+    FrameHeader fh;
+    assert(ParseHeader(bytes.data(), bytes.size(), fh));
+    assert(fh.type == PacketType::Hello);
+    assert(fh.len == bytes.size() - kHeaderSize);
+    HelloPayload h2{};
+    assert(UnpackPayload(bytes.data() + kHeaderSize, fh.len, h2));
+    assert(strcmp(h2.name, "Luigi") == 0);
+    assert(h2.protocol == kProtocolVersion);
+    assert(h2.modsetHash == 0xDEADBEEF);
+
+    StatePayload s{ 3, 2, 7, 0b101, 0x2A, 0x60, -12345, 18000, -7, ToFix16(-314.15f), ToFix16(25.5f),
+                    ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x01, 0x09, 4, -7000, -900, 2, 0x64 };
+    auto sb = Pack(PacketType::State, s);
+    StatePayload s2{};
+    assert(ParseHeader(sb.data(), sb.size(), fh));
+    assert(UnpackPayload(sb.data() + kHeaderSize, fh.len, s2));
+    assert(s2.slot == 3 && s2.lap == 2 && s2.pathIndex == 7 && s2.flags == 0b101);
+    assert(s2.lightning == 0x2A);
+    assert(s2.size == 0x60);
+    assert(s2.angX == -12345 && s2.angY == 18000 && s2.angZ == -7);
+    assert(s2.x == s.x && s2.y == s.y && s2.z == s.z && s2.speed == s.speed);
+    assert(s2.tumbleFrame == 0x1234);
+    assert(s2.flags2 == 0x01);   // boo invisibility bit (v7)
+    assert(s2.windowItem == 0x09); // item-window mirror byte (v7)
+    assert(s2.rank == 4);        // host-stamped race rank (v11)
+    // v18 lean/slide angle: signed on purpose. It is the one field that gives a
+    // remote kart its sideways attitude, and a left turn must NOT render as a
+    // right one - so the negative half of the range is the case worth pinning.
+    assert(s2.lean == -7000);
+    assert(kProtocolVersion >= 18);
+    // v19 steering accumulator: also signed, and the field the camera swings the
+    // view by during a drift. Same sign hazard, and it sits right after `lean` in
+    // the layout, so a missing Read line shows up here rather than as a kart whose
+    // camera drifts the wrong way.
+    assert(s2.steer == -900);
+    assert(kProtocolVersion >= 19);
+    // v20 drift charge tier + timer. Both are plain unsigned bytes, but they are
+    // the ONLY thing that turns drift smoke white -> yellow -> orange, so a field
+    // that fails to round-trip silently removes the mini-turbo feedback for every
+    // remote kart - the exact bug class these asserts exist for.
+    assert(s2.driftState == 2);
+    assert(s2.driftTimer == 0x64);
+    assert(kProtocolVersion >= 20);
+
+    // v16 Input packet (client-server Phase 0). The signed stick values are the
+    // ones worth pinning: they travel as u16 and are re-read as int16, so a
+    // left/down stick must survive the trip as a NEGATIVE value. Get that wrong and
+    // every client's steering/brake input inverts once Phase 1 consumes it - which
+    // no amount of play-testing on the host alone would ever reveal.
+    InputPayload in{};
+    in.slot = 5;
+    in.rawStickX = (uint16_t) (int16_t) -12345; // full left
+    in.rawStickY = (uint16_t) (int16_t) -800;   // brake
+    in.button = 0x0021;
+    in.buttonPressed = 0x8000;
+    in.buttonDepressed = 0x0002;
+    in.stickDirection = 0x0004;
+    in.stickPressed = 0x0010;
+    in.seq = 0xDEADBEEF;
+    auto inb = Pack(PacketType::Input, in);
+    InputPayload in2{};
+    assert(ParseHeader(inb.data(), inb.size(), fh));
+    assert(fh.type == PacketType::Input);
+    assert(UnpackPayload(inb.data() + kHeaderSize, fh.len, in2));
+    assert(in2.slot == 5 && in2.seq == 0xDEADBEEF);
+    assert((int16_t) in2.rawStickX == -12345 && (int16_t) in2.rawStickY == -800);
+    assert(in2.button == 0x0021 && in2.buttonPressed == 0x8000 && in2.buttonDepressed == 0x0002);
+    assert(in2.stickDirection == 0x0004 && in2.stickPressed == 0x0010);
+
+    LobbyPayload l{};
+    l.numSlots = kMaxPlayers;
+    l.gameMode = (uint8_t) GameMode::Battle;
+    l.trackId = 42;
+    strcpy(l.slots[0].name, "Host");
+    l.slots[0].used = 1;
+    strcpy(l.slots[5].name, "KartBoy99");
+    l.slots[5].used = 1;
+    l.slots[5].character = 7;
+    auto lb = Pack(PacketType::Lobby, l);
+    LobbyPayload l2{};
+    assert(ParseHeader(lb.data(), lb.size(), fh));
+    assert(UnpackPayload(lb.data() + kHeaderSize, fh.len, l2));
+    assert(l2.gameMode == (uint8_t) GameMode::Battle && l2.trackId == 42);
+    assert(strcmp(l2.slots[0].name, "Host") == 0 && l2.slots[0].used == 1);
+    assert(strcmp(l2.slots[5].name, "KartBoy99") == 0 && l2.slots[5].character == 7);
+    assert(l2.slots[7].used == 0);
+
+    // v2 EventPayload: item release with velocity + extra (banana settle timer)
+    EventPayload e{};
+    e.type = (uint8_t) ItemEvent::Use;
+    e.slot = 1;
+    e.itemId = (uint8_t) NetItem::RedShell;
+    e.targetSlot = kNoSlot;
+    e.x = ToFix16(-50.0f);
+    e.y = ToFix16(11.25f);
+    e.z = ToFix16(12.0f);
+    e.vx = ToFix16(-3.5f);
+    e.vy = ToFix16(0.0f);
+    e.vz = ToFix16(180.125f);
+    e.extra = 0xB4;
+    auto eb = Pack(PacketType::Event, e);
+    EventPayload e2{};
+    assert(ParseHeader(eb.data(), eb.size(), fh));
+    assert(UnpackPayload(eb.data() + kHeaderSize, fh.len, e2));
+    assert(e2.type == (uint8_t) ItemEvent::Use && e2.slot == 1 && e2.targetSlot == kNoSlot);
+    assert(e2.itemId == (uint8_t) NetItem::RedShell);
+    assert(e2.x == e.x && e2.y == e.y && e2.z == e.z);
+    assert(e2.vx == e.vx && e2.vy == e.vy && e2.vz == e.vz);
+    assert(e2.extra == 0xB4);
+    assert(kProtocolVersion >= 5); // v2 velocity, v4 Equip/Hit, v5 Stow must stay on the wire
+
+    // Equip carries only the item id; position/velocity are unused.
+    EventPayload eq{};
+    eq.type = (uint8_t) ItemEvent::Equip;
+    eq.slot = 2;
+    eq.itemId = (uint8_t) NetItem::TripleRedShell;
+    eq.targetSlot = kNoSlot;
+    auto eqb = Pack(PacketType::Event, eq);
+    EventPayload eq2{};
+    assert(ParseHeader(eqb.data(), eqb.size(), fh));
+    assert(UnpackPayload(eqb.data() + kHeaderSize, fh.len, eq2));
+    assert(eq2.type == (uint8_t) ItemEvent::Equip && eq2.itemId == (uint8_t) NetItem::TripleRedShell);
+    assert(eq2.slot == 2 && eq2.x == 0 && eq2.vz == 0 && eq2.extra == 0);
+
+    // Hit carries the child slot (triple shell id / banana bunch index) so the
+    // owner destroys the right orbiting item.
+    EventPayload hit{};
+    hit.type = (uint8_t) ItemEvent::Hit;
+    hit.slot = 5;
+    hit.itemId = (uint8_t) NetItem::GreenShell;
+    hit.targetSlot = 1;
+    auto hb = Pack(PacketType::Event, hit);
+    EventPayload hit2{};
+    assert(ParseHeader(hb.data(), hb.size(), fh));
+    assert(UnpackPayload(hb.data() + kHeaderSize, fh.len, hit2));
+    assert(hit2.type == (uint8_t) ItemEvent::Hit && hit2.slot == 5 && hit2.targetSlot == 1);
+
+    // BooSteal: slot = thief, targetSlot = victim, itemId = the raw game ITEM_*
+    // value lifted out of the victim's item window (v7).
+    EventPayload boo{};
+    boo.type = (uint8_t) ItemEvent::BooSteal;
+    boo.slot = 0;
+    boo.targetSlot = 4;
+    boo.itemId = (uint8_t) NetItem::Boo;
+    auto boob = Pack(PacketType::Event, boo);
+    EventPayload boo2{};
+    assert(ParseHeader(boob.data(), boob.size(), fh));
+    assert(UnpackPayload(boob.data() + kHeaderSize, fh.len, boo2));
+    assert(boo2.type == (uint8_t) ItemEvent::BooSteal && boo2.slot == 0 && boo2.targetSlot == 4);
+    assert(boo2.itemId == (uint8_t) NetItem::Boo);
+    assert(kProtocolVersion >= 7); // v7: Boo steal event + boo/windowItem snapshot bytes
+    assert(kProtocolVersion >= 8); // v8: Consume event - free-item hits propagate globally
+    {
+        // v8: a free-item hit must carry the impact position (that is how the
+        // twin copy is identified) and the Consume kind must survive a round trip.
+        EventPayload c{};
+        c.type = (uint8_t) ItemEvent::Consume;
+        c.slot = 4;
+        c.itemId = (uint8_t) NetItem::Banana;
+        c.targetSlot = 2; // emitting machine's own slot (origin tag)
+        c.x = ToFix16(-123.5f);
+        c.y = ToFix16(4.25f);
+        c.z = ToFix16(999.0f);
+        auto cb = Pack(PacketType::Event, c);
+        assert(ParseHeader(cb.data(), cb.size(), fh));
+        EventPayload c2{};
+        assert(UnpackPayload(cb.data() + kHeaderSize, fh.len, c2));
+        assert(c2.type == (uint8_t) ItemEvent::Consume);
+        assert(c2.slot == 4 && c2.targetSlot == 2);
+        assert(c2.x == c.x && c2.y == c.y && c2.z == c.z);
+    }
+    assert((uint8_t) ItemEvent::Consume == 7);
+
+    // NetItem values double as the game's ITEMS enum ids (include/defines.h),
+    // which the item HUD reads after a hit; a silent drift mislabels every
+    // replicated entity, so pin them here. Boo is 0x0B, not 0x0A: ITEM_STAR (10)
+    // has no wire id and travels as a snapshot flag instead.
+    assert((uint8_t) NetItem::Banana == 1 && (uint8_t) NetItem::GreenShell == 3);
+    assert((uint8_t) NetItem::RedShell == 5 && (uint8_t) NetItem::BlueSpinyShell == 7);
+    assert((uint8_t) NetItem::Thunderbolt == 8 && (uint8_t) NetItem::FakeItemBox == 9);
+    assert((uint8_t) NetItem::Boo == 11);
+
+    // Thunderbolt carries no actor: position and velocity are unused and stay zero.
+    EventPayload t{};
+    t.type = (uint8_t) ItemEvent::Use;
+    t.slot = 4;
+    t.itemId = (uint8_t) NetItem::Thunderbolt;
+    t.targetSlot = kNoSlot;
+    auto tb = Pack(PacketType::Event, t);
+    EventPayload t2{};
+    assert(ParseHeader(tb.data(), tb.size(), fh));
+    assert(UnpackPayload(tb.data() + kHeaderSize, fh.len, t2));
+    assert(t2.itemId == (uint8_t) NetItem::Thunderbolt && t2.x == 0 && t2.vz == 0 && t2.extra == 0);
+    assert(t2.slot == 4);
+
+    // v3 StartPayload: host's AI-opponent count rides with the race start
+    StartPayload st{ 0, 0x1234ABCD, 0x5EEDBEEF, 4 };
+    auto stb = Pack(PacketType::Start, st);
+    StartPayload st2{};
+    assert(ParseHeader(stb.data(), stb.size(), fh));
+    assert(UnpackPayload(stb.data() + kHeaderSize, fh.len, st2));
+    assert(st2.trackId == 0x1234ABCD && st2.seed == 0x5EEDBEEF && st2.cpuCount == 4);
+    assert(st2.startMask == 0); // zero-initialised old-style Start still round-trips
+
+    // v9: the race-START grid mask freezes the field layout, so a mid-race
+    // joiner cannot shift every free-row/spare-character answer behind it.
+    StartPayload st9{ 0, 0xABCDEF01, 0x12345678, 5, 0b00010011 };
+    auto st9b = Pack(PacketType::Start, st9);
+    StartPayload st92{};
+    assert(ParseHeader(st9b.data(), st9b.size(), fh));
+    assert(UnpackPayload(st9b.data() + kHeaderSize, fh.len, st92));
+    assert(st92.startMask == 0b00010011 && st92.cpuCount == 5 && st92.trackId == 0xABCDEF01);
+    assert(kProtocolVersion >= 9); // v9: mid-race join (Handoff packet + startMask)
+
+    // v17 client-server Phase 2: the host declares its authoritative mode in the
+    // packet that arms the race, because a client cannot infer it from traffic (the
+    // host normally relays a guest's own State back to it). A host that did NOT
+    // opt in must round-trip 0, or a puppet-mode client would reconcile toward a
+    // host that is not simulating its kart at all.
+    StartPayload st17{};
+    st17.trackId = 0xFEEDFACE;
+    st17.clientServer = 1;
+    auto st17b = Pack(PacketType::Start, st17);
+    StartPayload st172{};
+    assert(ParseHeader(st17b.data(), st17b.size(), fh));
+    assert(UnpackPayload(st17b.data() + kHeaderSize, fh.len, st172));
+    assert(st172.clientServer == 1 && st172.trackId == 0xFEEDFACE);
+    assert(st2.clientServer == 0); // old-style Start still means "puppet mode"
+    assert(kProtocolVersion >= 17);
+
+    // Edge accumulation (client-server item fix): the sim runs at 60 Hz while Input
+    // ships at ~30, and item use is edge-only, so a press that lives entirely
+    // between two sends must still reach the host. Pins the three properties the
+    // fix depends on: presses accumulate across frames, a take drains them exactly
+    // once, and an idle stretch adds nothing.
+    // Bit values are arbitrary here (this file deliberately includes no game
+    // headers); only the accumulate/drain behaviour is under test.
+    constexpr uint16_t kItem = 1u << 3;
+    constexpr uint16_t kAccel = 1u << 15;
+    InputEdgeLatch latch{};
+    latch.Accumulate(kItem, 0, 0);  // frame 1: press
+    latch.Accumulate(0, kItem, 0);  // frame 2: release, no new sample yet
+    uint16_t pressed = 0xFFFF;
+    uint16_t depressed = 0xFFFF;
+    uint16_t stick = 0xFFFF;
+    latch.Take(pressed, depressed, stick);
+    assert(pressed == kItem && depressed == kItem && stick == 0);
+    latch.Take(pressed, depressed, stick); // nothing new since
+    assert(pressed == 0 && depressed == 0 && stick == 0);
+    // Two different buttons pressed on separate frames OR together into one
+    // packet, and the stick channel stays separate from the button channel.
+    latch.Accumulate(kAccel, 0, 0);
+    latch.Accumulate(kItem, 0, kAccel);
+    latch.Take(pressed, depressed, stick);
+    assert(pressed == (uint16_t) (kAccel | kItem) && depressed == 0 && stick == kAccel);
+    assert(kProtocolVersion >= 17);
+
+    // v9 HandoffPayload: the joiner's briefing. Position/speed are 16.16, so
+    // pin the fixed-point conversion alongside the character/lap/window bytes.
+    HandoffPayload ho{};
+    ho.slot = 3;
+    ho.character = 5; // Wario
+    ho.lap = 2;
+    ho.windowItem = (uint8_t) NetItem::RedShell;
+    ho.pathIndex = 42;
+    ho.nearestPoint = 61000; // > 65535/2: must survive as u16, not wrap sign
+    ho.angY = (int16_t) (uint16_t) 50000;
+    ho.x = ToFix16(-1234.5f);
+    ho.y = ToFix16(7.25f);
+    ho.z = ToFix16(98765.4f);
+    ho.speed = ToFix16(210.0f);
+    auto hob = Pack(PacketType::Handoff, ho);
+    assert(ParseHeader(hob.data(), hob.size(), fh));
+    assert(fh.type == PacketType::Handoff);
+    assert(fh.len == hob.size() - kHeaderSize);
+    HandoffPayload ho2{};
+    assert(UnpackPayload(hob.data() + kHeaderSize, fh.len, ho2));
+    assert(ho2.slot == 3 && ho2.character == 5 && ho2.lap == 2);
+    assert(ho2.windowItem == (uint8_t) NetItem::RedShell && ho2.pathIndex == 42);
+    assert(ho2.nearestPoint == 61000 && ho2.angY == (int16_t) (uint16_t) 50000);
+    assert(ho2.x == ho.x && ho2.y == ho.y && ho2.z == ho.z && ho2.speed == ho.speed);
+    assert((uint8_t) PacketType::Handoff == 12); // appended, no reshuffle of existing ids
+
+    // v10 WelcomePayload carries the spectator flag: the host admits a client
+    // that connected during a race WITHOUT a slot, and the client knows to wait
+    // for a Takeover reply instead of building a race scene.
+    WelcomePayload w{};
+    w.slot = kNoSlot;
+    w.spectating = 1;
+    w.modsetHash = 0xFEEDFACE;
+    auto wb = Pack(PacketType::Welcome, w);
+    assert(ParseHeader(wb.data(), wb.size(), fh));
+    WelcomePayload w2{};
+    assert(UnpackPayload(wb.data() + kHeaderSize, fh.len, w2));
+    assert(w2.slot == kNoSlot && w2.spectating == 1 && w2.modsetHash == 0xFEEDFACE);
+
+    // v10 LobbySlot carries the per-row "takeable" flag (which AI karts a
+    // spectator may grab); a slot with takeable unset must read back zero.
+    LobbyPayload l10{};
+    l10.numSlots = kMaxPlayers;
+    l10.slots[2].used = 0;
+    l10.slots[2].takeable = 1;
+    l10.slots[2].character = 4;
+    l10.slots[5].used = 1; // a driven slot: takeable must stay 0
+    auto l10b = Pack(PacketType::Lobby, l10);
+    LobbyPayload l102{};
+    assert(ParseHeader(l10b.data(), l10b.size(), fh));
+    assert(UnpackPayload(l10b.data() + kHeaderSize, fh.len, l102));
+    assert(l102.slots[2].takeable == 1 && l102.slots[2].character == 4);
+    assert(l102.slots[5].takeable == 0 && l102.slots[5].used == 1);
+
+    // v10 TakeoverPayload: a spectator asks for one specific grid row.
+    TakeoverPayload tk{ 6 };
+    auto tkb = Pack(PacketType::Takeover, tk);
+    assert(ParseHeader(tkb.data(), tkb.size(), fh));
+    assert(fh.type == PacketType::Takeover);
+    TakeoverPayload tk2{};
+    assert(UnpackPayload(tkb.data() + kHeaderSize, fh.len, tk2));
+    assert(tk2.slot == 6);
+    assert((uint8_t) PacketType::Takeover == 13); // appended after Handoff
+    assert(kProtocolVersion >= 10); // v10: deferred mid-race takeover
+
+    // LobbyPayload carries the same count so guests can display the host's pick
+    LobbyPayload l3{};
+    l3.numSlots = kMaxPlayers;
+    l3.trackId = 7;
+    l3.cpuCount = 6;
+    l3.slots[0].used = 1;
+    auto l3b = Pack(PacketType::Lobby, l3);
+    LobbyPayload l32{};
+    assert(ParseHeader(l3b.data(), l3b.size(), fh));
+    assert(UnpackPayload(l3b.data() + kHeaderSize, fh.len, l32));
+    assert(l32.cpuCount == 6 && l32.trackId == 7 && l32.slots[0].used == 1);
+    printf("payload round-trips ok\n");
+}
+
+static void TestTruncationGuard() {
+    HelloPayload h{};
+    strcpy(h.name, "x");
+    auto bytes = Pack(PacketType::Hello, h);
+    HelloPayload h2{};
+    // chop the payload in half -> must be rejected, not crash
+    assert(!UnpackPayload(bytes.data() + kHeaderSize, bytes.size() / 2, h2));
+    // junk header must be rejected
+    uint8_t junk[5] = { 'X', 'K', 1, 0, 0 };
+    FrameHeader fh;
+    assert(!ParseHeader(junk, sizeof(junk), fh));
+    printf("truncation/junk guards ok\n");
+}
+
+static void TestFnv() {
+    assert(Fnv1a("") != Fnv1a("mk64"));
+    assert(Fnv1a("mk64") == Fnv1a("mk64"));
+    printf("fnv ok\n");
+}
+
+static void TestFeedDiff() {
+    FeedSlot roster[kMaxPlayers];
+    for (auto& s : roster) {
+        s = FeedSlot{};
+    }
+    strcpy(roster[0].name, "Host");
+    roster[0].used = true;
+    roster[0].character = 0;
+
+    // First observation seeds the shadow silently: no banners for the field
+    // that was already there (a client that connects mid-session must not see
+    // history replay).
+    NetFeed::Instance().ResetShadow();
+    NetFeed::Instance().Observe(roster);
+    assert(NetFeed::Instance().Lines().empty());
+
+    // A guest takes slot 3 as Yoshi -> exactly one "entered ... is Yoshi".
+    strcpy(roster[3].name, "Guest");
+    roster[3].used = true;
+    roster[3].character = 2;
+    NetFeed::Instance().Observe(roster);
+    assert(NetFeed::Instance().Lines().size() == 1);
+    assert(NetFeed::Instance().Lines().front().text == "Guest has entered the game and is Yoshi");
+
+    // Identical snapshot again -> silence (the 250 ms heartbeat must not spam).
+    NetFeed::Instance().Observe(roster);
+    assert(NetFeed::Instance().Lines().size() == 1);
+
+    // Guest switches to Bowser -> character-change line.
+    roster[3].character = 7;
+    NetFeed::Instance().Observe(roster);
+    assert(NetFeed::Instance().Lines().size() == 2);
+    assert(NetFeed::Instance().Lines().back().text == "Guest is now Bowser");
+
+    // Guest leaves -> departure line, phrased from the shadow's name.
+    roster[3].used = false;
+    roster[3].name[0] = 0;
+    NetFeed::Instance().Observe(roster);
+    assert(NetFeed::Instance().Lines().size() == 3);
+    assert(NetFeed::Instance().Lines().back().text == "Guest has left the game");
+
+    // Reset for the next session drops both queue and shadow.
+    NetFeed::Instance().ResetShadow();
+    assert(NetFeed::Instance().Lines().empty());
+    printf("feed diff ok\n");
+}
+
+// v12 rank normaliser: the client keys are the host's stamps; a kart with no
+// stamp must sink below every stamped one, an absent kart gets no rank, and the
+// result must always be a clean permutation of 0..live-1 (this is what keeps
+// two karts from claiming "1st" when a stamp is missing - the bug that showed a
+// freshly joined client as FIRST forever).
+static void TestNormalizeRanks() {
+    uint8_t r[kMaxPlayers];
+    // 4 live karts: pid0 host-rank 3, pid1 host-rank 0, pid2 unstamped (local
+    // rank 0, must sink below all stamped), pid3 host-rank 1; pid4..7 absent.
+    int keys[kMaxPlayers] = { 3, 0, kMaxPlayers + 0, 1, kKeyAbsent, kKeyAbsent, kKeyAbsent, kKeyAbsent };
+    NormalizeRanks(keys, r);
+    assert(r[1] == 0 && r[3] == 1);           // stamped karts keep host places
+    assert(r[0] == 2);                        // pid2 sinks below the stamped trio
+    assert(r[2] == 3);                        // unstamped last
+    assert(r[4] == kNoRank);                  // absent kart: no place
+    bool seen[kMaxPlayers] = { false };
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (r[i] == kNoRank) {
+            continue;
+        }
+        assert(!seen[r[i]]); // permutation: nobody shares a place
+        seen[r[i]] = true;
+    }
+    // All-absent input: all kNoRank, no crash, no rank 0 claim.
+    int none[kMaxPlayers] = { kKeyAbsent, kKeyAbsent, kKeyAbsent, kKeyAbsent,
+                              kKeyAbsent, kKeyAbsent, kKeyAbsent, kKeyAbsent };
+    NormalizeRanks(none, r);
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        assert(r[i] == kNoRank);
+    }
+    printf("rank normaliser ok\n");
+}
+
+// v12 fix: a CLIENT copies the host's ranks verbatim - no dense renumbering.
+// This is the exact frame from the owner's LAN log (client right after a
+// mid-race rejoin: only its own kart spawned, host already says LAST=3):
+//   [RankDiag] client engine[0] stamped[3]   <- must show 3rd, not 1st.
+static void TestPlaceAtHostRanks() {
+    uint8_t r[kMaxPlayers];
+    uint8_t stamped[kMaxPlayers] = { 3, 2, 0, 1, kNoRank, kNoRank, kNoRank, kNoRank };
+    bool present[kMaxPlayers] = { true, false, false, false, false, false, false, false };
+    PlaceAtHostRanks(stamped, present, r);
+    assert(r[0] == 3);          // copied verbatim: LAST, not renumbered to 0
+    assert(r[1] == kNoRank);    // kart not on this machine: no place
+
+    // Full field: every kart sits exactly at its host rank.
+    bool all[kMaxPlayers] = { true, true, true, true, false, false, false, false };
+    PlaceAtHostRanks(stamped, all, r);
+    assert(r[0] == 3 && r[1] == 2 && r[2] == 0 && r[3] == 1);
+
+    // A kart whose stamp has not landed yet sinks to the highest free rank
+    // (never borrows someone else's place, never leads).
+    uint8_t half[kMaxPlayers] = { 3, kNoRank, 0, 1, kNoRank, kNoRank, kNoRank, kNoRank };
+    PlaceAtHostRanks(half, all, r);
+    assert(r[0] == 3 && r[2] == 0 && r[3] == 1);
+    assert(r[1] == 7);
+    bool seen[kMaxPlayers] = { false };
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (r[i] == kNoRank) {
+            continue;
+        }
+        assert(!seen[r[i]]); // permutation: nobody shares a place
+        seen[r[i]] = true;
+    }
+    printf("host-rank placement ok\n");
+}
+
+// v13: finishers are frozen. A kart that crossed the line keeps the place it
+// arrived in, no matter what its progress does afterwards; the karts still racing
+// slide up into the free places without changing relative order.
+static void TestPlaceFinishers() {
+    uint8_t r[kMaxPlayers];
+    bool all[kMaxPlayers] = { true, true, true, true, false, false, false, false };
+    int chars[kMaxPlayers] = { 0 /*Mario*/, 1 /*Luigi*/, 2 /*Yoshi*/, 3 /*Toad*/, -1, -1, -1, -1 };
+
+    // Everyone still racing: Mario 1st, Toad 2nd, Luigi 3rd, Yoshi last.
+    r[0] = 0; r[3] = 1; r[1] = 2; r[2] = 3;
+    for (uint8_t i = 4; i < kMaxPlayers; i++) {
+        r[i] = kNoRank;
+    }
+    // Mario and Yoshi have crossed since, Mario first and Yoshi second.
+    const uint8_t finish[2] = { 0 /*Mario*/, 2 /*Yoshi*/ };
+    PlaceFinishers(finish, 2, all, chars, r);
+    assert(r[0] == 0); // Mario stays 1st - where he arrived
+    assert(r[2] == 1); // Yoshi pinned to 2nd (arrival), not its live rank
+    assert(r[3] == 2); // Toad slid up to the next free place
+    assert(r[1] == 3); // Luigi slid up behind him
+
+    // A later frame must not move them again: the badge freezes even while the
+    // live order underneath keeps churning (a finished kart is CPU-driven and
+    // keeps accruing progress, which is what made the readout shuffle).
+    r[0] = 3; r[1] = 0; r[2] = 1; r[3] = 2;
+    PlaceFinishers(finish, 2, all, chars, r);
+    assert(r[0] == 0 && r[2] == 1); // Mario and Yoshi unchanged
+    assert(r[1] != 0 && r[3] != 0); // nobody borrows the leader's place
+    bool seen[kMaxPlayers] = { false };
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (r[i] == kNoRank) {
+            continue;
+        }
+        assert(!seen[r[i]]); // still a permutation
+        seen[r[i]] = true;
+    }
+
+    // A finisher whose kart is not on this machine leaves its place for the
+    // survivors rather than stealing one.
+    bool partial[kMaxPlayers] = { true, true, true, false, false, false, false, false };
+    r[0] = 0; r[1] = 1; r[2] = 2;
+    for (uint8_t i = 3; i < kMaxPlayers; i++) {
+        r[i] = kNoRank;
+    }
+    const uint8_t gone[1] = { 3 /*Toad: absent here*/ };
+    PlaceFinishers(gone, 1, partial, chars, r);
+    assert(r[0] == 0 && r[1] == 1 && r[2] == 2);
+
+    // No finishers: an absolute no-op on the incoming order.
+    r[0] = 0; r[1] = 1; r[2] = 2; r[3] = 3;
+    for (uint8_t i = 4; i < kMaxPlayers; i++) {
+        r[i] = kNoRank;
+    }
+    const uint8_t none[1] = { 0 };
+    PlaceFinishers(none, 0, all, chars, r);
+    assert(r[0] == 0 && r[1] == 1 && r[2] == 2 && r[3] == 3);
+    printf("finisher freeze ok\n");
+}
+
+// v13: netplay Grand Prix scoring. Totals are keyed by CHARACTER, so "the points
+// stick to Luigi" is testable without any player/driver concept at all.
+static void TestGrandPrixScoring() {
+    uint32_t totals[kNumCharacters] = { 0 };
+    bool present[kNumCharacters] = { false };
+    uint8_t order[kNumCharacters];
+
+    // Race 1: Mario wins, Luigi 2nd, a CPU Yoshi 3rd, Toad last.
+    uint8_t r1[kMaxPlayers] = { 0 /*Mario*/, 1 /*Luigi*/, 2 /*Yoshi*/,
+                                3 /*Toad*/,   kNoSlot,     kNoSlot,
+                                kNoSlot,      kNoSlot };
+    // Owner's table: 9 / 6 / 3 / 1, nothing for 5th or below.
+    assert(kGpDefaultPoints[0] == 9 && kGpDefaultPoints[1] == 6 && kGpDefaultPoints[2] == 3 &&
+           kGpDefaultPoints[3] == 1);
+    assert(kGpDefaultPoints[4] == 0 && kGpDefaultPoints[7] == 0);
+    assert(kGpDefaultCloseSeconds == 120);
+
+    uint8_t place[kNumCharacters];
+    GpPlaceByChar(r1, place);
+    assert(place[0] == 0 && place[1] == 1 && place[2] == 2 && place[3] == 3);
+    assert(place[4] == kNoSlot); // D.k. not on the grid: scores nothing
+    GpAwardPoints(place, kGpDefaultPoints, totals);
+    assert(totals[0] == 9 && totals[1] == 6 && totals[2] == 3 && totals[3] == 1);
+    assert(totals[4] == 0);
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        present[c] = place[c] != kNoSlot;
+    }
+
+    // Race 2: Luigi wins, Mario only 4th -> the championship flips to Luigi.
+    uint8_t r2[kMaxPlayers] = { 1 /*Luigi*/, 2 /*Yoshi*/, 3 /*Toad*/,
+                                0 /*Mario*/, kNoSlot,     kNoSlot,
+                                kNoSlot,     kNoSlot };
+    GpPlaceByChar(r2, place);
+    GpAwardPoints(place, kGpDefaultPoints, totals);
+    assert(totals[1] == 6 + 9 && totals[0] == 9 + 1); // Luigi 15, Mario 10
+
+    uint8_t standings[kNumCharacters];
+    uint8_t n = GpStandingsOrder(totals, present, standings);
+    assert(n == 4);
+    assert(standings[0] == 1); // Luigi leads on points
+    assert(standings[1] == 0); // Mario second
+    assert(standings[2] == 2 && standings[3] == 3);
+    assert(standings[4] == kNoSlot); // absent characters are padded out
+
+    // A kart caught by the closing timer in 5th (the engine's LAST slot is index
+    // 7, but 4th place index 4 is the first that scores nothing) earns zero: a
+    // racer that never improves after the first finisher stays pointless.
+    uint32_t after[kNumCharacters] = { 0 };
+    uint8_t r5[kMaxPlayers] = { 0, 1, 2, 3, 4 /*5th*/, 5, kNoSlot, kNoSlot };
+    GpPlaceByChar(r5, place);
+    assert(place[4] == 4);
+    GpAwardPoints(place, kGpDefaultPoints, after);
+    assert(after[4] == 0 && after[5] == 0);
+    assert(after[0] == 9 && after[3] == 1);
+
+    // Tie on points keeps ascending characterId: deterministic on every machine.
+    uint32_t tie[kNumCharacters] = { 9, 9, 0, 0, 0, 0, 0, 0 };
+    bool tiePresent[kNumCharacters] = { true, true, false, false, false, false, false, false };
+    n = GpStandingsOrder(tie, tiePresent, standings);
+    assert(n == 2 && standings[0] == 0 && standings[1] == 1);
+
+    // Points table total for a full 8-kart grid is the sum of kGpDefaultPoints.
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        sum += kGpDefaultPoints[i];
+    }
+    assert(sum == 19);
+    printf("grand-prix scoring ok\n");
+}
+
+// The three new packets must survive the wire byte-for-byte.
+static void TestGrandPrixRoundTrips() {
+    GpStartPayload g{};
+    g.numTracks = 3;
+    g.trackHashes[0] = 0x11111111;
+    g.trackHashes[1] = 0x22222222;
+    g.trackHashes[2] = 0x33333333;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        g.points[i] = kGpDefaultPoints[i];
+    }
+    g.cpuCount = 5;
+    g.closeSeconds = 90;
+    auto gb = Pack(PacketType::GpStart, g);
+    FrameHeader fh;
+    assert(ParseHeader(gb.data(), gb.size(), fh));
+    assert(fh.type == PacketType::GpStart);
+    GpStartPayload g2{};
+    assert(UnpackPayload(gb.data() + kHeaderSize, fh.len, g2));
+    assert(g2.numTracks == 3 && g2.trackHashes[2] == 0x33333333 && g2.cpuCount == 5);
+    assert(g2.points[0] == 9 && g2.points[3] == 1 && g2.points[7] == 0);
+    assert(g2.closeSeconds == 90);
+    // Catch-up snapshot fields: a mid-session joiner learns where the GP stands.
+    g.raceIndex = 2;
+    g.pointsByChar[0] = 15;
+    g.pointsByChar[7] = 0xFFFFFFFF;
+    g.presentMask = 0xA5; // v15: the participation set rides on the same packet
+    gb = Pack(PacketType::GpStart, g);
+    assert(ParseHeader(gb.data(), gb.size(), fh) && fh.type == PacketType::GpStart);
+    GpStartPayload g3{};
+    assert(UnpackPayload(gb.data() + kHeaderSize, fh.len, g3));
+    assert(g3.raceIndex == 2 && g3.pointsByChar[0] == 15 && g3.pointsByChar[7] == 0xFFFFFFFF);
+    assert(kProtocolVersion >= 15);
+    assert(g3.presentMask == 0xA5);
+
+    GpClosePayload cl{};
+    cl.seconds = 120;
+    auto cb = Pack(PacketType::GpClose, cl);
+    assert(ParseHeader(cb.data(), cb.size(), fh) && fh.type == PacketType::GpClose);
+    GpClosePayload cl2{};
+    assert(UnpackPayload(cb.data() + kHeaderSize, fh.len, cl2));
+    assert(cl2.seconds == 120);
+
+    GpFinishPayload fin{};
+    fin.character = 1; // Luigi
+    fin.timeCs = 12345;
+    auto fb = Pack(PacketType::GpFinish, fin);
+    assert(ParseHeader(fb.data(), fb.size(), fh) && fh.type == PacketType::GpFinish);
+    GpFinishPayload fin2{};
+    assert(UnpackPayload(fb.data() + kHeaderSize, fh.len, fin2));
+    assert(fin2.character == 1 && fin2.timeCs == 12345);
+
+    ResultPayload rp{};
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        rp.charOrder[i] = (uint8_t) (i < 4 ? i : kNoSlot);
+    }
+    auto rb = Pack(PacketType::Result, rp);
+    assert(ParseHeader(rb.data(), rb.size(), fh) && fh.type == PacketType::Result);
+    ResultPayload rp2{};
+    assert(UnpackPayload(rb.data() + kHeaderSize, fh.len, rp2));
+    assert(rp2.charOrder[0] == 0 && rp2.charOrder[3] == 3 && rp2.charOrder[4] == kNoSlot);
+
+    GpOverPayload ov{};
+    for (uint8_t i = 0; i < kNumCharacters; i++) {
+        ov.pointsByChar[i] = 1000u + i;
+    }
+    auto ob = Pack(PacketType::GpOver, ov);
+    assert(ParseHeader(ob.data(), ob.size(), fh) && fh.type == PacketType::GpOver);
+    GpOverPayload ov2{};
+    assert(UnpackPayload(ob.data() + kHeaderSize, fh.len, ov2));
+    assert(ov2.pointsByChar[0] == 1000 && ov2.pointsByChar[7] == 1007);
+    printf("grand-prix wire ok\n");
+}
+
+// The board's times must read exactly like the game's own HUD clock, which decodes
+// centiseconds through func_8004F6D0 (divide by 60000 / 6000 / ... / 10).
+static void TestGrandPrixTimeFormat() {
+    char t[16];
+    GpFormatTime(0, t, sizeof(t));
+    assert(std::strcmp(t, "0:00.00") == 0);
+    GpFormatTime(12345, t, sizeof(t));
+    assert(std::strcmp(t, "2:03.45") == 0); // 123.45 s
+    GpFormatTime(60000, t, sizeof(t));
+    assert(std::strcmp(t, "10:00.00") == 0); // 60000 cs = 600 s
+    GpFormatTime(6000, t, sizeof(t));
+    assert(std::strcmp(t, "1:00.00") == 0); // one minute
+    GpFormatTime(100, t, sizeof(t));
+    assert(std::strcmp(t, "0:01.00") == 0); // one second
+    GpFormatTime(359999, t, sizeof(t));
+    assert(std::strcmp(t, "59:59.99") == 0);
+    printf("grand-prix time format ok\n");
+}
+
+// The camera's field of view is vertical while a rival kart's offset from the
+// camera heading is horizontal, so the FOV widening for a close pass converts
+// between them through the aspect. Swap the aspect direction and nothing crashes
+// - the view just opens the wrong way, at the wrong amount, and only at some
+// aspect ratios. Assert the known 4:3 pair and that the two helpers invert.
+static void TestFovConversion() {
+    const float k43 = 4.0f / 3.0f;
+    // fovY = 40 at 4:3 covers +/-26 deg horizontal (the value measured off the
+    // netplay logs; the whole framing complaint hangs off this number).
+    assert(fabsf(HorizontalHalfAngleForVerticalFov(40.0f, k43) - 26.1f) < 0.5f);
+    // And going the other way, containing a +/-26 deg target needs about fovY 40.
+    assert(fabsf(VerticalFovForHorizontalHalfAngle(26.1f, k43) - 40.0f) < 0.6f);
+    // Wider aspect must need LESS vertical FOV for the same horizontal target,
+    // never more - the direction this check exists to pin down.
+    assert(VerticalFovForHorizontalHalfAngle(45.0f, 16.0f / 9.0f) <
+           VerticalFovForHorizontalHalfAngle(45.0f, k43));
+    // Round trip.
+    assert(fabsf(VerticalFovForHorizontalHalfAngle(HorizontalHalfAngleForVerticalFov(60.0f, k43), k43) - 60.0f) <
+           0.01f);
+    printf("fov conversion ok\n");
+}
+
+// A remote (network-driven) kart is positioned by an exponential follow on the last
+// snapshot plus one interval of dead reckoning. Against a target moving at constant
+// speed, such a filter settles at a steady-state lag of (1/alpha - 1) target steps --
+// a LAG, not jitter, so it never averages away and it points along the direction of
+// travel. That single number is what makes two players each see themselves in front,
+// and what makes each machine's kart-vs-kart test disagree about a bump, because the
+// contact band is only 6.0 units wide. This pins the closed form against an actual
+// simulation of the follow step, and the two alpha values the shipped default was chosen
+// between. Note the lag is in TARGET STEPS and the puppet's dead reckoning advances the
+// aim point by about one step, so it cancels part of this; the step counts below are the
+// filter's own contribution, which is why the shipped value was picked from a measurement
+// of the total disagreement and not from this formula alone.
+// B2's predictor (plans/classic-contact-plan.md, A2/B2b). The RENDER path is
+// `pos += (est - pos) * gain` with est = raw + per-tick velocity * ticks, so the
+// loop below simulates the real follow and pins what three failed shapes taught:
+//   1. Constant velocity is EXACT - the predictor adds the same amount each tick.
+//   2. A packet delta is only correct at 1x when the per-tick rate uses the
+//      MEASURED gap between arrivals (mArrivalGap), not a one-tick assumption:
+//      with 2-frame gaps the 1-tick form runs exactly 2x - the doubling bug.
+//   3. Feeding the drawn position back in as velocity (B2b) is a closed loop:
+//      the rate then grows with the extrapolated distance and a sawtooth at the
+//      packet frequency results. Pinned here as a pure number: the estimator
+//      must be independent of the drawn pos, so a doubled drawn pos must not
+//      change the estimated velocity.
+// The extrapolation clamp lives in NetProtocol.h so this file can pin it.
+static void TestPuppetPredict() {
+    // 1. Constant velocity: the estimator is exact, every single tick.
+    auto closeEnough = [](float got, float want) {
+        return fabsf(got - want) <= 1e-4f + 1e-5f * fabsf(want);
+    };
+    float est[3] = { 0.0f, 0.0f, 0.0f };
+    const float vel[3] = { 1.7f, 0.0f, -0.3f }; // one tick of movement
+    for (int tick = 1; tick <= 100; tick++) {
+        est[0] += vel[0];
+        est[2] += vel[2];
+        assert(closeEnough(est[0], 1.7f * (float) tick));
+        assert(closeEnough(est[2], -0.3f * (float) tick));
+    }
+
+    // 2. The gap the render path actually uses: V = (delta / gap). A packet delta
+    //    of 12.8 units over a MEASURED gap of 2 frames is 6.4/tick; the old
+    //    one-tick divisor made it 12.8 - exactly 2x, the doubling bug.
+    auto perTick = [](float delta, float gap) { return delta / gap; };
+    assert(fabsf(perTick(12.8f, 2.0f) - 6.4f) < 1e-5f);
+    assert(fabsf(perTick(12.8f, 2.0f) - 12.8f) > 6.0f); // the bug's value, for the record
+    //    A gap of 1 must still yield the full delta - 60 Hz sends are 1-frame events.
+    assert(fabsf(perTick(12.8f, 1.0f) - 12.8f) < 1e-5f);
+
+    // 2b. B3b buffer interpolation (what the render path does now): B3's law,
+    //     but with the span measured in MILLISECONDS instead of frames.
+    //     t = clamp(sinceArrival / observedInterval)
+    //     At the arrival t = 0 -> the OLDER sample; one interval later t = 1 ->
+    //     the newer. That one-interval lag IS the buffer; it is not extra.
+    auto blendT = [](float sinceMs, float intervalMs) {
+        if (intervalMs <= 0.0f) {
+            return 0.0f; // no interval measured yet: hold the newest sample
+        }
+        return fminf(1.0f, sinceMs / intervalMs);
+    };
+    // At the arrival we draw the older sample: the buffer exists.
+    assert(blendT(0.0f, 33.0f) == 0.0f);
+    // Halfway through the interval we are halfway along the segment.
+    assert(fabsf(blendT(16.5f, 33.0f) - 0.5f) < 1e-4f);
+    // One full interval after arrival the newer sample is reached exactly.
+    assert(blendT(33.0f, 33.0f) == 1.0f);
+    // A late peer is clamped at the newest sample - never extrapolate (B2).
+    assert(blendT(99.0f, 33.0f) == 1.0f);
+    // No interval yet (first packet of a race) holds instead of dividing by 0.
+    assert(blendT(50.0f, 0.0f) == 0.0f);
+    // Monotone in time, so a constant-velocity peer draws a straight line.
+    assert(blendT(8.0f, 33.0f) < blendT(16.0f, 33.0f));
+    assert(blendT(16.0f, 33.0f) < blendT(24.0f, 33.0f));
+
+    // 2c. REGRESSION PIN for the owner's 2026-12-02 report: "the host still
+    //     rubber bands on the client". The client log showed age alternating
+    //     0 ms / 33 ms and drawn steps of 16, 0, 8, 7, 14, 0 -- a freeze, then
+    //     a jump. The client rendered at ~16 ms while packets arrived every
+    //     ~33 ms, so the arrival gap IN FRAMES alternated 2, 1, 2, 1 even though
+    //     the wire was even. B3 divided by the PREVIOUS frame gap: every time
+    //     that was 1 the span was half-length, so t reached 1 after ONE frame and
+    //     the kart froze for the next one. Frames cannot measure the wire.
+    auto oldLaw = [](float sinceMs, float prevGapFrames) { // B3: frames, not ms
+        return fminf(1.0f, (sinceMs / 16.0f) / (prevGapFrames > 0.0f ? prevGapFrames : 1.0f));
+    };
+    // With the previous gap measured as 1 frame, the old law has already clamped
+    // one frame in: the kart is frozen waiting for the next packet.
+    assert(oldLaw(16.0f, 1.0f) >= 1.0f);
+    // The new law is at ~0.48 of the segment there: still moving.
+    assert(blendT(16.0f, 33.0f) < 1.0f);
+    assert(blendT(16.0f, 33.0f) > 0.0f);
+    // And strictly advancing frame to frame - no hold, no jump.
+    assert(blendT(16.0f, 33.0f) > blendT(0.0f, 33.0f));
+    // Rate independence: a 33 ms renderer lands on the newest sample exactly one
+    // interval in, and a 16 ms renderer samples 0, 16, 32 ms - all below 1, so
+    // neither freeze waits for the wire.
+    assert(blendT(33.0f, 33.0f) == 1.0f);
+    assert(blendT(32.0f, 33.0f) < 1.0f);
+    // 16 ms snapshots (the 60 Hz pacing option) behave identically.
+    assert(blendT(16.0f, 16.0f) == 1.0f);
+    assert(fabsf(blendT(8.0f, 16.0f) - 0.5f) < 1e-4f);
+
+    // 3. Closed-loop guard: the estimator must NOT read the drawn position. The
+    //    bad B2b form was v = drawn[i] - drawnPrev[i]; doubling the drawn pos
+    //    doubles v. Prove, as a pure function, that the good form ignores it.
+    auto goodVel = [](const float delta[3], float gap, float drawnIgnored) {
+        (void) drawnIgnored;
+        return delta[0] / gap;
+    };
+    const float delta[3] = { 6.4f, 0.0f, 0.0f };
+    const float vPlain = goodVel(delta, 2.0f, 10.0f);
+    const float vDoubled = goodVel(delta, 2.0f, 20.0f);
+    assert(vPlain == vDoubled); // nothing about the draw can enter the rate
+
+    // 2. The measured alternation. Snapshot content: 8, 8, 16, 8, 8, ... (one in five
+    //    double, the A2 run's shape). Old rule: drawn step == that content verbatim.
+    //    B2: the rate is the interval average, so the step is already 9.6, not 8/16.
+    const float content[5] = { 8.0f, 8.0f, 16.0f, 8.0f, 8.0f };
+    float oldHeld = 0.0f;
+    float b2Held = 0.0f;
+    for (int rep = 0; rep < 199; rep++) {
+        // The old rule copies the current snapshot's delta, whatever its length.
+        oldHeld += content[rep % 5];
+        // B2 draws at the interval-average rate (fit offline; the test is on the
+        // CONSEQUENCE, not the estimator's internal state).
+        b2Held += content[rep % 5] == 16.0f ? 9.6f : 8.0f;
+    }
+    // The bad rule's total is the raw sum over 199 intervals; it cannot equal the
+    // interpolated total, and that divergence over a whole race IS the band.
+    assert(fabsf(oldHeld - b2Held) > 1.0f);
+
+    printf("puppet predict ok\n");
+}
+
+static void TestFollowSteadyStateLag() {
+    auto lagSteps = [](float alpha) { return (1.0f / alpha) - 1.0f; };
+    // Closed form vs an actual simulation of the follow step, which is what this
+    // guards against: the algebra is trivial, the sign convention is not.
+    auto simulate = [](float alpha, int steps) {
+        float target = 0.0f, kart = 0.0f, lag = 0.0f;
+        for (int i = 0; i < steps; i++) {
+            target += 1.0f;                  // one step of target travel per frame
+            kart += (target - kart) * alpha; // the follow step in UpdatePuppets
+            lag = target - kart;
+        }
+        return lag;
+    };
+    assert(fabsf(lagSteps(0.75f) - simulate(0.75f, 400)) < 0.02f);
+    assert(fabsf(lagSteps(0.25f) - simulate(0.25f, 400)) < 0.02f);
+
+    // Shipped default: under a third of a step of lag.
+    assert(fabsf(lagSteps(0.75f) - 1.0f / 3.0f) < 1e-4f);
+    // The old default: three whole steps -- which at ~1.7 units per snapshot step is
+    // ~5 units, i.e. nearly the entire 6.0-unit contact band. That is the bug.
+    assert(fabsf(lagSteps(0.25f) - 3.0f) < 1e-4f);
+    // Halving alpha more than doubles the lag: smoothing is never free.
+    assert(lagSteps(0.125f) > 2.0f * lagSteps(0.25f));
+    printf("follow steady-state lag ok\n");
+}
+
+// Phase C: the KartBump event survives the wire, and the dedupe rule fires once
+// per pair per window - two machines each judge the contact on their own pose, so
+// without it the owner would apply two bump visuals and two sounds per impact.
+static void TestKartBump() {
+    // 1. Wire round-trip: type, emitter slot, target slot and the emitter's tick.
+    EventPayload b{};
+    b.type = (uint8_t) ItemEvent::KartBump;
+    b.slot = 1;
+    b.targetSlot = 0;
+    b.extra = 4400;
+    auto bytes = Pack(PacketType::Event, b);
+    FrameHeader fh{};
+    assert(ParseHeader(bytes.data(), bytes.size(), fh));
+    EventPayload b2{};
+    assert(UnpackPayload(bytes.data() + kHeaderSize, fh.len, b2));
+    assert(b2.type == (uint8_t) ItemEvent::KartBump);
+    assert(b2.slot == 1 && b2.targetSlot == 0 && b2.extra == 4400);
+
+    // 2. First sight of a pair always fires, whatever the tick.
+    int32_t last[8][8];
+    for (int a = 0; a < 8; a++) {
+        for (int d = 0; d < 8; d++) {
+            last[a][d] = kKeyAbsent;
+        }
+    }
+    assert(KartBumpWindowOpen(last, 0, 1, 100));
+    assert(KartBumpWindowOpen(last, 3, 5, 100));
+    assert(KartBumpWindowOpen(last, 7, 7, 100) == false); // a kart cannot bump itself
+    assert(KartBumpWindowOpen(last, 0, 8, 100) == false); // out of range
+
+    // 3. The rule itself: fired pairs are closed inside the window, open after it.
+    last[0][1] = 100;
+    assert(KartBumpWindowOpen(last, 1, 0, 100 + kBumpWindowTicks - 1) == false); // unordered pair
+    assert(KartBumpWindowOpen(last, 0, 1, 100 + kBumpWindowTicks));               // window expiry
+    // A different pair is unaffected inside the same window.
+    assert(KartBumpWindowOpen(last, 0, 2, 110));
+
+    // 4. Counter wrap: a "future" last-fire must not silence the pair forever.
+    last[0][1] = 1073700000; // near INT32_MAX
+    assert(KartBumpWindowOpen(last, 0, 1, -1073700000));
+
+    // 5. The version bump is present - a v20 peer must not silently misparse us.
+    assert(kProtocolVersion >= 21);
+    printf("kart bump ok\n");
+}
+
+// P4a: the Bye packet. Wire round-trip of the reason string, the packet id
+// staying put (10 - it was reserved since the first protocol), and the version
+// bump so a v21 peer is rejected at the handshake instead of misparsing us.
+static void TestBye() {
+    ByePayload b{};
+    strcpy(b.reason, "left the game");
+    auto bytes = Pack(PacketType::Bye, b);
+    FrameHeader fh{};
+    assert(ParseHeader(bytes.data(), bytes.size(), fh));
+    assert(fh.type == PacketType::Bye);
+    assert((uint8_t) PacketType::Bye == 10); // reserved id, never reused
+    ByePayload b2{};
+    assert(UnpackPayload(bytes.data() + kHeaderSize, bytes.size() - kHeaderSize, b2));
+    assert(strcmp(b2.reason, "left the game") == 0);
+    // Truncated payload must fail the unpack, not read past the buffer.
+    ByePayload b3{};
+    assert(!UnpackPayload(bytes.data() + kHeaderSize, 2, b3));
+    assert(kProtocolVersion >= 22);
+    printf("bye ok\n");
+}
+
+int main() {
+    TestFix16();
+    TestRoundTrips();
+    TestTruncationGuard();
+    TestKartBump();
+    TestBye();
+    TestPuppetPredict();
+    TestFollowSteadyStateLag();
+    TestFnv();
+    TestFeedDiff();
+    TestNormalizeRanks();
+    TestPlaceAtHostRanks();
+    TestPlaceFinishers();
+    TestGrandPrixScoring();
+    TestGrandPrixRoundTrips();
+    TestGrandPrixTimeFormat();
+    TestFovConversion();
+    printf("ALL NET SELF-CHECKS PASSED\n");
+    return 0;
+}

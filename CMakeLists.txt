@@ -132,7 +132,10 @@ target_include_directories(
                           ${CMAKE_CURRENT_SOURCE_DIR}/include
                           ${CMAKE_CURRENT_SOURCE_DIR}/include/assets
                           ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(${PROJECT_NAME} PRIVATE YAML_CPP_STATIC_DEFINE)
+# WIN32_LEAN_AND_MEAN: keep windows.h from pulling winsock1, which would clash
+# with <winsock2.h> in engine/network (see TcpTransport.h).
+target_compile_definitions(${PROJECT_NAME} PRIVATE YAML_CPP_STATIC_DEFINE
+                                                  WIN32_LEAN_AND_MEAN)
 
 if(SPAGHETTIKART_IOS)
   target_compile_definitions(${PROJECT_NAME} PRIVATE PLATFORM_IOS=1)

@@ -44,6 +44,7 @@
 #include "port/interpolation/FrameInterpolation.h"
 #include "engine/tracks/Track.h"
 #include "engine/RaceManager.h"
+#include "racing/race_logic.h" // NetplaySessionActive
 
 s32 unk_code_80005FD0_pad[24];
 struct Collision D_80162E70;
@@ -742,7 +743,9 @@ void set_places(void) {
             var_t4 = NUM_PLAYERS;
             break;
         case VERSUS:
-            var_t4 = gPlayerCount;
+            // Netplay runs a 1P-screen VERSUS grid: gPlayerCount is 1 per machine,
+            // but all eight karts race, so rank the full field like Grand Prix.
+            var_t4 = NetplaySessionActive() ? NUM_PLAYERS : gPlayerCount;
             break;
     }
 
@@ -832,7 +835,7 @@ void update_player_rankings(void) {
             var_a2 = 8;
             break;
         case VERSUS:
-            var_a2 = gPlayerCount;
+            var_a2 = NetplaySessionActive() ? 8 : gPlayerCount; // see set_places
             break;
     }
 

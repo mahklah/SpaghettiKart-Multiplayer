@@ -699,6 +699,32 @@ void spawn_players_gp_two_player(f32* arg0, f32* arg1, f32 arg2) {
     func_80039AE4();
 }
 
+// Netplay grid: player 0 is the local human, players 1-7 spawn as CPU karts
+// that NetPuppet converts into remote puppets when snapshots arrive (and leaves
+// as AI filler for slots nobody occupies). The stock dispatcher has no VERSUS
+// case under SCREEN_MODE_1P, so a network race would spawn nothing at all.
+void spawn_players_netplay_one_player(f32* arg0, f32* arg1, f32 arg2) {
+    for (s32 i = 0; i < 8; i++) {
+        s32 type = PLAYER_EXISTS | PLAYER_START_SEQUENCE | (i == 0 ? PLAYER_HUMAN : PLAYER_CPU);
+        // Grid tiles the host left empty (fewer CPUs than free rows): the kart
+        // stays PLAYER_INACTIVE, which the engine skips everywhere. It never
+        // moves, so its completion percent keeps it at the bottom of the rank
+        // table and out of everyone's item rank.
+        if (NetplaySkipGridIndex(i)) {
+            gPlayers[i].type = PLAYER_INACTIVE;
+            continue;
+        }
+        // Spawn on the tile of the lobby slot that drives this grid index, not
+        // on its own index: every machine then agrees on which row each player
+        // occupies. (Local-first rows put both humans on the pole row.)
+        const s32 row = NetplayRowForGridIndex(i);
+        const s32 tile = row >= 0 ? row : i;
+        spawn_player(&gPlayers[i], (s8) i, arg0[tile], arg1[tile], arg2, 32768.0f, gCharacterSelections[i], type);
+    }
+    D_80164A28 = 0;
+    func_80039AE4();
+}
+
 void spawn_players_versus_two_player(f32* arg0, f32* arg1, f32 arg2) {
     spawn_player(gPlayerThree, 2, arg0[1], arg1[1], arg2, 32768.0f, gCharacterSelections[0],
                  PLAYER_START_SEQUENCE | PLAYER_CPU);
@@ -932,6 +958,21 @@ void spawn_and_set_player_spawns(void) {
                         D_80165230[6] = sp5C + 0x1E;
                         D_80165230[7] = sp5C + 0x1E;
                         spawn_players_versus_one_player(D_80165210, D_80165230, sp5A);
+                        break;
+
+                    case VERSUS:
+                        // Online race: one local human puppeteering eight slots.
+                        D_80165210[0] = (D_80165210[2] = (D_80165210[4] = (D_80165210[6] = sp5E + 0x14)));
+                        D_80165210[1] = (D_80165210[3] = (D_80165210[5] = (D_80165210[7] = sp5E - 0x14)));
+                        D_80165230[0] = sp5C + 0x1E;
+                        D_80165230[1] = sp5C + 0x32;
+                        D_80165230[2] = sp5C + 0x46;
+                        D_80165230[3] = sp5C + 0x5A;
+                        D_80165230[4] = sp5C + 0x6E;
+                        D_80165230[5] = sp5C + 0x82;
+                        D_80165230[6] = sp5C + 0x96;
+                        D_80165230[7] = sp5C + 0xAA;
+                        spawn_players_netplay_one_player(D_80165210, D_80165230, sp5A);
                         break;
                 }
                 break;

@@ -20,6 +20,7 @@
 #include "waypoints.h"
 #include "macros.h"
 #include "code_80005FD0.h"
+#include "racing/race_logic.h" // NetIsPuppetPlayer (networked item damage guard)
 #include "update_objects.h"
 #include "effects.h"
 #include "collision.h"
@@ -1751,6 +1752,12 @@ void destroy_destructable_actor(struct Actor* actor) {
     struct FakeItemBox* fakeItemBox;
     Player* player;
 
+    // Networked held items: if this actor is a replica of a remote puppet's
+    // item, the hit has to be reported so the owner consumes its real copy.
+    // Must run before the state flips below, which is what identifies the
+    // held/orbiting replicas.
+    NetReportItemHit(actor);
+
     switch (actor->type) {
         case ACTOR_BANANA:
             banana = (struct BananaActor*) actor;
@@ -2139,6 +2146,7 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
                     owner->triggers &= ~DRAG_ITEM_EFFECT;
                 }
             }
+            NetReportItemHit(actor); // report before the state flips (networked replicas)
             actor->state = 2;
             actor->flags = -0x8000;
             actor->unk_04 = 0;
@@ -2183,7 +2191,9 @@ void evaluate_collision_for_players_and_actors(void) {
     for (i = 0; i < NUM_PLAYERS; i++) {
         phi_s1 = &gPlayers[i];
 
-        if (((phi_s1->type & 0x8000) != 0) && ((phi_s1->effects & 0x4000000) == 0)) {
+        // Network puppets are exempt: the hit resolves on the machine that owns
+        // the kart (it spawned the same projectile from the same event packet).
+        if (((phi_s1->type & 0x8000) != 0) && ((phi_s1->effects & 0x4000000) == 0) && !NetIsPuppetPlayer(i)) {
             func_802977E4(phi_s1);
             for (j = 0; j < ACTOR_LIST_SIZE; j++) {
                 temp_a1 = CM_GetActor(j);

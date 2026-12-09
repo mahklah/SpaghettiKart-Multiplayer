@@ -155,6 +155,14 @@ void setup_podium_ceremony(void) {
     func_80295C6C();
     debug_switch_character_ceremony_cutscene();
     func_802818BC();
+    // No rank tampering here. Each machine's ceremony is the presentation of
+    // ITS OWN driver's final placing: top three get the medal ceremony (gold/
+    // silver/bronze off D_802874D8.unk1D), fourth-plus get vanilla's drive-away
+    // variant with their kart on the apron. An earlier build pinned every
+    // netplayer's rank into the top-3 band - when two machines finished 3rd and
+    // 4th BOTH saw the bronze ceremony and "3rd place" congrats. (An unrelated
+    // ceremony truncation since turned out to be a wall-clock exit racing the
+    // frame-driven cutscene; NetPuppet now holds a frame count instead.)
     CM_CleanCameras();
     spawn_players_and_cameras();
     gScreenOneCtx->camera->renderMode = RENDER_FULL_SCENE;

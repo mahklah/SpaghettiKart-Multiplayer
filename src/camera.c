@@ -17,6 +17,7 @@
 #include "code_80005FD0.h"
 #include "main.h"
 #include "spawn_players.h"
+#include "racing/race_logic.h"
 #include "enhancements/freecam/freecam_engine.h"
 #include "enhancements/freecam/freecam.h"
 #include "port/interpolation/FrameInterpolation.h"

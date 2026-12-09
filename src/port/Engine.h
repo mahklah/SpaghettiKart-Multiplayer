@@ -71,6 +71,14 @@ class GameEngine {
 
     static uint32_t GetInterpolationFPS();
     static uint32_t GetInterpolationFrameCount();
+    // Netplay frame pacing: a live race can ask for a higher frame rate than the
+    // player's own setting WITHOUT overwriting it. This must not be done by writing
+    // gInterpolationFPS, because that cvar is persisted to config.yml (every menu
+    // change triggers a save of ALL cvars) while gTickLogic is NOT persisted. A race
+    // that raised the cvar and got interrupted would leave the next launch at 60 fps
+    // with gTickLogic back at its default of 2 ticks per frame - double speed in a
+    // solo game. Zero means "no override in effect".
+    static uint32_t NetplayFpsOverride;
     void StartFrame() const;
     static void RunCommands(Gfx* pool, const std::vector<std::unordered_map<Mtx*, MtxF>>& mtx_replacements);
     void ProcessFrame(void (*run_one_game_iter)()) const;

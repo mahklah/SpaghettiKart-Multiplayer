@@ -12,6 +12,7 @@
 #include "camera.h"
 #include "code_80057C60.h"
 #include "main.h"
+#include "racing/race_logic.h" // NetSyncRanks
 #include "racing/actors.h"
 #include "code_800029B0.h"
 #include "racing/memory.h"
@@ -1095,6 +1096,7 @@ void func_80059C50(void) {
     s32 someIndex;
     s32 playerId;
 
+    NetSyncRanks(); // must precede the D_8018CF98 copy below - see func_8005C980
     func_8005A3C0();
     for (someIndex = 0; someIndex < NUM_PLAYERS; someIndex++) {
         playerId = gGPCurrentRacePlayerIdByRank[someIndex];
@@ -2248,6 +2250,15 @@ void func_8005C980(void) {
     s32 var_v0;
     s32 sp0 = 0; //! @warning this variable was uninitialized in decomp. This was likely supposed to be random!
     s32 temp_v1;
+    // The race HUD badge (D_8018CF98, drawn by func_8004E800) is a shadow copy
+    // of gGPCurrentRaceRankByPlayerId taken right here, every frame, from
+    // func_8005A070 -> func_8005C728 (main.c race_logic_loop). In netplay the
+    // engine's own ranking is wrong (it sorts by finish-line TIMESTAMP, which
+    // puts a fallen-behind kart FIRST) or, on a guest, plain fiction for karts
+    // it only puppet. The authoritative order has to be in the arrays before
+    // the copy below, so this - not the end of push_frame - is where the net
+    // layer corrects them. Offline it is a no-op and the engine owns the ranks.
+    NetSyncRanks();
     for (var_v0 = 0; var_v0 < NUM_PLAYERS; var_v0++) {
         temp_v1 = gGPCurrentRaceRankByPlayerId[var_v0];
         if (D_80165590 == 0) {
@@ -6087,8 +6098,14 @@ void func_8006C6AC(Player* player, s16 particleIndex, s8 arg2, s8 arg3) {
         if (player->oobProps & UNDER_OOB_OR_FLUID_LEVEL) {
             func_80060BCC(player, particleIndex, sp28, arg2_copy, arg3);
         } else if (!(player->effects & 8) && !(player->effects & 2)) {
+            // A network puppet is drawn here too but is deliberately neither
+            // PLAYER_HUMAN nor PLAYER_CPU (that is what stops it running local
+            // physics), so the human test below would deny it drift smoke even
+            // though its DRIFTING_EFFECT now mirrors the owner's. Accept a puppet
+            // as well: the effect bit itself is the authority for a remote kart.
             if (((player->effects & DRIFTING_EFFECT) == DRIFTING_EFFECT) &&
-                ((player->type & PLAYER_HUMAN) == PLAYER_HUMAN)) {
+                (((player->type & PLAYER_HUMAN) == PLAYER_HUMAN) ||
+                 NetIsPuppetPlayer((s32) (player - gPlayers)))) {
                 check_drift_particles_setup_valid(player, particleIndex, sp28, arg2_copy, arg3);
             } else if (((f64) (gPlayerWaterLevel[arg2_copy] - player->tyres[BACK_RIGHT].baseHeight) >= 3.5) ||
                        ((f64) (gPlayerWaterLevel[arg2_copy] - player->tyres[BACK_LEFT].baseHeight) >= 3.5)) {

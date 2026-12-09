@@ -189,7 +189,11 @@ GameEngine::GameEngine() {
     Ship::Context::GetRawInstance()->GetLogger()->set_pattern("[%H:%M:%S.%e] [%s:%#] [%l] %v");
 #endif
 
-    SPDLOG_INFO("Spaghetti Kart " SPAGHETTI_VERSION);
+    // WARN, not INFO: a Release build's log level defaults to warn (Context::InitLogging),
+    // so an INFO line never reaches logs\Spaghetti Kart.log on the test rig. The build
+    // version has to survive that filter - a netplay report of "the change did nothing"
+    // is otherwise unanswerable without knowing which exe each machine was running.
+    SPDLOG_WARN("Spaghetti Kart " SPAGHETTI_VERSION);
     SPDLOG_INFO(CVarGetInteger("gEnableDebugMode", 0) == 0 ? "Debug Mode deactivated" : "Debug Mode activated");
 
     wnd->SetRendererUCode(ucode_f3dex);
@@ -293,17 +297,22 @@ bool GameEngine::GenAssetFile() {
     return extractor->GenerateOTR();
 }
 
+uint32_t GameEngine::NetplayFpsOverride = 0;
+
 uint32_t GameEngine::GetInterpolationFPS() {
+    // The requested rate is the player's own setting, raised to whatever a live
+    // net race asked for. "Match Refresh Rate" ignores both, as before.
+    const uint32_t requested = std::max<uint32_t>(
+        static_cast<uint32_t>(CVarGetInteger("gInterpolationFPS", 30)), NetplayFpsOverride);
     if (CVarGetInteger("gMatchRefreshRate", 0)) {
         return Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate();
 
     } else if (CVarGetInteger("gVsyncEnabled", 1) ||
                !Ship::Context::GetRawInstance()->GetWindow()->CanDisableVerticalSync()) {
-        return std::min<uint32_t>(Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate(),
-                                  CVarGetInteger("gInterpolationFPS", 30));
+        return std::min<uint32_t>(Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate(), requested);
     }
 
-    return CVarGetInteger("gInterpolationFPS", 30);
+    return requested;
 }
 
 uint32_t GameEngine::GetInterpolationFrameCount() {

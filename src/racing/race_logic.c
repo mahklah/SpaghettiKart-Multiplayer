@@ -490,7 +490,22 @@ void func_8028EF28(void) {
         } else if (gLapCountByPlayerId[i] > gPlayers[i].lapCount) {
             gPlayers[i].lapCount++;
 
-            if ((gPlayers[i].type & PLAYER_HUMAN) != 0) {
+            // Netplay client-server: a guest kart is PLAYER_HUMAN on the HOST only so
+            // its networked pad drives its physics - there is no human at this machine
+            // for it. Everything below is vanilla's "a human finished" cascade: it
+            // retires the kart (PLAYER_CINEMATIC_MODE, which update_race_position_data
+            // then skips, so the kart visibly stops) and, in a 2-player race, ends the
+            // race and force-spins-out the runner-up. Reported from the first CS run
+            // ("Luigi suddenly stopped", "Mario got hit and Luigi crashed the same
+            // way"). Excluding these karts restores exactly what puppet mode does,
+            // where they are CPU/stripped and fall through to the CPU lap-3 branch.
+            // The OR is the mirror case: on a client-server CLIENT our OWN kart is a
+            // puppet (stripped of PLAYER_HUMAN, so it cannot match the test above),
+            // yet this cascade is precisely what ENDS the versus race on this machine.
+            // It must still run when the local player's kart finishes, exactly as it
+            // does for the same kart in classic netplay, where it is a real HUMAN.
+            if (((gPlayers[i].type & PLAYER_HUMAN) != 0 && !NetHostGuestKart(i)) ||
+                NetCsClientOwnKart(i)) {
                 if (gPlayers[i].lapCount == 3) {
                     func_8028EEF0(i);
 
@@ -770,6 +785,15 @@ void func_8028F970(void) {
         if (player->type & PLAYER_CPU) {
             continue;
         }
+        // Client-server: this loop hands hot-seat power to every local human - L_TRIG
+        // cycles that player's camera and zeroes his controller, START pauses the game
+        // with THIS controller's index. A guest kart is PLAYER_HUMAN on the host purely
+        // so its networked pad drives its physics, so without this a guest pressing
+        // START would pause the HOST's race (the START guard below only excludes this
+        // machine being a guest, not a guest kart sitting on a host).
+        if (NetHostGuestKart((s32) i)) {
+            continue;
+        }
 
         if (gActiveScreenMode != SCREEN_MODE_3P_4P_SPLITSCREEN) {
             if ((controller->buttonPressed & L_TRIG) && !(controller->button & R_TRIG)) {
@@ -783,8 +807,10 @@ void func_8028F970(void) {
                 func_800029B0();
             }
         }
-        if ((controller->buttonPressed & START_BUTTON) && (!(controller->button & R_TRIG)) &&
-            (!(controller->button & L_TRIG))) {
+        // Netplay: the host owns pause. A guest pressing START does nothing
+        // (NetPuppet mirrors the host's Pause packet into gIsGamePaused instead).
+        if (!NetIsGuestClient() && (controller->buttonPressed & START_BUTTON) &&
+            (!(controller->button & R_TRIG)) && (!(controller->button & L_TRIG))) {
             func_8028DF00();
             gIsGamePaused = (controller - gControllerOne) + 1;
             controller->buttonPressed = 0;
@@ -870,6 +896,28 @@ void func_8028FCBC(void) {
 
     if (gDemoUseController) {
         func_8028FC34();
+    }
+    // Netplay Grand Prix finale: the host has scored the last race and sent the
+    // final totals, so both machines run the quit transition into the podium
+    // ceremony (the same race -> ENDING hop the single-player cup finale uses)
+    // instead of the single-player results screen (and its cup/save bookkeeping).
+    // gGotoMode carries the destination: the quit countdown in func_802A38B4 sets
+    // gGamestateNext from it, and the state flip runs setup_podium_ceremony, which
+    // builds the podium straight off gCharacterIdByGPOverallRank - so the net
+    // standings are pushed into that table first (NetFillPodiumCeremony). A net
+    // ceremony has no engine-owned ending, so NetPuppet::Tick holds it for a beat
+    // and then drops to the still-connected lobby. This sits above the switch
+    // because a net race never reaches RACE_FINISHED: that state is only entered
+    // from the VERSUS branches of func_8028EF28, which key on gPlayerCountSelection1
+    // == 2/3/4, while a net session always races as a one-player field.
+    if (NetGpShouldExitToLobby()) {
+        NetFillPodiumCeremony();
+        gIsInQuitToMenuTransition = 1;
+        gQuitToMenuTransitionCounter = 5;
+        gGotoMode = ENDING;
+        gTourComplete = false;
+        gRaceState = RACE_EXIT;
+        return;
     }
     switch (gRaceState) {
         case RACE_INIT:
@@ -1097,8 +1145,27 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
     f32 temp_f0_2;
     f32 temp_f16;
     f32 temp_f2;
+    s32 oneLocal;
+    s32 twoLocal;
 
     f32 gFloatArray802B8790[] = { 1.2, 1.0, 0.9, 0.7, 2.0, 1.8, 0.9, 2.3 };
+
+    // Netplay: a puppeted remote kart belongs to the machine that owns it - its
+    // snapshots re-pose it every frame - so THIS machine may only write the karts
+    // it drives. The overlap test still runs against the puppet's rendered pose,
+    // which is the pose the local player is steering into, so every player feels
+    // the bump on their OWN kart and each machine pushes its own kart clear:
+    // separation happens for real, one half per machine, and no machine ever
+    // fights a network pose. That is the whole bug this replaces: both machines
+    // moved BOTH karts from overlap tests that disagree across the wire, so a
+    // puppet was shoved off its snapshot path (through the rear-camera cull:
+    // "I can't see him") and the 0x8000 bump, never crossing the wire, animated
+    // on one screen only. Offline both karts are local: plain vanilla.
+    oneLocal = !NetIsPuppetPlayer((s32) (playerOne - gPlayers));
+    twoLocal = !NetIsPuppetPlayer((s32) (playerTwo - gPlayers));
+    if (!oneLocal && !twoLocal) {
+        return; // a pair this machine drives neither half of: not ours to resolve
+    }
 
     f32 sp24 = gFloatArray802B8790[playerOne->characterId];
     f32 sp20 = gFloatArray802B8790[playerTwo->characterId];
@@ -1107,9 +1174,30 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
     sp60[1] = (playerOne->pos[1] - playerOne->boundingBoxSize) - (playerTwo->pos[1] - playerTwo->boundingBoxSize);
     sp60[2] = playerOne->pos[2] - playerTwo->pos[2];
 
-    sp54[0] = playerTwo->velocity[0] - playerOne->velocity[0];
-    sp54[1] = playerTwo->velocity[1] - playerOne->velocity[1];
-    sp54[2] = playerTwo->velocity[2] - playerOne->velocity[2];
+    // What a bump DOES is decided from the relative velocity, and a remote puppet
+    // deliberately has no player->velocity (writing it would feed vanilla's
+    // ungated movement integrator - see NetPuppet::UpdatePuppets). Reading the
+    // struct directly therefore meant "that kart is parked" for every remote kart,
+    // so being rear-ended and being hit head-on were indistinguishable and both
+    // got the gentlest possible push. Ask the netplay layer what that kart
+    // actually moved; fall back to the engine's own vector for a kart this machine
+    // simulates, which is what offline and the local half of every pair use.
+    Vec3f velOne;
+    Vec3f velTwo;
+    if (!NetKartVelocity((s32) (playerOne - gPlayers), velOne)) {
+        velOne[0] = playerOne->velocity[0];
+        velOne[1] = playerOne->velocity[1];
+        velOne[2] = playerOne->velocity[2];
+    }
+    if (!NetKartVelocity((s32) (playerTwo - gPlayers), velTwo)) {
+        velTwo[0] = playerTwo->velocity[0];
+        velTwo[1] = playerTwo->velocity[1];
+        velTwo[2] = playerTwo->velocity[2];
+    }
+
+    sp54[0] = velTwo[0] - velOne[0];
+    sp54[1] = velTwo[1] - velOne[1];
+    sp54[2] = velTwo[2] - velOne[2];
 
     temp_f0 = sqrtf((sp60[0] * sp60[0]) + (sp60[1] * sp60[1]) + (sp60[2] * sp60[2]));
 
@@ -1122,51 +1210,100 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
         return;
     }
 
+    // THIS machine has confirmed an overlap, so log it before any branch can return
+    // early. The point is the pair of logs, not one: if the other instance has no
+    // matching line for the same tick, that machine's view of the two poses did not
+    // even consider these karts touching, and the disagreement - not the response -
+    // is what the player is seeing. Relative speed is recomputed here rather than
+    // reusing temp_f0_2, which is only filled in further down, after the star and
+    // bomb branches that return early (those contacts should be logged too).
+    NetLogKartContact((s32) (playerOne - gPlayers), (s32) (playerTwo - gPlayers), temp_f0, sp70, -sp74,
+                      sqrtf((sp54[0] * sp54[0]) + (sp54[1] * sp54[1]) + (sp54[2] * sp54[2])), oneLocal, twoLocal);
+
     if (playerOne->type & PLAYER_UNKNOWN_0x40) {
         if (playerTwo->type & PLAYER_UNKNOWN_0x40) {
-            func_8008FC1C(playerOne);
-            func_8008FC1C(playerTwo);
+            if (oneLocal) {
+                func_8008FC1C(playerOne);
+            }
+            if (twoLocal) {
+                func_8008FC1C(playerTwo);
+            }
             func_800C9060((playerTwo - gPlayerOne), 0x19008001U);
             return;
         } else {
-            playerTwo->triggers |= VERTICAL_TUMBLE_TRIGGER;
-            func_8008FC1C(playerOne);
+            if (twoLocal) {
+                playerTwo->triggers |= VERTICAL_TUMBLE_TRIGGER;
+            }
+            if (oneLocal) {
+                func_8008FC1C(playerOne);
+            }
             func_800C9060((playerTwo - gPlayerOne), 0x19008001U);
         }
     } else if (playerTwo->type & PLAYER_UNKNOWN_0x40) {
-        playerOne->triggers |= VERTICAL_TUMBLE_TRIGGER;
-        func_8008FC1C(playerTwo);
+        if (oneLocal) {
+            playerOne->triggers |= VERTICAL_TUMBLE_TRIGGER;
+        }
+        if (twoLocal) {
+            func_8008FC1C(playerTwo);
+        }
         func_800C9060(playerOne - gPlayerOne, 0x19008001U);
         return;
     }
+    // Battle bomb/star handling and the bump effect above all mutate a kart, so
+    // each is gated on that kart being ours. A puppet's mirrored STAR_EFFECT bit
+    // is still authoritative enough to judge the contact; the tumble it inflicts
+    // lands on the kart this machine drives, and the owner's machine judges the
+    // same contact on its own half a frame later.
     if (playerOne->effects & 0x200) {
-        if (!(playerTwo->effects & 0x200)) {
+        if (!(playerTwo->effects & 0x200) && twoLocal) {
             playerTwo->triggers |= HIT_BY_STAR_TRIGGER;
         }
     } else if (playerTwo->effects & 0x200) {
-        playerOne->triggers |= HIT_BY_STAR_TRIGGER;
+        if (oneLocal) {
+            playerOne->triggers |= HIT_BY_STAR_TRIGGER;
+        }
     } else {
-        playerOne->effects |= 0x8000;
-        playerTwo->effects |= 0x8000;
+        if (oneLocal) {
+            playerOne->effects |= 0x8000;
+        }
+        if (twoLocal) {
+            playerTwo->effects |= 0x8000;
+        }
     }
     temp_f0_2 = sqrtf((sp54[0] * sp54[0]) + (sp54[1] * sp54[1]) + (sp54[2] * sp54[2]));
     sp60[0] /= temp_f0;
     sp60[1] /= temp_f0;
     sp60[2] /= temp_f0;
     if (temp_f0_2 < 0.2f) {
+        // Karts nearly stationary relative to each other: separation is a hard
+        // reposition, exactly the case that must never touch a remote-owned kart
+        // (it is what shoved the puppet through the camera cull). Each machine
+        // parks its OWN kart at the contact distance from the other one.
+        //
+        // Do not "soften" this into a velocity push. That was tried and measured
+        // (2026-12-02, one instrumented classic race): real contacts only reach
+        // 0.3-1.5 units of penetration, so a penetration-proportional push works
+        // out at 0.04-0.11 units/tick while a kart travels ~1.85 units/tick. Two
+        // percent of kart speed, replacing an instant separation - a strictly
+        // weaker reaction that lets a jammed pair keep dragging, which is what it
+        // did. The branch is also rare (9 overlap events in two minutes).
         temp_f0 = (playerOne->boundingBoxSize + playerTwo->boundingBoxSize) * 0.55f;
-        playerOne->pos[0] = playerTwo->pos[0] + (sp60[0] * temp_f0);
-        playerOne->pos[1] = playerTwo->pos[1] + (sp60[1] * temp_f0);
-        playerOne->pos[2] = playerTwo->pos[2] + (sp60[2] * temp_f0);
-        playerTwo->pos[0] -= temp_f0 * sp60[0];
-        playerTwo->pos[1] -= temp_f0 * sp60[1];
-        playerTwo->pos[2] -= temp_f0 * sp60[2];
+        if (oneLocal) {
+            playerOne->pos[0] = playerTwo->pos[0] + (sp60[0] * temp_f0);
+            playerOne->pos[1] = playerTwo->pos[1] + (sp60[1] * temp_f0);
+            playerOne->pos[2] = playerTwo->pos[2] + (sp60[2] * temp_f0);
+        }
+        if (twoLocal) {
+            playerTwo->pos[0] -= temp_f0 * sp60[0];
+            playerTwo->pos[1] -= temp_f0 * sp60[1];
+            playerTwo->pos[2] -= temp_f0 * sp60[2];
+        }
         return;
     } else {
         temp_f16 = ((sp60[0] * sp54[0]) + (sp60[1] * sp54[1]) + (sp60[2] * sp54[2])) / temp_f0_2;
     }
     temp_f0_2 = temp_f0_2 * temp_f16 * 0.85;
-    if ((playerOne->effects & 0x200) != 0x200) {
+    if (oneLocal && (playerOne->effects & 0x200) != 0x200) {
         temp_f2 = (temp_f0_2 * sp20) / sp24;
         playerOne->velocity[0] += sp60[0] * temp_f2;
         playerOne->velocity[1] += sp60[1] * temp_f2;
@@ -1175,7 +1312,7 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
         playerOne->pos[1] -= sp60[1] * sp74 * 0.5f;
         playerOne->pos[2] -= sp60[2] * sp74 * 0.5f;
     }
-    if ((playerTwo->effects & 0x200) != 0x200) {
+    if (twoLocal && (playerTwo->effects & 0x200) != 0x200) {
         temp_f2 = (temp_f0_2 * sp24) / sp20;
         playerTwo->velocity[0] -= sp60[0] * temp_f2;
         playerTwo->velocity[1] -= sp60[1] * temp_f2;
@@ -1211,6 +1348,9 @@ void func_802909F0(void) {
                 if ((ply2->type & PLAYER_EXISTS) && (!(ply2->effects & 0x80000000)) &&
                     (!(ply2->type & PLAYER_INVISIBLE_OR_BOMB)) && (!(ply2->effects & 0x4000000))) {
 
+                    // func_802903D8 owns the netplay half of this: it resolves the
+                    // contact for whichever of the two karts this machine drives,
+                    // and skips the pair entirely if it drives neither.
                     func_802903D8(ply, ply2);
                 }
             }
@@ -1220,6 +1360,7 @@ void func_802909F0(void) {
 
 void func_80290B14(void) {
 
+    // Paused path. The rank sync it needs happens inside func_80059C50.
     func_80059C50();
 
     switch (gActiveScreenMode) {

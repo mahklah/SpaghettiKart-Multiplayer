@@ -1,11 +1,16 @@
 #include "RaceManager.h"
 
+#include <algorithm>
+#include <memory>
+
 #include "AllActors.h"
 #include "World.h"
 #include "port/Game.h"
 #include "engine/editor/Editor.h"
 #include "engine/editor/SceneManager.h"
 #include "engine/RandomItemTable.h"
+#include "engine/network/NetSession.h" // GpActive()
+#include "racing/race_logic.h" // NetplaySessionActive
 
 extern "C" {
 #include "racing/render_courses.h"
@@ -106,6 +111,18 @@ void RaceManager::PostInit() {
         }
     }
 
+    // Network races force gModeSelection = VERSUS (NetPuppet.cpp), and versus is
+    // the only mode whose tracks spawn OBombKarts. Hosting a Grand Prix is still
+    // an ordinary GP for the players, so drop them here - after track->BeginPlay
+    // (the spawner) and before the first tick - rather than editing 16 tracks.
+    if (NetplaySessionActive() && SK::Net::NetSession::Instance().GpActive()) {
+        auto& objects = GetWorld()->Objects;
+        objects.erase(std::remove_if(objects.begin(), objects.end(),
+                                     [](const std::unique_ptr<OObject>& object) {
+                                         return dynamic_cast<OBombKart*>(object.get()) != nullptr;
+                                     }),
+                      objects.end());
+    }
     if (CVarGetInteger("gAllBombKartsChase", false) == true) {
         for (auto& object : GetWorld()->Objects) {
             if (OBombKart* kart = dynamic_cast<OBombKart*>(object.get())) {
@@ -147,6 +164,15 @@ void RaceManager::SetItemTables() {
                     humanTableName = "mk:versus_4p";
                     cpuTableName = "mk:versus_4p";
                     break;
+            }
+            // Netplay races run VERSUS with one local human
+            // (gPlayerCountSelection1 == 1), which matches no stock versus
+            // table: the roll fell through to ITEM_NONE and items vanished on
+            // pickup. The field is 8 karts ranked like a GP race, so use the
+            // GP distribution for both humans and CPU filler karts.
+            if (!humanTableName.has_value() && NetplaySessionActive()) {
+                humanTableName = "mk:human_grand_prix";
+                cpuTableName = "mk:cpu_grand_prix";
             }
             break;
         case BATTLE:

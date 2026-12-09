@@ -43,6 +43,7 @@
 #include <assets/models/tracks/frappe_snowland/frappe_snowland_data.h>
 #include "port/Game.h"
 #include "port/Engine.h"
+#include "racing/race_logic.h" // NetplaySessionActive
 
 #include "engine/Matrix.h"
 #include "engine/tracks/Track.h"
@@ -2687,8 +2688,15 @@ void func_8004F3E4(s32 arg0) {
             draw_minimap_character(arg0, 0, gPlayerOne->characterId);
             break;
         case VERSUS:
-            for (idx = gPlayerCountSelection1 - 1; idx >= 0; idx--) {
+            // Netplay runs a 1P VERSUS grid: gPlayerCountSelection1 is 1 per
+            // machine, but 8 karts race. Draw the whole field like Grand Prix.
+            for (idx = (NetplaySessionActive() ? NUM_PLAYERS : gPlayerCountSelection1) - 1; idx >= 0; idx--) {
                 playerId = gGPCurrentRacePlayerIdByRank[idx];
+                // Netplay grid tiles left empty (host picked fewer CPUs than
+                // free rows): rank slots they hold are phantoms, no blip.
+                if (NetplaySessionActive() && !((gPlayerOne + playerId)->type & PLAYER_EXISTS)) {
+                    continue;
+                }
                 draw_minimap_character(arg0, playerId, (gPlayerOne + playerId)->characterId);
             }
             break;
@@ -2785,7 +2793,11 @@ void print_timer_rainbow(s32 arg0, s32 arg1, s32 arg2) {
 void render_hud_timer(s32 playerId) {
     s32 var_s0;
 
-    if ((gModeSelection != 2) && (gModeSelection != 3)) {
+    // Vanilla Versus (2) deliberately has no clock. Netplay races run VERSUS
+    // only because the engine's Grand Prix mode is entangled with the single-
+    // player cup/save flow (see plans/net-grand-prix-plan.md), so they must
+    // reclaim the timer here. BATTLE (3) stays hidden on every path.
+    if (((gModeSelection != 2) || NetplaySessionActive()) && (gModeSelection != 3)) {
         if (D_8018D320 == playerHUD[playerId].lapCount) {
             if (D_8015F890 == 0) {
                 for (var_s0 = 0; var_s0 < 3; var_s0++) {
@@ -2899,6 +2911,12 @@ void func_80050320(void) {
                 FrameInterpolation_RecordOpenChild("ranking_portraits", (var_a0 << 4) | i);
 
                 temp_v0 = gGPCurrentRacePlayerIdByRank[i];
+                // Netplay grid tiles left empty: their rank entries are
+                // phantoms (inactive karts pinned to the table bottom).
+                if (NetplaySessionActive() && !((gPlayerOne + temp_v0)->type & PLAYER_EXISTS)) {
+                    FrameInterpolation_RecordCloseChild();
+                    continue;
+                }
                 characterId = gGPCurrentRaceCharacterIdByRank[i];
                 lapCount = gLapCountByPlayerId[temp_v0];
                 if (characterId == gPlayerOne->characterId) {
@@ -2921,6 +2939,10 @@ void func_80050320(void) {
                 FrameInterpolation_RecordOpenChild("ranking_portraits2", (var_a0 << 4) | i);
 
                 temp_v0 = gGPCurrentRacePlayerIdByRank[i];
+                if (NetplaySessionActive() && !((gPlayerOne + temp_v0)->type & PLAYER_EXISTS)) {
+                    FrameInterpolation_RecordCloseChild();
+                    continue;
+                }
                 // ????
                 characterId = (gPlayerOne + temp_v0)->characterId;
                 lapCount = gLapCountByPlayerId[temp_v0];

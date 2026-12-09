@@ -4,6 +4,14 @@
 #include "camera.h"
 #include <common_structs.h>
 
+// Spawn row for grid index i during a net race (= the lobby slot driving it);
+// -1 offline. Defined with C linkage in engine/network/NetPuppet.cpp.
+int NetplayRowForGridIndex(int gridIndex);
+// 1 when grid index i is an unclaimed tile the host's CPU-opponent count does
+// not cover: leave that kart inactive instead of spawning it. Every machine
+// derives the same answer from the shared roster + Start payload.
+int NetplaySkipGridIndex(int gridIndex);
+
 /* Function Prototypes */
 /** @cond */
 void spawn_player(Player*, s8, f32, f32, f32, f32, u16, s32);
@@ -12,6 +20,7 @@ void func_80039DA4(void);
 void spawn_and_set_player_spawns(void);
 void spawn_players_gp_one_player(f32*, f32*, f32);
 void spawn_players_versus_one_player(f32*, f32*, f32);
+void spawn_players_netplay_one_player(f32*, f32*, f32);
 void spawn_players_gp_two_player(f32* arg0, f32* arg1, f32);
 void spawn_players_versus_two_player(f32*, f32*, f32);
 void spawn_players_2p_battle(f32*, f32*, f32);
