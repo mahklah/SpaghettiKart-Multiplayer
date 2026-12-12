@@ -260,6 +260,22 @@ static void TestRoundTrips() {
     assert(st2.clientServer == 0); // old-style Start still means "puppet mode"
     assert(kProtocolVersion >= 17);
 
+    // v23 CC speed: host-authoritative CC value rides on StartPayload so every
+    // machine races at the same speed. 0 means "not stamped" -> consumer treats
+    // it as 150 (vanilla CC_150). A stamped value must round-trip exactly.
+    StartPayload st23{};
+    st23.trackId = 0xCAFEBABE;
+    st23.ccSpeedTenths = 2000; // 200.0 CC
+    auto st23b = Pack(PacketType::Start, st23);
+    StartPayload st232{};
+    assert(ParseHeader(st23b.data(), st23b.size(), fh));
+    assert(UnpackPayload(st23b.data() + kHeaderSize, fh.len, st232));
+    assert(st232.ccSpeedTenths == 2000 && st232.trackId == 0xCAFEBABE);
+    // Zero-initialised StartPayload (old-style) must round-trip 0, which the
+    // consumer interprets as 150.
+    assert(st2.ccSpeedTenths == 0);
+    assert(kProtocolVersion >= 23);
+
     // Edge accumulation (client-server item fix): the sim runs at 60 Hz while Input
     // ships at ~30, and item use is edge-only, so a press that lives entirely
     // between two sends must still reach the host. Pins the three properties the
@@ -902,6 +918,49 @@ static void TestFollowSteadyStateLag() {
     printf("follow steady-state lag ok\n");
 }
 
+// Speed-scaled follow (high-CC smoothing): the follow fraction grows with the
+// kart's speed so the per-frame error stays bounded at high CC, but is a no-op at
+// vanilla speed and at rest. Mirrors SpeedScaledFollowAlpha in NetPuppet.cpp.
+static void TestSpeedScaledFollow() {
+    const float kRef = 4.0f;  // kFollowSpeedRef
+    const float kScaleMax = 4.0f;
+    auto scaled = [kRef, kScaleMax](float base, float speed) {
+        if (speed <= 0.0f) {
+            return base;
+        }
+        float scale = speed / kRef;
+        if (scale < 1.0f) {
+            scale = 1.0f; // never loosen below today's follow
+        }
+        if (scale > kScaleMax) {
+            scale = kScaleMax;
+        }
+        float a = base * scale;
+        if (a > 1.0f) {
+            a = 1.0f;
+        }
+        return a;
+    };
+    const float base = 0.25f;
+    // At rest (spawn/handoff, speed 0): unchanged, never overshoots.
+    assert(scaled(base, 0.0f) == base);
+    assert(scaled(base, -1.0f) == base);
+    // At or below the reference speed the follow is EXACTLY today's value (scale
+    // floored at 1.0): vanilla races are byte-identical, no artificial tightening.
+    assert(fabsf(scaled(base, 1.0f) - base) < 1e-6f);
+    assert(fabsf(scaled(base, kRef) - base) < 1e-6f);
+    // At 2x the reference the follow doubles (closes the gap proportionally faster).
+    assert(fabsf(scaled(base, 2.0f * kRef) - 2.0f * base) < 1e-6f);
+    // The tightening is bounded: the scale never exceeds kScaleMax, and the fraction
+    // never exceeds 1.0 (no overshoot) even at absurd speeds.
+    assert(fabsf(scaled(base, 100.0f) - base * kScaleMax) < 1e-6f);
+    assert(scaled(base, 1000.0f) <= 1.0f);
+    // Monotonic: faster kart -> tighter follow, up to the clamp.
+    assert(scaled(base, kRef) < scaled(base, 3.0f * kRef));
+    assert(scaled(base, 3.0f * kRef) < scaled(base, 8.0f * kRef));
+    printf("speed-scaled follow ok\n");
+}
+
 // Phase C: the KartBump event survives the wire, and the dedupe rule fires once
 // per pair per window - two machines each judge the contact on their own pose, so
 // without it the owner would apply two bump visuals and two sounds per impact.
@@ -977,6 +1036,7 @@ int main() {
     TestBye();
     TestPuppetPredict();
     TestFollowSteadyStateLag();
+    TestSpeedScaledFollow();
     TestFnv();
     TestFeedDiff();
     TestNormalizeRanks();

@@ -4,6 +4,9 @@
 #include "camera.h"
 #include <common_structs.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 // Spawn row for grid index i during a net race (= the lobby slot driving it);
 // -1 offline. Defined with C linkage in engine/network/NetPuppet.cpp.
 int NetplayRowForGridIndex(int gridIndex);
@@ -11,6 +14,15 @@ int NetplayRowForGridIndex(int gridIndex);
 // not cover: leave that kart inactive instead of spawning it. Every machine
 // derives the same answer from the shared roster + Start payload.
 int NetplaySkipGridIndex(int gridIndex);
+// v23 CC speed (host-authoritative): returns the CC value to use for this race.
+// During a net race it returns the session's CcSpeed() on every machine; offline
+// or outside a net race it falls back to the local gEnableCustomCC/gCustomCC pair,
+// or -1.0f if custom CC is disabled (meaning "use the vanilla tables"). Defined
+// with C linkage in engine/network/NetPuppet.cpp.
+float NetCcSpeedOverride(void);
+#ifdef __cplusplus
+}
+#endif
 
 /* Function Prototypes */
 /** @cond */

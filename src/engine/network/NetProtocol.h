@@ -27,7 +27,7 @@
 namespace SK::Net {
 
 constexpr uint16_t kDefaultPort = 23516;
-constexpr uint8_t kProtocolVersion = 22; // v22: Bye packet (voluntary exit: reason + instant slot release)
+constexpr uint8_t kProtocolVersion = 23; // v23: ccSpeedTenths on StartPayload (host-authoritative CC speed)
 constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
 constexpr uint8_t kNumCharacters = 8; // Mario..Bowser, one per player max
 constexpr size_t kMaxNameLen = 16; // includes null terminator
@@ -439,6 +439,11 @@ struct StartPayload {
     // RELAYS a guest's own State back to it (that echo is how a client learns its
     // own rank), so "I see a packet for my slot" is true in both modes.
     uint8_t clientServer;
+    // v23 CC speed: host-chosen CC value (50..1000, tenths, 0 = unset -> 150).
+    // The host owns this per race; every machine adopts it so the whole field
+    // races at the same speed. Appended at the end so old aggregate initialisers
+    // in the self-check stay valid.
+    uint16_t ccSpeedTenths;
 };
 
 struct StatePayload {
@@ -820,6 +825,7 @@ inline void Write(ByteWriter& w, const StartPayload& p) {
     w.u8(p.startMask);
     w.u8(p.gpRaceIndex);
     w.u8(p.clientServer);
+    w.u16(p.ccSpeedTenths);
 }
 inline void Read(ByteReader& r, StartPayload& p) {
     p.gameMode = r.u8();
@@ -829,6 +835,7 @@ inline void Read(ByteReader& r, StartPayload& p) {
     p.startMask = r.u8();
     p.gpRaceIndex = r.u8();
     p.clientServer = r.u8();
+    p.ccSpeedTenths = r.u16();
 }
 
 inline void Write(ByteWriter& w, const StatePayload& p) {

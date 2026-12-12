@@ -50,6 +50,7 @@ moved back IN with the join feature: the join path itself is the rejoin path.)
 | Name tags over remote karts (`AText` FOLLOW_PLAYER, respawn-safe after scene wipe, hidden for self) | done | `NetPuppet` + `engine/actors/Text.*` |
 | Solo-test ghost to exercise the puppet path on one machine | done | `IsSoloTest` / `SetGhostProvider` |
 | Item replication: held replicas, throws, hits, thunder, star/boo/window mirrors | code done, LAN test pending | `NetPuppet.cpp` + item events (v8) |
+| CC speed (host-authoritative): host picks the CC value every machine races at; default 150 = vanilla | code done, LAN test pending | `NetProtocol.h` (v23), `NetSession`, `NetPuppet::NetCcSpeedOverride`, `MultiplayerWindow` |
 
 ## Roadmap: P-phases + Milestone I
 

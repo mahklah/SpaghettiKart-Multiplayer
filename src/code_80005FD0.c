@@ -1966,33 +1966,40 @@ void update_player(s32 playerId) {
                     cpu_TargetSpeed[playerId] = CM_GetProps()->D_0D0096B8[gCCSelection];
                 }
 
-                if (CVarGetInteger("gEnableCustomCC", 0) == 1) {
+                // v23: host-authoritative CC speed. During a net race this returns
+                // the host's value on every machine; offline it falls back to the
+                // local gCustomCC pair, exactly as before. -1.0f means "use the
+                // vanilla tables" (skip the override).
+                {
+                    const f32 ccSpeed = NetCcSpeedOverride();
+                    if (ccSpeed >= 0.0f) {
 #define calc_a(x, y, x2, y2) (y2 - y) / (x2 - x)
 #define calc_b(x, y, b) y - (b * x)
-                    f32 a;
-                    f32 b;
+                        f32 a;
+                        f32 b;
 
 #define calc(table)                                   \
     a = calc_a(50, table[CC_50], 150, table[CC_150]); \
     b = calc_b(50, table[CC_50], a);                  \
-    cpu_TargetSpeed[playerId] = a * CVarGetFloat("gCustomCC", 150.0f) + b;
-                    // end of define
-                    if ((gIsPlayerInCurve[playerId] == true) || (D_801630E8[playerId] == 1) ||
-                        (D_801630E8[playerId] == -1) ||
-                        (player->effects & (UNKNOWN_EFFECT_0x10000000 | UNKNOWN_EFFECT_0xC))) {
-                        calc(CM_GetProps()->CurveTargetSpeed);
-                    } else {
-                        calc(CM_GetProps()->NormalTargetSpeed);
-                    }
-                    if ((gTrackPositionFactor[playerId] > 0.9f) || (gTrackPositionFactor[playerId] < -0.9f)) {
-                        calc(CM_GetProps()->OffTrackTargetSpeed);
-                    }
-                    if (D_80162FD0 == 1) {
-                        calc(CM_GetProps()->D_0D0096B8);
-                    }
+    cpu_TargetSpeed[playerId] = a * ccSpeed + b;
+                        // end of define
+                        if ((gIsPlayerInCurve[playerId] == true) || (D_801630E8[playerId] == 1) ||
+                            (D_801630E8[playerId] == -1) ||
+                            (player->effects & (UNKNOWN_EFFECT_0x10000000 | UNKNOWN_EFFECT_0xC))) {
+                            calc(CM_GetProps()->CurveTargetSpeed);
+                        } else {
+                            calc(CM_GetProps()->NormalTargetSpeed);
+                        }
+                        if ((gTrackPositionFactor[playerId] > 0.9f) || (gTrackPositionFactor[playerId] < -0.9f)) {
+                            calc(CM_GetProps()->OffTrackTargetSpeed);
+                        }
+                        if (D_80162FD0 == 1) {
+                            calc(CM_GetProps()->D_0D0096B8);
+                        }
 #undef calc_a
 #undef calc_b
 #undef calc
+                    }
                 }
 
                 if ((D_801630E8[playerId] == 2) || (D_801630E8[playerId] == -2) || (D_801630E8[playerId] == 3)) {

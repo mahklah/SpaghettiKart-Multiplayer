@@ -89,6 +89,26 @@ extern "C" int NetplaySessionActive(void) {
     return SK::Net::NetSession::Instance().GetRole() != SK::Net::Role::Offline ? 1 : 0;
 }
 
+// v23 CC speed resolver (host-authoritative). Called from spawn_players.c and
+// code_80005FD0.c when building the grid and the CPU target-speed tables.
+// Returns the CC value to use for this race:
+//   - during a net race: the session's CcSpeed() on every machine (host's number)
+//   - otherwise: the local gEnableCustomCC/gCustomCC pair, exactly as before
+//   - if custom CC is disabled and offline: -1.0f meaning "vanilla tables"
+extern "C" float NetCcSpeedOverride(void) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() != SK::Net::Role::Offline && net.RaceSceneLive()) {
+        return net.CcSpeed(); // host's number, adopted by every machine
+    }
+    // Offline (or a net session that has not armed a race): honour the local
+    // single-player custom CC exactly as before, so existing behaviour is
+    // byte-identical.
+    if (CVarGetInteger("gEnableCustomCC", 0) == 1) {
+        return CVarGetFloat("gCustomCC", 150.0f);
+    }
+    return -1.0f; // vanilla
+}
+
 // Per-frame rank sync, called from race_logic.c's func_80290B14 immediately
 // before func_80059C50 copies gGPCurrentRaceRankByPlayerId into the HUD badge's
 // shadow array (D_8018CF98). It MUST run at that seam: the engine recomputes
@@ -264,6 +284,37 @@ uint64_t NowMs() {
 constexpr float kFollowAlpha = 0.25f;
 // Beyond this distance teleport instead of sliding (fresh takeover, respawn).
 constexpr float kSnapDistance = 4000.0f;
+
+// Speed-scaled follow (high-CC smoothing). The plain follow step moves the kart a
+// fixed fraction of the gap per frame, so the gap a kart falls behind grows with
+// its speed: at 1000 CC the kart covers ~6.7x vanilla distance per frame, the
+// drawn kart lags further each frame, and the error only resolves when the next
+// snapshot lands - a visible catch-up snap. Scaling the follow fraction by the
+// kart's actual speed keeps the per-frame error bounded at any CC. The scale is
+// FLOORED at 1.0: a kart at or below the reference speed follows exactly as it does
+// today (vanilla races are byte-identical), and only a kart moving FASTER than the
+// reference gets a proportionally tighter follow. The reference is a vanilla 150 CC
+// top speed in engine units per frame. Clamped at 1.0 on the fraction so a wild
+// value can never overshoot past the target.
+constexpr float kFollowSpeedRef = 4.0f; // ~vanilla 150 CC top speed, units/frame
+inline float SpeedScaledFollowAlpha(float baseAlpha, float speed) {
+    if (speed <= 0.0f) {
+        return baseAlpha; // no motion yet (spawn/handoff): behave exactly as before
+    }
+    float scale = speed / kFollowSpeedRef;
+    if (scale < 1.0f) {
+        scale = 1.0f; // never loosen below today's follow
+    }
+    if (scale > 4.0f) {
+        scale = 4.0f; // bound the tightening so a teleport-ish spike cannot yank
+    }
+    // Never let the scaling push the fraction past 1.0 (would overshoot the target).
+    float a = baseAlpha * scale;
+    if (a > 1.0f) {
+        a = 1.0f;
+    }
+    return a;
+}
 
 // Slot -> playerId bijection: local player always drives playerId 0 (the
 // camera slot in SCREEN_MODE_1P); remote slots take 1..7 in slot order.
@@ -2405,9 +2456,14 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             pl->pos[2] = tz;
             mHasPrevTarget[slot] = false;
         } else {
-            pl->pos[0] += dx * followAlpha;
-            pl->pos[1] += dy * followAlpha;
-            pl->pos[2] += dz * followAlpha;
+            // Speed-scaled follow: a faster kart closes on its target proportionally
+            // faster so the per-frame error stays bounded at high CC (see
+            // SpeedScaledFollowAlpha). At vanilla speed the scale is 1.0, so this is
+            // byte-identical to the old fixed-fraction step.
+            const float scaledAlpha = SpeedScaledFollowAlpha(followAlpha, FromFix16(mTargetSpeed[slot]));
+            pl->pos[0] += dx * scaledAlpha;
+            pl->pos[1] += dy * scaledAlpha;
+            pl->pos[2] += dz * scaledAlpha;
         }
         // Per-frame velocity for kart-vs-kart contact only (unchanged contract:
         // NetKartVelocity, displacement-per-frame, never written into pl->velocity).

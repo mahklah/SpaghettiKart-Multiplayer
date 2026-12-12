@@ -219,7 +219,15 @@ void init_render_player(Player* player, Camera* camera, s8 playerId, s8 screenId
         }
         func_8001F980(&sp4C, &sp48);
         temp_v0_2 = CHANGING_ANIMATION << (screenId << 2);
-        if ((temp_v0 == (player->unk_002 & temp_v0)) && (temp_v0_2 == (player->unk_002 & temp_v0_2))) {
+        // Netplay: a puppeted remote kart is replicated from the peer's snapshots, so
+        // its pose is only as fresh as the wire. When it lags (interpolation buffer,
+        // a late packet) vanilla's camera-cone test can drop it from the render list
+        // exactly while it is beside or behind the local driver - the "I cannot see
+        // the kart racing behind me" report. Puppets therefore bypass the cone gate
+        // and are always enqueued; the frustum still clips what is genuinely off
+        // screen. Offline NetIsPuppetPlayer is 0, so this is byte-identical to before.
+        if (((temp_v0 == (player->unk_002 & temp_v0)) && (temp_v0_2 == (player->unk_002 & temp_v0_2))) ||
+            NetIsPuppetPlayer(playerId)) {
             if ((check_player_camera_collision(player, camera, D_80165570 + sp4C, D_80165572 + sp48) == 1) & 0xFFFF) {
                 gPlayersToRenderPlayerId[gPlayersToRenderCount] = (s16) playerId;
                 gPlayersToRenderScreenId[gPlayersToRenderCount] = (s16) screenId;

@@ -315,11 +315,39 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     CVarSave();
                 }
                 ImGui::EndDisabled();
+
+                // v23 CC speed (host-authoritative): the host picks the CC value
+                // every machine races at. Sent with Start, so guests adopt it
+                // automatically. Default 150 = vanilla CC_150.
+                static bool sCcRestored = false;
+                static Role sCcRole = Role::Offline;
+                if (net.GetRole() != sCcRole) {
+                    sCcRole = net.GetRole();
+                    sCcRestored = false;
+                }
+                if (!sCcRestored) {
+                    sCcRestored = true;
+                    int savedCc = (int) CVarGetInteger("gMultiplayer.CcSpeed", 150);
+                    if (savedCc < 50) {
+                        savedCc = 50;
+                    }
+                    if (savedCc > 1000) {
+                        savedCc = 1000;
+                    }
+                    net.SetCcSpeed((float) savedCc);
+                }
+                int cc = (int) net.CcSpeed();
+                if (ImGui::SliderInt("CC speed", &cc, 50, 1000, "%d CC")) {
+                    net.SetCcSpeed((float) cc);
+                    CVarSetInteger("gMultiplayer.CcSpeed", cc);
+                    CVarSave();
+                }
             } else {
                 if (net.SelectedTrack() != 0) {
                     ImGui::Text("Track: %s", TrackNameForHash(net.SelectedTrack()).c_str());
                 }
                 ImGui::Text("CPU opponents: %d", net.CpuCount());
+                ImGui::Text("CC speed: %d CC", (int) net.CcSpeed());
             }
 
             // Grand Prix map list: host orders up to kMaxGpTracks of them. Guests

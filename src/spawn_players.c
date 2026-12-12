@@ -113,24 +113,30 @@ void spawn_player(Player* player, s8 playerIndex, f32 startingRow, f32 startingC
             player->topSpeed = gTopSpeedTable[CC_BATTLE][player->characterId];
             break;
     }
-    if (CVarGetInteger("gEnableCustomCC", 0) == 1) {
+    // v23: host-authoritative CC speed. During a net race this returns the host's
+    // value on every machine; offline it falls back to the local gCustomCC pair,
+    // exactly as before. -1.0f means "use the vanilla tables" (skip the override).
+    {
+        const f32 ccSpeed = NetCcSpeedOverride();
+        if (ccSpeed >= 0.0f) {
 #define calc_a(x, y, x2, y2) (y2 - y) / (x2 - x)
 #define calc_b(x, y, b) y - (b * x)
-        f32 a;
-        f32 b;
+            f32 a;
+            f32 b;
 
 #define calc(table, field)                                                                      \
     a = calc_a(50, table[CC_50][player->characterId], 150, table[CC_150][player->characterId]); \
     b = calc_b(50, table[CC_50][player->characterId], a);                                       \
-    player->field = a * CVarGetFloat("gCustomCC", 150.0f) + b;
+    player->field = a * ccSpeed + b;
 
-        calc(gTopSpeedTable, topSpeed);
-        calc(D_800E2400, unk_084);
-        calc(D_800E24B4, unk_088);
-        calc(D_800E2568, unk_210);
+            calc(gTopSpeedTable, topSpeed);
+            calc(D_800E2400, unk_084);
+            calc(D_800E24B4, unk_088);
+            calc(D_800E2568, unk_210);
 #undef calc_a
 #undef calc_b
 #undef calc
+        }
     }
 
     if (Editor_IsEnabled()) {

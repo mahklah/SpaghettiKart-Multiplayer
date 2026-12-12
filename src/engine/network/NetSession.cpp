@@ -256,6 +256,9 @@ void NetSession::StartRace() {
     // Phase 2: stamp the mode this host was put into by the game layer
     // (SetClientServerMode, driven from the gNetClientServer cvar in NetPuppet).
     start.clientServer = mClientServerRace ? 1 : 0;
+    // v23: stamp the host's CC speed. Tenths, clamped; 0 means "unset" and the
+    // consumer treats it as 150 (vanilla CC_150).
+    start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
     mState = SessionState::Racing;
     mStartSeq++;
     auto bytes = Pack(PacketType::Start, start);
@@ -347,6 +350,9 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     // poses the host promptly drops - a kart that looks fine to him and frozen to
     // everyone else.
     start.clientServer = mClientServerRace ? 1 : 0;
+    // v23: stamp the CC speed too, so a mid-race joiner races at the same speed
+    // as everyone else instead of whatever its local config happens to say.
+    start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
     SendPacket(peer, PacketType::Start, start);
     SendPacket(peer, PacketType::Handoff, handoff);
     SendLobbySnapshot(); // names/characters for the roster (and name tags)
@@ -893,6 +899,15 @@ void NetSession::HandleStart(const StartPayload& p) {
     // machine asked for it (a client whose cvar is off still reconciles, or its
     // puppet would fight a host it cannot see).
     mClientServerRace = p.clientServer != 0;
+    // v23: adopt the host's CC speed. 0 means "not stamped" -> 150 (vanilla).
+    // Clamped to the wire range so a malformed packet cannot hand physics a
+    // nonsensical value.
+    {
+        float cc = p.ccSpeedTenths > 0 ? (float)p.ccSpeedTenths / 10.0f : 150.0f;
+        if (cc < 50.0f) { cc = 50.0f; }
+        if (cc > 1000.0f) { cc = 1000.0f; }
+        mCcSpeed = cc;
+    }
     // Adopt the host's race index rather than counting locally: this is the one
     // packet that arms every race on every machine, so it is the only place the
     // number can be kept true for clients and for mid-session joiners alike.
@@ -1265,6 +1280,19 @@ void NetSession::SetCpuCount(uint8_t n) {
     }
     const uint8_t freeRows = (uint8_t) (kMaxPlayers - NumOccupiedSlots());
     mCpuCount = n <= freeRows ? n : freeRows;
+}
+
+void NetSession::SetCcSpeed(float cc) {
+    if (mRole != Role::Host) {
+        return; // host-authoritative: only the host sets the CC speed
+    }
+    if (cc < 50.0f) {
+        cc = 50.0f;
+    }
+    if (cc > 1000.0f) {
+        cc = 1000.0f;
+    }
+    mCcSpeed = cc;
 }
 
 // v10: a spectator commits to the kart on that row. Host-authoritative: we just

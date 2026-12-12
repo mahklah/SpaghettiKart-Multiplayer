@@ -194,6 +194,11 @@ public:
     // of free rows.
     void SetCpuCount(uint8_t n);
     uint8_t CpuCount() const { return mCpuCount; }
+    // v23 CC speed (host-authoritative): the CC value (50..1000, tenths) every
+    // machine adopts for THIS race. Host-only setter; guests receive it on Start
+    // and race at the host's speed. Default 150 = vanilla CC_150.
+    void SetCcSpeed(float cc);
+    float CcSpeed() const { return mCcSpeed; }
 
     // Track the host intends to race on, FNV-1a of the resource name so the
     // id survives different custom-content load orders between peers.
@@ -397,6 +402,7 @@ private:
     uint32_t mTrackHash = 0;
     uint32_t mStartSeq = 0; // bumped on every armed race (Start sent or received)
     uint8_t mCpuCount = kMaxPlayers - 1;
+    float mCcSpeed = 150.0f; // v23: host-chosen CC speed for the current race
     uint64_t mLastStateSendMs = 0;
     uint64_t mLastInputSendMs = 0; // client: cadence of the Input packet (Phase 0)
     bool mClientServerRace = false; // this race is host-authoritative (Phase 2)
