@@ -201,6 +201,36 @@ physics exemption at [`render_player.c:210`](../src/render_player.c:210): a netp
 kart cannot be treated as a pure render optimisation, because another machine depends
 on it being present.
 
+### 7. CC-honest digital speedometer in netplay
+
+The analog speedometer is single-player only by construction: its draw gate
+([`code_80057C60.c:739`](../src/code_80057C60.c:739)) requires `D_801657E6`, which only
+the R-cycle handler sets, and that handler's speedometer branch lives under
+`case 1:` of `switch (gPlayerCountSelection1)` — netplay is `gPlayerCountSelection1 == 2`.
+The needle feed (`func_8005C360`) is likewise only called from the `SCREEN_MODE_1P`
+branch, so in netplay the needle never moves. The analog dial also cannot exceed its
+physical arc, so it cannot honestly show a 1000cc top speed (~1.8x the 150cc value).
+
+The digital readout (`gEnableDigitalSpeedometer`) is the honest vehicle. Two changes:
+
+- **CC-honest number:** `NetCcSpeedDisplayFactor()`
+  ([`NetPuppet.cpp`](../src/engine/network/NetPuppet.cpp)) returns the ratio of the
+  CC-scaled top speed to the 150cc top speed, using the same CC_50=290 / CC_150=320
+  lerp the grid uses. 1.0 at 150cc (byte-identical readout), ~1.80 at 1000cc.
+  `render_digital_speedometer` multiplies its raw `speed * 12` by this factor.
+- **Netplay draw:** [`code_80057C60.c`](../src/code_80057C60.c) draws the digital
+  readout during a net race when the cvar is on, bypassing the 1P-only `D_801657E6`
+  gate. Offline behaviour is unchanged.
+
+Pinned by `TestCcSpeedDisplayFactor` in [`net_selfcheck.cpp`](../tests/net_selfcheck.cpp).
+
+**Placement (owner request):** the readout moved from the vanilla bottom-right slot
+(270,224, cramped on a high-res display) to a clean whole-number centred at the top
+middle of the 320x240 screen (`print_text1_center_mode_1(SCREEN_WIDTH/2, 16, ...)`),
+clear of the lap counter / timer. `gEnableDigitalSpeedometer` is enabled by default in
+both netplay instance configs so it shows without a menu trip; the single-player
+behaviour (R-cycle gated, bottom-right) is unchanged.
+
 ## Deliberate ceilings (ponytail)
 
 - **Speed only, not full CC mapping.** Custom CC overrides kart stats and CPU target

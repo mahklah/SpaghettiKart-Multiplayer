@@ -832,7 +832,11 @@ void func_8028F970(void) {
     }
 
     if (gEnableDebugMode) {
-        if (gModeSelection != BATTLE) { // Skip laps
+        // Netplay: these D-pad lap-skip cheats write gLapCountByPlayerId directly
+        // on the local machine, which would desync the lap counts between machines
+        // if anyone triggered them mid-race. They are inert while a net session is
+        // live; Debug Mode stays on for its logging, the cheats just cannot fire.
+        if (gModeSelection != BATTLE && !NetplaySessionActive()) { // Skip laps
             if (gControllerOne->buttonPressed & U_JPAD) {
                 gLapCountByPlayerId[0] = 2;
                 play_sound2(SOUND_MENU_OPTION);

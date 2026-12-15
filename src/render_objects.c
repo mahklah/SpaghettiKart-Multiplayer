@@ -44,6 +44,7 @@
 #include "port/Game.h"
 #include "port/Engine.h"
 #include "racing/race_logic.h" // NetplaySessionActive
+#include "spawn_players.h"     // NetCcSpeedDisplayFactor (CC-honest speedometer)
 
 #include "engine/Matrix.h"
 #include "engine/tracks/Track.h"
@@ -2510,15 +2511,27 @@ void func_8004EB38(s32 playerId) {
 
 void render_digital_speedometer(s32 playerIdx) {
     char str[16];
-    f32 speed = (gPlayers[playerIdx].speed / 18.0f) * 216.0f;
+    // CC-honest readout: the raw number (speed * 12) is calibrated so vanilla 150cc
+    // full throttle reads ~100. The CC feature scales the kart's true top speed, so
+    // multiply by the resolved class factor (1.0 at 150cc, ~1.80 at 1000cc) to keep
+    // the number tracking the current class instead of pinning off the dial.
+    f32 speed = (gPlayers[playerIdx].speed / 18.0f) * 216.0f * NetCcSpeedDisplayFactor();
     set_text_color(TEXT_YELLOW);
 
-    size_t len = (size_t) snprintf(str, sizeof(str), "%.2f", speed);
+    // Whole number + unit, no decimals: a clean speedometer readout, not a precision
+    // gauge. The in-game font (char_to_glyph_index) has no glyph for '/', and
+    // print_text1 aborts the whole string on an unsupported glyph, so "km/h" would
+    // draw nothing. "kmh" uses only letters the font supports and still reads as the
+    // speed unit.
+    size_t len = (size_t) snprintf(str, sizeof(str), "%d kmh", (int) (speed + 0.5f));
     if (len >= sizeof(str)) {
         printf("[render_objects.c] [render_digital_speedometer] str buffer too small, characters were discarded!\n");
     }
 
-    text_draw_wide(270, 224, str, 0, 0.5f, 0.5f);
+    // Top-middle of the 320x240 screen, centred and large. The vanilla bottom-right
+    // slot (270,224) is cramped on a high-resolution display; the top-centre is clear
+    // of the lap counter / timer and reads at a glance.
+    print_text1_center_mode_1(SCREEN_WIDTH / 2, 16, str, 0, 1.0f, 1.0f);
 }
 
 Vtx speedometer_vtx[] = {

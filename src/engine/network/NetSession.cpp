@@ -2,6 +2,8 @@
 
 #include "NetFeed.h"
 
+#include <libultraship.h> // CVarGetInteger (host CPU-pick restore in HostGame)
+
 #include <chrono>
 #include <cstring>
 
@@ -84,6 +86,26 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
     mSlots[0].peer = -1;
     strncpy(mSlots[0].name, mPlayerName.c_str(), kMaxNameLen - 1);
     NetFeed::Instance().ResetShadow();
+    // Restore the host's remembered CPU pick at the SOURCE of every hosting, so it
+    // is correct the instant the lobby opens. Leave() above reset mCpuCount to
+    // kMaxPlayers-1 (7), and the menu's restore latch is not a reliable place to
+    // re-apply it (a same-process re-host kept the stale role and skipped the
+    // restore, stranding the count at 7). Reading the CVar here - the one place
+    // hosting always runs - makes the pick survive leave -> re-host regardless of
+    // any UI state. SetCpuCount clamps to the free rows, so an over-large saved
+    // value is safe.
+    //
+    // 0 is a LEGITIMATE pick (a solo host race), not "unset": the old `> 0` guard
+    // skipped the restore for it, leaving mCpuCount at the 7 that Leave() reset it
+    // to - the "re-host always shows 7 CPUs" bug, caught in the 2026-12-12 log.
+    // Only the never-saved case (CVar absent) may fall through, and it falls
+    // through to the same 7, which is the sensible default for a first-time host.
+    {
+        const int savedCpus = CVarGetInteger("gMultiplayer.CpuCount", -1);
+        if (savedCpus >= 0) {
+            SetCpuCount((uint8_t) savedCpus);
+        }
+    }
     SetStatus("Hosting");
     return true;
 }
@@ -712,6 +734,12 @@ void NetSession::HandleEvent(NetEvent& ev) {
                     SelectPayload p{};
                     if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
                         HandleSelect(ev.peer, p);
+                    }
+                }
+                case PacketType::Rename: {
+                    RenamePayload p{};
+                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleRename(ev.peer, p);
                     }
                     break;
                 }
@@ -1405,6 +1433,42 @@ void NetSession::HandleSelect(int peer, const SelectPayload& p) {
     }
     mSlots[slot].character = p.character;
     SendLobbySnapshot();
+}
+
+// Lobby rename: a guest asked to change its name. Write it into the sender's own
+// slot (the host is the only authority on the roster) and rebroadcast, so every
+// machine sees the new name without a rejoin. Empty names are ignored.
+void NetSession::HandleRename(int peer, const RenamePayload& p) {
+    int8_t slot = SlotOfPeer(peer);
+    if (slot == -1 || p.name[0] == 0) {
+        return;
+    }
+    strncpy(mSlots[slot].name, p.name, kMaxNameLen - 1);
+    mSlots[slot].name[kMaxNameLen - 1] = 0;
+    SendLobbySnapshot();
+}
+
+// Rename this machine's slot in the live lobby. Host: update slot 0 (the host is
+// always slot 0) and rebroadcast. Client: send a Rename packet; the host writes it
+// into the sender's slot and rebroadcasts. No-op when offline.
+void NetSession::SetPlayerName(const char* name) {
+    if (name == nullptr || name[0] == 0) {
+        return;
+    }
+    // Config persistence belongs to the UI caller that owns gMultiplayer.Name, not
+    // this network layer. Both callers already write the CVar before calling here;
+    // doing it twice wrote the whole config file twice per keystroke.
+    if (mRole == Role::Host) {
+        mPlayerName = name;
+        strncpy(mSlots[0].name, name, kMaxNameLen - 1);
+        mSlots[0].name[kMaxNameLen - 1] = 0;
+        SendLobbySnapshot();
+    } else if (mRole == Role::Client) {
+        RenamePayload p{};
+        strncpy(p.name, name, kMaxNameLen - 1);
+        p.name[kMaxNameLen - 1] = 0;
+        SendPacket(mHostPeer, PacketType::Rename, p);
+    }
 }
 
 // P4a: a client said Bye - it pressed Leave on purpose. Release the slot the

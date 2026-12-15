@@ -1,5 +1,209 @@
 # SpaghettiKart LAN Multiplayer — Plan (revised 2026-11)
 
+## Cleanup after the name saga (owner request 2026-12-12)
+
+The root-cause fix was one line, but the earlier save-side attempts had left residue.
+Now removed/simplified:
+
+- **Empty-name guard** on both fields ([`MultiplayerWindow.cpp`](../src/port/ui/MultiplayerWindow.cpp)):
+  writing `""` would make the next boot's `HostGame("")` fall through to "Player" -
+  the same symptom through a new door.
+- **Double config write per keystroke** gone: `NetSession::SetPlayerName` no longer
+  writes `gMultiplayer.Name`; persistence belongs to the UI caller that owns the
+  CVar, and both callers already save.
+- **Dead hook deleted**: `CommitPlayerNameOnMenuLeave` (written against the wrong
+  diagnosis) re-read the CVar it had just written and then called `SetPlayerName` on
+  every menu close - a spurious `Rename` packet + full `SendLobbySnapshot` per close.
+  Declaration, call and include removed.
+- Debug `SPDLOG_INFO` lines and the stale on-edit-only comment removed.
+
+Keep: the per-keystroke `CVarSave()` is load-bearing. The exit path calls
+`Config::Save()`, not `ConsoleVariable::Save()`; only an explicit `CVarSave()` lands
+the CVar map in the JSON.
+
+## READ-BACK bug: launcher boots overwrote the saved name (root cause, 2026-12-12)
+
+THE actual root cause of "still Player after restarting". The save always worked; the
+read-back did not. In [`ApplyNetLaunchArgs`](../src/port/Game.cpp) the local
+`name` starts as `"Player"` and the `CVarGetString("gMultiplayer.Name", ...)` read sat
+INSIDE the `if (!host && !join)` block. The netplay launchers pass `--host`/`--join`
+explicitly, so that block never ran: `name` stayed `"Player"`, and the function then
+wrote it BACK to the config on every launch - silently destroying the saved name.
+Fix: the name read is now unconditional whenever no `--name` flag was given, before
+the role branch. Invariant: never write a default over a saved value.
+
+## Name saves the instant it changes, not on any ImGui event (owner report 2026-12-12)
+
+ImGui's commit/deactivation signals proved unreliable for this field (CallbackAlways
+fires every frame while ACTIVE, never on deactivation; IsItemDeactivatedAfterEdit did
+not fire either), so the typed name never reached the config. Fix: the name fields now
+compare the typed buffer to the stored CVar EVERY FRAME and persist + push the moment
+they differ - no dependence on ImGui's event semantics at all. This is exactly the
+owner's ask: "write it to config as soon as the player [types/leaves]".
+
+## Name field saves on deactivation, not on a wrong callback flag (owner report 2026-12-12)
+
+"Still Player after restarting." Root cause found by reading ImGui source: the
+name fields used `ImGuiInputTextFlags_CallbackAlways`, but that flag fires on EVERY
+FRAME while the field is ACTIVE (imgui_widgets.cpp: "Callback on each iteration") -
+never on deactivation. So the "save on close" never fired; the only save was the
+Enter-commit path, and a name typed without Enter was lost. Fixed: both name fields
+now save on `ImGui::IsItemDeactivatedAfterEdit()` (the field lost focus AND the text
+changed) - the correct deactivation signal - which persists the name and (lobby)
+pushes it via SetPlayerName. The unused CallbackAlways helper was removed.
+
+## Name persists at the source: SetPlayerName writes the config (owner report 2026-12-12)
+
+"Both are still called Player after renaming and restarting." Root cause: the
+config is only written on explicit CVarSave() calls, and the rename path that
+matters - the lobby field - only reached the CVar on Enter or field deactivation.
+The single source of truth every rename funnels through is
+[`NetSession::SetPlayerName`](../src/engine/network/NetSession.cpp) (lobby field
+commit AND the menu-leave commit both call it), so it now writes
+`gMultiplayer.Name` and calls CVarSave() itself. The name survives a restart
+regardless of which UI path triggered the rename. (Note: the running test
+instances were also stale - the launcher syncs the exe only when it changed, so a
+relaunch after a rebuild is required for any fix to take effect.)
+
+## Name persists on menu close, not just on Enter (owner report 2026-12-12)
+
+The launchers auto-join at boot, so the only name field the player ever sees is the
+LOBBY one - and `ImGui::InputText` only saves on commit (Enter). Closing the menu
+(ESC, or the race-start auto-close) without pressing Enter left `gMultiplayer.Name`
+at "Player" on both machines. Two fixes:
+
+1. `ImGuiInputTextFlags_CallbackAlways` on both name fields
+   ([`MultiplayerWindow.cpp`](../src/port/ui/MultiplayerWindow.cpp)) - the field
+   writes `gMultiplayer.Name` to the config the moment it loses focus, so a typed
+   name survives even if Enter is never pressed.
+2. `SK::Net::CommitPlayerNameOnMenuLeave()`
+   ([`NetOverlay.cpp`](../src/port/ui/NetOverlay.cpp), called from
+   [`PortMenu::Draw()`](../src/port/ui/PortMenu.cpp)) - on the menu's visible ->
+   hidden edge it re-saves the name and, if a session is live, pushes it via
+   `SetPlayerName` so every machine sees it. No-ops when nothing was typed.
+
+## Race start closes the settings menu (owner request 2026-12-12)
+
+The game auto-joins and a race can be armed while the Spaghetti settings menu is
+still open, leaving the menu sitting over the race. `NetOverlayWindow::Draw()` now
+runs a latched `CloseMenuWhenRaceStarts()` (in
+[`NetOverlay.cpp`](../src/port/ui/NetOverlay.cpp)) on every frame, BEFORE the
+overlay-visibility gate (so it fires even with the netplay HUD toggled off). It
+latches on `NetSession::StartSeq()` — the counter that bumps identically on both
+machines for every armed race (host `StartRace`, client `HandleStart`) — and calls
+`gui->GetMenu()->Hide()` exactly once per armed race. Because the latch only fires
+on a NEW `StartSeq`, a player who reopens the menu mid-race is left alone.
+
+## Rename in the lobby (owner request 2026-12-12)
+
+The launcher auto-joins at boot, so the Offline-only "Player name" field is never
+reachable once a session is live. A "Your name" field now sits in the LOBBY view
+([`MultiplayerWindow.cpp`](../src/port/ui/MultiplayerWindow.cpp)): editing it
+persists to `gMultiplayer.Name` AND pushes the change to the live session via a new
+`Rename` packet (protocol v19). Host updates slot 0 and rebroadcasts; a client sends
+the Rename and the host folds it into the roster (`HandleRename`), so every machine
+sees the new name without a rejoin. Mirrors the existing `SetCharacter` pattern.
+
+## Player name saves on edit, not just on Host/Join (owner report 2026-12-12)
+
+The Multiplayer menu's "Player name" field only saved via `SavePersistentFields`
+when you clicked Host game / Join game. But the netplay launchers auto-start the
+session at boot (`ApplyNetLaunchArgs` reads `gMultiplayer.Name`), so a name typed
+in the menu was never written before the auto-started session read it - it stayed
+at the "Player" default. Fix: the `InputText` now saves on EDIT
+(`CVarSetString` + `CVarSave`), so whatever is typed persists immediately and the
+launcher's auto-start picks it up. Combined with dropping the hardcoded `--name`
+from the bats, the name now sticks.
+
+## Launcher scripts no longer force a player name (owner report 2026-12-12)
+
+The four netplay launcher bats hardcoded `--name Mario` / `--name Luigi`.
+`ApplyNetLaunchArgs` lets a command-line `--name` override the saved
+`gMultiplayer.Name` and then writes it back to the config, so every launch from a
+bat reset the player's chosen name to Mario/Luigi. Fix: all four bats
+(`host_cs.bat`, `client_cs.bat`, `host_classic.bat`, `client_classic.bat`) now drop
+the `--name` flag, so the saved name from the Multiplayer menu is used. An explicit
+`--name` on the command line still overrides, for anyone who wants it.
+
+## Debug lap-skip cheats inert during netplay (owner request 2026-12-12)
+
+The D-pad lap-skip debug cheats (Up = P1, Right = P1+P2, Down = all players;
+[`race_logic.c`](../src/racing/race_logic.c) `func_8028F970`) write
+`gLapCountByPlayerId` directly on the local machine. Triggered mid-net-race they
+would desync the lap counts between machines. They are now gated behind
+`!NetplaySessionActive()`, so Debug Mode can stay on for its logging while the
+cheats cannot fire during a net session. Offline they work exactly as before.
+
+## Pause does not survive into a new race (owner report 2026-12-12)
+
+A pause that is still active when a new race is set up (netplay: the host paused,
+then started/restarted the race) used to persist INTO the new race: `gIsGamePaused`
+stayed set, the pause screen kept drawing and the race never ran - "stuck in the
+pause screen after starting a new game", on both host and client. Fix in
+[`setup_race`](../src/code_800029B0.c): if a pause is active when the race is set
+up, clear it with the engine's own resume sequence (`gIsGamePaused = 0` +
+`func_800C9F90(0)`) and reset the pause menu item's state. Every fresh race now
+starts unpaused.
+
+## Pause menu restricted during netplay (owner request 2026-12-12)
+
+While a net session is live, the pause menu keeps ONLY "CONTINUE GAME" — the other
+entries (course change, driver change, quit, ...) are not drawn, the cursor cannot
+reach them, and the confirm handler refuses them. A banner in the menu reads
+"NETPLAY: ONLY CONTINUE IS ALLOWED / PRESS ESCAPE, THEN OPEN THE MULTIPLAYER
+OVERLAY MENU". Implemented in [`menu_items.c`](../src/menu_items.c) via
+`NetPauseResumeOnly()` (gates `render_pause_menu_versus`, the cursor-down bound in
+`func_800ADF48`, and the confirm branch). Offline the full menu is unchanged.
+
+While a net session is live, the pause menu's non-resume options (change course,
+change kart, and every other option that would rip the race out from under the
+other machines) are disabled in [`menu_items.c`](../src/menu_items.c) `func_800ADF48`:
+the confirm branch only fires when `!NetplaySessionActive()`, so only "resume"
+works during a net race. Offline the full pause menu behaves exactly as before.
+Guests already could not navigate the pause menu at all (the existing
+`NetIsGuestClient()` guard); this closes the host side of the same hole.
+
+## Host-lost recovery (owner request 2026-12-12)
+
+When the host leaves mid-race or mid-menu, the client is now put back on the MAIN
+MENU with the multiplayer page open, so the next session is one click away:
+
+- **Game side** ([`NetPuppet.cpp`](../src/engine/network/NetPuppet.cpp), Tick): on
+  the disconnect notice (stamped once per host loss) while a race scene is live on
+  this machine, the engine starts the standard quit-to-menu transition
+  (`gGotoMode = MAIN_MENU_FROM_QUIT`). Latched per notice stamp so it fires once.
+  A client that only sat in the lobby is already "on the menu" and is left alone.
+- **UI side** ([`NetOverlay.cpp`](../src/port/ui/NetOverlay.cpp), DrawDisconnectNotice):
+  points the Spaghetti menu at Enhancements -> Multiplayer and opens it if closed.
+
+## Debugging discipline (learned the hard way, 2026-12-12)
+
+A "simple setting" (host CPU-opponent count not persisting across leave -> re-host)
+took ~15 rounds because the fix was reasoned about instead of observed. The bug was
+a single guard (`if (savedCpus > 0)`) that treated a legitimate `0` pick as "unset",
+and the user's own log already contained the answer. Rules that would have saved it:
+
+1. **Read the log before theorising.** The netplay instances write to
+   `netplay/{host,client}/logs/Spaghetti Kart.log`. Before any "it doesn't work"
+   round, open the log from the user's last run and grep for the relevant state.
+   Ground truth beats reasoning about code paths every time.
+2. **Instrument early, instrument cheaply.** When a state value is misbehaving, add
+   a one-line `SPDLOG_WARN` at each point that reads or writes it (set, save, load,
+   apply) and ask for ONE reproduction. The log then shows the exact value at each
+   step and names the broken transition. Do not ship a speculative fix and ask the
+   user to test it repeatedly.
+3. **0 is a value, not "unset".** Any persisted integer that is legal at 0 (CPU
+   count, item counts, thresholds) must not use `> 0` / truthiness as an "is it set"
+   test. Use a sentinel (e.g. `-1` = never saved) or an explicit presence flag. This
+   is the exact class of bug that bit here.
+4. **Check the binary the user actually ran.** `netplay/common.bat` robocopies the
+   built exe into each instance folder. Compare the exe timestamp against the log
+   timestamp before concluding "the fix didn't work" — the user may be on a stale
+   build, or (as here) on the fixed build with a different latent bug.
+5. **One hypothesis per round, verified.** If a fix is guessed, say so and gate it on
+   evidence; never stack unverified fixes, because a wrong one masks the real bug and
+   burns the user's patience.
+
 ## Build + verify (project-wide — do NOT rediscover the toolchain)
 
 Run **`build_check.bat`** from the repo root after any netplay change; success

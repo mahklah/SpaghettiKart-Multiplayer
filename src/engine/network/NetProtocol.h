@@ -229,6 +229,9 @@ enum class PacketType : uint8_t {
                 // sim does not read it yet, so this changes no gameplay - it exists
                 // to prove input reaches the host, in order, tagged with the right
                 // slot, before Phases 1+ depend on it.
+    Rename = 19, // client -> host: rename this slot (lobby name edit). The host
+                 // updates the slot's roster name and rebroadcasts the Lobby, so
+                 // every machine sees the new name without a rejoin.
 };
 
 enum class GameMode : uint8_t { GrandPrix = 0, Battle = 1 };
@@ -539,6 +542,12 @@ struct ReadyPayload {
 
 struct SelectPayload {
     uint8_t character;
+};
+
+// Lobby rename (client -> host). The host writes it into the sender's roster slot
+// and rebroadcasts the Lobby, so every machine sees the new name without a rejoin.
+struct RenamePayload {
+    char name[kMaxNameLen];
 };
 
 struct PausePayload {
@@ -944,6 +953,9 @@ inline void Read(ByteReader& r, ReadyPayload& p) { p.ready = r.u8(); }
 
 inline void Write(ByteWriter& w, const SelectPayload& p) { w.u8(p.character); }
 inline void Read(ByteReader& r, SelectPayload& p) { p.character = r.u8(); }
+
+inline void Write(ByteWriter& w, const RenamePayload& p) { w.str(p.name, kMaxNameLen); }
+inline void Read(ByteReader& r, RenamePayload& p) { r.str(p.name, kMaxNameLen); }
 
 inline void Write(ByteWriter& w, const PausePayload& p) { w.u8(p.paused); }
 inline void Read(ByteReader& r, PausePayload& p) { p.paused = r.u8(); }

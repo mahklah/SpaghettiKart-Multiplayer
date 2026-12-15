@@ -9,5 +9,5 @@ set "HOSTIP=%~1"
 if "%HOSTIP%"=="" set "HOSTIP=127.0.0.1"
 echo [netplay] CLIENT, client-server ON, joining %HOSTIP%.  Log: %~dp0client\logs\Spaghetti Kart.log
 pushd "%SK_DIR%"
-"%SK_DIR_EXE%" --join %HOSTIP% --name Luigi --cs --puppetdebug --60hz
+"%SK_DIR_EXE%" --join %HOSTIP% --cs --puppetdebug --60hz
 popd

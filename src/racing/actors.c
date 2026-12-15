@@ -2193,7 +2193,8 @@ void evaluate_collision_for_players_and_actors(void) {
 
         // Network puppets are exempt: the hit resolves on the machine that owns
         // the kart (it spawned the same projectile from the same event packet).
-        if (((phi_s1->type & 0x8000) != 0) && ((phi_s1->effects & 0x4000000) == 0) && !NetIsPuppetPlayer(i)) {
+        const bool puppet = NetIsPuppetPlayer(i);
+        if ((phi_s1->type & 0x8000) != 0 && (phi_s1->effects & 0x4000000) == 0 && !puppet) {
             func_802977E4(phi_s1);
             for (j = 0; j < ACTOR_LIST_SIZE; j++) {
                 temp_a1 = CM_GetActor(j);
@@ -2203,6 +2204,28 @@ void evaluate_collision_for_players_and_actors(void) {
                     if (((temp_a1->flags & 0x8000) != 0) && ((temp_a1->flags & 0x4000) != 0)) {
                         evaluate_collision_between_player_actor(phi_s1, temp_a1);
                     }
+                }
+            }
+        } else if (puppet && (phi_s1->type & 0x8000) != 0 && (phi_s1->effects & 0x4000000) == 0) {
+            // A puppet still drives through TRACK item boxes ("?" boxes): they are
+            // track geometry, not damage, and every kart should open them. The
+            // puppet exemption above exists so DAMAGE resolves on the owner's
+            // machine - an item box is not damage, so without this a puppet driving
+            // over a "?" box left it on screen forever for everyone else (owner
+            // report: "the question box does not disappear for other players").
+            // Collect locally only; the item roll stays on the owner's machine.
+            for (j = 0; j < ACTOR_LIST_SIZE; j++) {
+                temp_a1 = CM_GetActor(j);
+                if ((temp_a1->flags & 0x8000) == 0 || (temp_a1->flags & 0x4000) == 0) {
+                    continue;
+                }
+                if (temp_a1->type != ACTOR_ITEM_BOX && temp_a1->type != ACTOR_HOT_AIR_BALLOON_ITEM_BOX) {
+                    continue;
+                }
+                if (query_collision_player_vs_actor_item(phi_s1, temp_a1) == COLLISION) {
+                    temp_a1->state = 3; // collected: deflate + respawn timer
+                    temp_a1->flags = -0x8000;
+                    temp_a1->unk_04 = 0;
                 }
             }
         }

@@ -961,6 +961,48 @@ static void TestSpeedScaledFollow() {
     printf("speed-scaled follow ok\n");
 }
 
+// CC-honest speedometer factor: mirrors NetCcSpeedDisplayFactor in NetPuppet.cpp.
+// The digital readout's raw number is calibrated so vanilla 150cc full throttle
+// reads ~100; the factor scales it by the ratio of the CC-scaled top speed to the
+// 150cc top speed so the number tracks the current class (1.0 at 150cc, ~1.94 at
+// 1000cc). Vanilla (-1) must be exactly 1.0 so the readout is unchanged.
+static void TestCcSpeedDisplayFactor() {
+    const float top50 = 290.0f;
+    const float top150 = 320.0f;
+    auto factor = [top50, top150](float cc) {
+        if (cc < 0.0f) {
+            return 1.0f; // vanilla
+        }
+        const float scaled = top50 + (cc - 50.0f) * (top150 - top50) / 100.0f;
+        float f = scaled / top150;
+        if (f < 0.0f) {
+            f = 0.0f;
+        }
+        if (f > 8.0f) {
+            f = 8.0f;
+        }
+        return f;
+    };
+    // Vanilla: no scaling, readout byte-identical to before.
+    assert(factor(-1.0f) == 1.0f);
+    // 150cc is the anchor: factor exactly 1.0.
+    assert(fabsf(factor(150.0f) - 1.0f) < 1e-6f);
+    // 50cc is slower than 150cc: factor below 1.0.
+    assert(factor(50.0f) < 1.0f);
+    assert(fabsf(factor(50.0f) - top50 / top150) < 1e-6f);
+    // 1000cc: (290 + 950*0.3)/320 = 575/320 ~= 1.80x, so the readout goes genuinely
+    // higher (~180 at full throttle vs ~100 at 150cc).
+    const float f1000 = factor(1000.0f);
+    assert(fabsf(f1000 - 575.0f / 320.0f) < 1e-4f);
+    assert(f1000 > 1.7f && f1000 < 1.9f);
+    // Monotonic: higher CC -> higher factor, up to the clamp.
+    assert(factor(150.0f) < factor(300.0f));
+    assert(factor(300.0f) < factor(1000.0f));
+    // The clamp bounds an absurd CC so the readout can never blow up.
+    assert(factor(100000.0f) <= 8.0f);
+    printf("cc-speed display factor ok\n");
+}
+
 // Phase C: the KartBump event survives the wire, and the dedupe rule fires once
 // per pair per window - two machines each judge the contact on their own pose, so
 // without it the owner would apply two bump visuals and two sounds per impact.
@@ -1037,6 +1079,7 @@ int main() {
     TestPuppetPredict();
     TestFollowSteadyStateLag();
     TestSpeedScaledFollow();
+    TestCcSpeedDisplayFactor();
     TestFnv();
     TestFeedDiff();
     TestNormalizeRanks();

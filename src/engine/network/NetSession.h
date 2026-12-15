@@ -71,6 +71,11 @@ public:
     // Returns false when another player already locked this character.
     bool SetCharacter(uint8_t character);
     bool IsCharacterTaken(uint8_t character, uint8_t exceptSlot) const;
+    // Rename this machine's slot in the live lobby. Host: updates slot 0 and
+    // rebroadcasts. Client: sends a Rename packet; the host writes it into the
+    // sender's slot and rebroadcasts, so every machine sees the new name without
+    // a rejoin. No-op when offline.
+    void SetPlayerName(const char* name);
     void StartRace(); // host only
     // Host only: begin a Grand Prix - a fixed sequence of Versus races scored by
     // character (see the GP block in NetProtocol.h). Broadcasts GpStart then
@@ -351,6 +356,9 @@ private:
     void HandleState(const StatePayload& p);
     void HandleEventPacket(const EventPayload& p);
     void HandleSelect(int peer, const SelectPayload& p);
+    // Host: a client renamed its slot (lobby name edit). Writes the new name into
+    // the sender's slot and rebroadcasts the roster.
+    void HandleRename(int peer, const RenamePayload& p);
     // Host: a client said Bye (voluntary Leave). Same slot release as the
     // PeerDisconnected path, plus the reason in the log; the kart hand-back to
     // AI rides the existing used->unused flip in NetPuppet::UpdatePuppets.

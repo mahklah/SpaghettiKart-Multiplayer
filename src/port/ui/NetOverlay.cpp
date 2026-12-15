@@ -112,6 +112,25 @@ const char* MapNameForHash(uint32_t hash, uint8_t race, char* fallback, size_t f
 
 uint64_t SteadyMs(); // defined below with the other layout helpers
 
+// Race-start menu close. When a net race is armed (Start sent by the host,
+// Start received by the client) the Spaghetti settings menu should get out of
+// the way of the race. StartSeq() counts every armed race identically on both
+// machines, so it is the latch stamp: close once per armed race, and leave the
+// menu alone if the player reopens it mid-race (owner request: "if the race
+// starts, close the menu").
+void CloseMenuWhenRaceStarts(NetSession& net) {
+    static uint32_t sClosedForStartSeq = 0;
+    const uint32_t seq = net.StartSeq();
+    if (seq == 0 || seq == sClosedForStartSeq) {
+        return; // no race armed yet, or already closed for this one
+    }
+    sClosedForStartSeq = seq;
+    auto gui = Ship::Context::GetRawInstance()->GetWindow()->GetGui();
+    if (gui && gui->GetMenu() && gui->GetMenu()->IsVisible()) {
+        gui->GetMenu()->Hide();
+    }
+}
+
 // "The host left" banner. Drawn from the session's disconnect notice (which
 // survives Leave(), unlike the status line) so the player who was kicked into a
 // dead session always learns WHY, wherever they are standing: on the menu, in
@@ -121,6 +140,22 @@ void DrawDisconnectNotice(NetSession& net) {
     const uint64_t born = net.DisconnectNoticeMs();
     if (born == 0 || SteadyMs() - born > kNoticeMs) {
         return;
+    }
+    // Host-lost: land the client on the main menu with the multiplayer page open
+    // (owner request 2026-12-12). The game-side reaction in NetPuppet::Tick
+    // starts the quit-to-menu transition; this side opens the Spaghetti menu and
+    // points it at the Multiplayer sidebar so the next session is one click away.
+    // Latched per notice stamp so it fires once, not every frame of the banner.
+    static uint64_t sOpenedForNoticeMs = 0;
+    if (born != sOpenedForNoticeMs) {
+        sOpenedForNoticeMs = born;
+        CVarSetString("gSettings.Menu.ActiveHeader", "Enhancements");
+        CVarSetString("gSettings.Menu.EnhancementsSidebarSection", "Multiplayer");
+        CVarSave();
+        auto gui = Ship::Context::GetRawInstance()->GetWindow()->GetGui();
+        if (gui && gui->GetMenu() && !gui->GetMenu()->IsVisible()) {
+            gui->GetMenu()->ToggleVisibility();
+        }
     }
     ImFont* font = ImGui::GetFont();
     const float fs = ImGui::GetFontSize() * WindowScale();
@@ -508,6 +543,12 @@ void NetOverlayWindow::Draw() {
     // netplay HUD off, and especially because the session (and with it the
     // multiplayer window's status line) is already gone by the time this fires.
     DrawDisconnectNotice(net);
+
+    // Same reasoning: a race starting is a game event that must close the
+    // settings menu even with the netplay overlay toggled off (owner request:
+    // "if the race starts, close the menu"). Latched per armed race, so it runs
+    // exactly once and never fights the player reopening the menu mid-race.
+    CloseMenuWhenRaceStarts(net);
 
     if (!SessionRacesHere(net)) {
         DrawGrandPrixFinale(net);

@@ -1159,6 +1159,16 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
         CVarSave();
         printf("[net] race frame pacing %s (launcher-pinned for this run)\n", on ? "ON" : "OFF");
     }
+    // FIX (owner report "it is still Player after restarting"): the config read
+    // for gMultiplayer.Name USED to live inside the (!host && !join) block below,
+    // so it only ran for a parameterless launch. The netplay launchers pass
+    // --host/--join explicitly, which skipped the read entirely: name stayed at
+    // its compiled-in default "Player" and was then written BACK to the config by
+    // this function on every launch - silently destroying the saved name. Read it
+    // here, unconditionally, whenever no --name flag overrode it.
+    if (!gotName) {
+        name = CVarGetString("gMultiplayer.Name", "Player");
+    }
     if (!host && !join) {
         // No explicit role on the command line: auto-start whatever the
         // Multiplayer menu last saved (gMultiplayer.LastRole), so the two test
@@ -1173,9 +1183,6 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             }
         } else {
             return;
-        }
-        if (!gotName) {
-            name = CVarGetString("gMultiplayer.Name", "Player");
         }
         if (!gotPort) {
             port = (uint16_t) CVarGetInteger("gMultiplayer.Port", (int) kDefaultPort);

@@ -47,6 +47,12 @@ int NetIsGuestClient(void);
 // Non-zero while hosting or joined; suppresses the title attract demo (see
 // menu_items.c func at the gMenuTimingCounter arming site).
 int NetplaySessionActive(void);
+// Role bridge for the C pause menu (implemented in NetPuppet.cpp): NetIsHostRole
+// is 1 when this machine is the host; NetGetHostName copies the host's lobby name
+// (slot 0) into out. Used so the host's pause banner says "only continue is
+// allowed" while a guest's says "[host] is pausing, please stand by".
+int NetIsHostRole(void);
+void NetGetHostName(char* out, int outLen);
 // Contact diagnostic (implemented in NetPuppet.cpp, no-op unless the puppet-debug cvar
 // is on): records one line per resolved kart-vs-kart contact, rate limited per pair.
 void NetLogKartContact(int idOne, int idTwo, float dist, float contactDist, float penetration, float relSpeed,

@@ -22,5 +22,5 @@ rem --puppetdebug is on for the classic pair too, not just client-server: it is 
 rem only thing that reports a remote kart's snapshot AGE and whether the render pass
 rem currently has it inside the camera cull cone, which is what a "the other kart
 rem vanished" report has to be measured against. One line per remote kart per 250 ms.
-"%SK_DIR_EXE%" --host --name Mario --classic --60hz --puppetdebug
+"%SK_DIR_EXE%" --host --classic --60hz --puppetdebug
 popd

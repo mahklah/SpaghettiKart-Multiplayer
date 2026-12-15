@@ -3,6 +3,21 @@
 Build/verify for this and every other netplay change: see **Build + verify**
 at the top of `plans/multiplayer-plan.md` (`build_check.bat` does both gates).
 
+## Track item boxes collect for puppets (owner report 2026-12-12)
+
+A "?" track item box (`ACTOR_ITEM_BOX` / hot-air-balloon box) that a PUPPET drove
+through did not disappear for other players. Root cause: track item boxes are not
+networked (each machine simulates its own), and the collection loop
+`evaluate_collision_for_players_and_actors` ([`actors.c`](../src/racing/actors.c))
+is skipped for puppets entirely - that exemption exists so DAMAGE resolves on the
+owner's machine, but an item box is track geometry, not damage. So a puppet driving
+over a box left it on screen forever for everyone.
+
+Fix: puppets now run a box-only collection pass - they collect `ACTOR_ITEM_BOX` /
+`ACTOR_HOT_AIR_BALLOON_ITEM_BOX` locally (state 3 = deflate + respawn, same as
+vanilla) while staying exempt from every damage item. The item roll stays on the
+owner's machine; only the box disappearing is mirrored locally.
+
 ## LAN bugfix round 2 (2026-11-26, protocol v8)
 Reports: (a) a banana nobody drives over never disappears, on every machine;
 (b) a thrown fake item box is invisible to the other players.

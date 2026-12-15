@@ -63,6 +63,10 @@ private:
     // == RACING) for the current race, so the watchdog never mistakes the
     // track load between Start and the green light for a scene that went away.
     bool mSceneEntered = false;
+    // Host-lost reaction: the disconnect notice stamp we already acted on. The
+    // host leaving mid-race or mid-menu must put this client back on the main
+    // menu with the multiplayer page open, exactly once per notice. See Tick.
+    uint64_t mHostLostHandledNoticeMs = 0;
     // Session state the watchdog is currently armed for; any change re-arms it
     // (a new race, or a restored lobby, both start a fresh observation).
     int mWatchdogState = -1;

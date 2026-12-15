@@ -20,6 +20,11 @@ int NetplaySkipGridIndex(int gridIndex);
 // or -1.0f if custom CC is disabled (meaning "use the vanilla tables"). Defined
 // with C linkage in engine/network/NetPuppet.cpp.
 float NetCcSpeedOverride(void);
+// CC-honest display factor for the HUD speedometer: 1.0 at vanilla 150cc,
+// ~1.94 at 1000cc (the ratio of the CC-scaled top speed to the 150cc top speed).
+// Multiply the digital readout's raw number by this so it tracks the current class.
+// Defined with C linkage in engine/network/NetPuppet.cpp.
+float NetCcSpeedDisplayFactor(void);
 #ifdef __cplusplus
 }
 #endif

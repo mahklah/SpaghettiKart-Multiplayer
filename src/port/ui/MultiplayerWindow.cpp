@@ -126,7 +126,15 @@ void DrawSessionWidgets(WidgetInfo& info) {
     if (net.GetRole() == Role::Offline) {
         // Stacked vertically: the menu column is too narrow for a one-row
         // name+host+ip+join layout (Join used to clip off-screen).
+        // The name persists as soon as it differs from the stored value, so a typed
+        // name survives without any Enter/deactivation event. Guarded against the
+        // empty string: writing "" would make the next boot's HostGame("") fall
+        // through to the "Player" default, which is the exact bug this fixes.
         ImGui::InputText("Player name", sPlayerName, sizeof(sPlayerName));
+        if (sPlayerName[0] != '\0' && strcmp(sPlayerName, CVarGetString("gMultiplayer.Name", "Player")) != 0) {
+            CVarSetString("gMultiplayer.Name", sPlayerName);
+            CVarSave();
+        }
         if (ImGui::Button("Host game")) {
             SavePersistentFields("host");
             net.HostGame(sPlayerName, (uint16_t) (sPort >= 1 && sPort <= 65535 ? sPort : kDefaultPort));
@@ -152,6 +160,17 @@ void DrawSessionWidgets(WidgetInfo& info) {
     } else {
         // Roster: who is in, and which character each of them locked.
         ImGui::Text("%s", net.GetRole() == Role::Host ? "Hosting" : "Joined");
+        // The launcher auto-joins at boot, so the Offline-only name field above is
+        // never reachable. Let the player rename themselves HERE, in the lobby: the
+        // edit persists to the config AND is pushed to the live session (host updates
+        // slot 0, client sends a Rename the host folds into the roster), so the new
+        // name shows on every machine without a rejoin. Empty is ignored (see above).
+        ImGui::InputText("Your name", sPlayerName, sizeof(sPlayerName));
+        if (sPlayerName[0] != '\0' && strcmp(sPlayerName, CVarGetString("gMultiplayer.Name", "Player")) != 0) {
+            CVarSetString("gMultiplayer.Name", sPlayerName);
+            CVarSave();
+            net.SetPlayerName(sPlayerName); // pushes the new name to the live session
+        }
         const uint8_t localSlot = net.LocalSlot();
         int localCharacter = 0;
         for (uint8_t i = 0; i < kMaxPlayers; i++) {
@@ -285,18 +304,33 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 const int freeRows = kMaxPlayers - (int) net.NumOccupiedSlots();
                 // Restore the remembered pick once per hosted session (clamped
                 // to the rows the lobby actually leaves free).
+                //
+                // The latch must fire on the Offline->Host EDGE, not on "role differs
+                // from last seen". A leave -> re-host inside one process goes
+                // Host->Offline->Host, so the last-seen role is still Host and a
+                // naive != check never re-arms: the restore is skipped and the CPU
+                // count stays at the 7 that NetSession::Leave() reset it to (CC is
+                // unaffected because Leave() never resets mCcSpeed). Tracking the
+                // previous role and re-arming only when it WAS Offline catches every
+                // fresh hosting, including a same-process re-host.
                 static bool sCpuRestored = false;
-                static Role sCpuRole = Role::Offline;
-                if (net.GetRole() != sCpuRole) {
-                    sCpuRole = net.GetRole();
-                    sCpuRestored = false;
+                static Role sCpuPrevRole = Role::Offline;
+                const Role cpuRole = net.GetRole();
+                if (cpuRole == Role::Host && sCpuPrevRole != Role::Host) {
+                    sCpuRestored = false; // fresh hosting session: re-apply the pick
                 }
+                sCpuPrevRole = cpuRole;
                 if (!sCpuRestored) {
                     sCpuRestored = true;
                     int savedCpus = (int) CVarGetInteger("gMultiplayer.CpuCount", 0);
                     if (savedCpus < 0) {
                         savedCpus = 0;
                     }
+                    // Clamp to the rows the lobby leaves free, but NEVER let a small
+                    // freeRows silently zero a pick the host made earlier: the saved
+                    // value is the host's intent, and it is re-clamped for real when a
+                    // guest joins (NetSession clamps on join and on StartRace). Zeroing
+                    // it here is what made a re-hosted session forget the CPU count.
                     if (savedCpus > freeRows) {
                         savedCpus = freeRows;
                     }
@@ -336,11 +370,26 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                     net.SetCcSpeed((float) savedCc);
                 }
-                int cc = (int) net.CcSpeed();
-                if (ImGui::SliderInt("CC speed", &cc, 50, 1000, "%d CC")) {
-                    net.SetCcSpeed((float) cc);
-                    CVarSetInteger("gMultiplayer.CcSpeed", cc);
-                    CVarSave();
+                // Fixed CC classes, not a continuous slider. This ImGui build has no
+                // step parameter on any slider, and a snap-after-drag slider still lets
+                // you land on e.g. 753 before it jumps - which reads as broken. A combo
+                // can only ever select one of the fixed stops, so the value is always
+                // exact. The list is the owner's requested set.
+                static const int kCcChoices[] = { 50, 100, 150, 200, 300, 500, 700, 1000 };
+                const int curCc = (int) net.CcSpeed();
+                std::string ccLabel = std::to_string(curCc) + " CC";
+                if (ImGui::BeginCombo("CC speed", ccLabel.c_str())) {
+                    for (const int choice : kCcChoices) {
+                        const bool selected = choice == curCc;
+                        char label[32];
+                        snprintf(label, sizeof(label), "%d CC", choice);
+                        if (ImGui::Selectable(label, selected)) {
+                            net.SetCcSpeed((float) choice);
+                            CVarSetInteger("gMultiplayer.CcSpeed", choice);
+                            CVarSave();
+                        }
+                    }
+                    ImGui::EndCombo();
                 }
             } else {
                 if (net.SelectedTrack() != 0) {
@@ -454,6 +503,16 @@ void DrawSessionWidgets(WidgetInfo& info) {
 
         ImGui::SameLine();
         if (ImGui::Button("Leave")) {
+            // Persist the host's CPU pick before the session dies, so the next
+            // hosted session restores it. The slider only saves on a manual drag;
+            // leaving (or the race ending) never touched the CVar, so a pick made
+            // earlier could be lost if anything reset it in between. Saving here
+            // makes the value survive a leave -> re-host cycle.
+            if (net.GetRole() == Role::Host) {
+                CVarSetInteger("gMultiplayer.CpuCount", (int32_t) net.CpuCount());
+                CVarSetInteger("gMultiplayer.CcSpeed", (int32_t) net.CcSpeed());
+                CVarSave();
+            }
             net.Leave();
         }
     }

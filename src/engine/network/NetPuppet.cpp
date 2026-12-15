@@ -89,6 +89,22 @@ extern "C" int NetplaySessionActive(void) {
     return SK::Net::NetSession::Instance().GetRole() != SK::Net::Role::Offline ? 1 : 0;
 }
 
+// Role bridge for the C pause menu (menu_items.c): the host sees "only continue
+// is allowed", a guest sees "[host] is pausing, please stand by". The host is
+// always slot 0, whose name rides in the lobby slot table.
+extern "C" int NetIsHostRole(void) {
+    return SK::Net::NetSession::Instance().GetRole() == SK::Net::Role::Host ? 1 : 0;
+}
+extern "C" void NetGetHostName(char* out, int outLen) {
+    if (out == nullptr || outLen <= 0) {
+        return;
+    }
+    out[0] = 0;
+    const SK::Net::NetSlot& host = SK::Net::NetSession::Instance().Slot(0);
+    strncpy(out, host.name, (size_t) outLen - 1);
+    out[outLen - 1] = 0;
+}
+
 // v23 CC speed resolver (host-authoritative). Called from spawn_players.c and
 // code_80005FD0.c when building the grid and the CPU target-speed tables.
 // Returns the CC value to use for this race:
@@ -107,6 +123,37 @@ extern "C" float NetCcSpeedOverride(void) {
         return CVarGetFloat("gCustomCC", 150.0f);
     }
     return -1.0f; // vanilla
+}
+
+// CC-honest speed for the HUD speedometer. The digital readout prints
+// player->speed * 12 (see render_digital_speedometer), which at vanilla 150cc
+// full throttle reads ~100 - the dial's designed full scale. The CC feature scales
+// the kart's actual top speed by the same lerp the grid uses (CC_50=290 .. CC_150=320
+// extrapolated), so at 1000cc the true top speed is ~2x the 150cc value and the raw
+// number would blow past the dial. This returns the multiplicative factor to apply so
+// the readout tracks the current class: 1.0 at 150cc (byte-identical to before),
+// ~1.94 at 1000cc. NetCcSpeedOverride() == -1 means "vanilla tables", factor 1.0.
+// Declared in spawn_players.h; defined here with C linkage like the resolvers above.
+extern "C" float NetCcSpeedDisplayFactor(void) {
+    const float cc = NetCcSpeedOverride();
+    if (cc < 0.0f) {
+        return 1.0f; // vanilla: no scaling, readout unchanged
+    }
+    // Same linear extrapolation the grid lerp uses: anchored on CC_50 (290) and
+    // CC_150 (320) top speeds, so the factor is the ratio of the scaled top speed to
+    // the 150cc top speed. Clamped to a sane range so a malformed CC cannot produce a
+    // nonsensical readout.
+    const float top50 = 290.0f;
+    const float top150 = 320.0f;
+    const float scaled = top50 + (cc - 50.0f) * (top150 - top50) / 100.0f;
+    float factor = scaled / top150;
+    if (factor < 0.0f) {
+        factor = 0.0f;
+    }
+    if (factor > 8.0f) {
+        factor = 8.0f;
+    }
+    return factor;
 }
 
 // Per-frame rank sync, called from race_logic.c's func_80290B14 immediately
@@ -1125,6 +1172,26 @@ void NetPuppet::Tick() {
             mSceneEntered = false;
             SPDLOG_INFO("[Net] race scene gone (gamestate {}), returning session to lobby", gGamestate);
             net.ReturnToLobby();
+        }
+    }
+    // Host-lost reaction: when the host leaves (its socket dies mid-race or
+    // mid-menu), the session's disconnect notice is stamped exactly once and
+    // Leave() has already dropped us to Offline. The owner's ask: land back on
+    // the MAIN MENU with the multiplayer page open, so the next session is one
+    // click away. Only while a race scene is actually live on this machine -
+    // a client that merely sat in the lobby is already "on the menu", and
+    // yanking it would fight the track load. Latched per notice stamp so the
+    // reaction fires once, not every frame while the notice is visible.
+    {
+        const uint64_t noticeMs = net.DisconnectNoticeMs();
+        if (noticeMs != 0 && noticeMs != mHostLostHandledNoticeMs && net.GetRole() == Role::Offline &&
+            (gGamestate == RACING || gGamestate == ENDING || gGamestate == CREDITS_SEQUENCE)) {
+            mHostLostHandledNoticeMs = noticeMs;
+            SPDLOG_INFO("[Net] host lost - returning client to the main menu");
+            gIsInQuitToMenuTransition = 1;
+            gQuitToMenuTransitionCounter = 5;
+            gGotoMode = MAIN_MENU_FROM_QUIT;
+            gTourComplete = false;
         }
     }
     if (mRacing) {

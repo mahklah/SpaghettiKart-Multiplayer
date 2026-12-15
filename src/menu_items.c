@@ -716,6 +716,16 @@ const s8 D_800F0B28[] = {
 const s8 D_800F0B50[] = { 0x1f, 0x0b, 0x15, 0x29 };
 const s8 D_800F0B54[] = { 0x20, 0x0f, 0x18, 0x2c };
 
+// Netplay pause-menu restriction (owner request 2026-12-12): while a net session
+// is live the pause menu keeps ONLY "CONTINUE GAME". Every other option (course
+// change, driver change, quit, ...) would rip the race out from under the other
+// machines, so the entries are not drawn, the cursor cannot reach them, and the
+// confirm handler refuses them. A banner points the player at ESCAPE + the
+// multiplayer overlay instead. Offline: nothing changes, full menu as vanilla.
+static s32 NetPauseResumeOnly(void) {
+    return NetplaySessionActive() != 0;
+}
+
 RGBA16 D_800E7AC8[] = {
     { 0x00, 0x00, 0x00, 0x00 },
     { 0xff, 0xff, 0xff, 0xff },
@@ -8307,14 +8317,41 @@ void render_pause_menu_versus(MenuItem* arg0) {
     }
 
     temp_s3 = &D_800E8540[(gScreenModeSelection * 4) + (gIsGamePaused - 1)];
-    for (var_s0 = 0; var_s0 < 4; var_s0++) {
-        if (var_s0 > 0) {
-            var_s1 = var_s0 + 1;
+    if (NetPauseResumeOnly()) {
+        // Netplay: only "CONTINUE GAME" is offered; the rest would break the
+        // session. The banner is role-aware: the HOST is told to go to
+        // Enhancements - Multiplayer, a GUEST is told the host is pausing and to
+        // stand by (a guest cannot change the session anyway).
+        text_rainbow_effect(arg0->state - 0x15, 0, TEXT_YELLOW);
+        print_text_mode_1(temp_s3->column - 2, temp_s3->row, gTextPauseButton[0], 0, 0.75f, 0.75f);
+        set_text_color(TEXT_RED);
+        if (NetIsHostRole()) {
+            print_text1_center_mode_1(160, temp_s3->row + 30, "NETPLAY: ONLY CONTINUE IS ALLOWED", 0, 0.6f, 0.6f);
+            print_text1_center_mode_1(160, temp_s3->row + 42, "PRESS ESCAPE, THEN GO TO", 0, 0.6f, 0.6f);
+            print_text1_center_mode_1(160, temp_s3->row + 54, "ENHANCEMENTS - MULTIPLAYER", 0, 0.6f, 0.6f);
         } else {
-            var_s1 = var_s0;
+            char hostBanner[48];
+            char hostName[16];
+            NetGetHostName(hostName, (int) sizeof(hostName));
+            if (hostName[0] != 0) {
+                snprintf(hostBanner, sizeof(hostBanner), "%s IS PAUSING,", hostName);
+            } else {
+                snprintf(hostBanner, sizeof(hostBanner), "THE HOST IS PAUSING,");
+            }
+            print_text1_center_mode_1(160, temp_s3->row + 36, hostBanner, 0, 0.6f, 0.6f);
+            print_text1_center_mode_1(160, temp_s3->row + 48, "PLEASE STAND BY", 0, 0.6f, 0.6f);
         }
-        text_rainbow_effect(arg0->state - 0x15, var_s0, TEXT_YELLOW);
-        print_text_mode_1(temp_s3->column - 2, temp_s3->row + (13 * var_s0), gTextPauseButton[var_s1], 0, 0.75f, 0.75f);
+    } else {
+        for (var_s0 = 0; var_s0 < 4; var_s0++) {
+            if (var_s0 > 0) {
+                var_s1 = var_s0 + 1;
+            } else {
+                var_s1 = var_s0;
+            }
+            text_rainbow_effect(arg0->state - 0x15, var_s0, TEXT_YELLOW);
+            print_text_mode_1(temp_s3->column - 2, temp_s3->row + (13 * var_s0), gTextPauseButton[var_s1], 0, 0.75f,
+                              0.75f);
+        }
     }
 }
 
@@ -12166,7 +12203,11 @@ void func_800ADF48(MenuItem* arg0) {
                         }
                     }
                     if ((controller->buttonPressed | controller->stickPressed) & 0x400) {
-                        if (arg0->state < D_800F0B54[gModeSelection]) {
+                        // Netplay: the menu is resume-only, so the cursor must not
+                        // leave "CONTINUE GAME" (D_800F0B50 == D_800F0B54 for the
+                        // restricted range). Offline the full range applies as before.
+                        const s8 netMax = NetPauseResumeOnly() ? D_800F0B50[gModeSelection] : D_800F0B54[gModeSelection];
+                        if (arg0->state < netMax) {
                             arg0->state++;
                             play_sound2(SOUND_MENU_CURSOR_MOVE);
                             if (arg0->paramf < 4.2) {
@@ -12188,7 +12229,13 @@ void func_800ADF48(MenuItem* arg0) {
                             gIsGamePaused = 0;
                             func_8028DF38();
                             func_800C9F90(0U);
-                        } else {
+                        } else if (!NetplaySessionActive()) {
+                            // Netplay: the pause menu's "change course / change kart"
+                            // (and every other non-resume option) would rip the race
+                            // out from under the other machines mid-session - the host
+                            // switching track or kart desyncs the whole field. Only
+                            // resume is allowed while a net session is live; offline
+                            // the full menu works exactly as before.
                             func_8009DFE0(30);
                             play_sound2(SOUND_ACTION_CONTINUE_UNKNOWN);
                             func_800CA330(FUNC_800ADF48DEF);

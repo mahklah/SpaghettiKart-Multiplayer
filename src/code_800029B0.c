@@ -229,6 +229,23 @@ void setup_race(void) {
     spawn_players_and_cameras();
     load_kart_textures();
     init_hud();
+    // A pause that is still active when a new race is set up (netplay: the host
+    // paused, then started/restarted the race; or any session re-entering RACING
+    // while paused) used to persist INTO the new race: gIsGamePaused stayed set,
+    // the pause screen kept drawing and the race never ran - "stuck in the pause
+    // screen after starting a new game". Clear it here, using the engine's own
+    // resume sequence (gIsGamePaused = 0 + func_800C9F90(0), same as the pause
+    // menu's resume path), and reset the pause menu item's state so a stale
+    // selection cannot leak into the fresh race.
+    if (gIsGamePaused != 0) {
+        gIsGamePaused = 0;
+        func_800C9F90(0);
+        MenuItem* pauseItem = find_menu_items(MENU_ITEM_PAUSE);
+        if (pauseItem != NULL) {
+            pauseItem->state = 0;
+            pauseItem->subState = 0;
+        }
+    }
     gRaceState = RACE_INIT;
     gNumSpawnedShells = 0;
     D_800DC5B8 = 0;
