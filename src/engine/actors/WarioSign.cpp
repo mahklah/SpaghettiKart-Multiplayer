@@ -52,22 +52,15 @@ void AWarioSign::Tick() {
 
 void AWarioSign::Draw(Camera *camera) {
     Mat4 sp38;
-    f32 unk =
-        is_within_render_distance(camera->pos, Pos, camera->rot[1], 0, camera->fieldOfView, 16000000.0f);
 
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        unk = MAX(unk, 0.0f);
+    // No culling on PC: always draw.
+    FrameInterpolation_RecordOpenChild("mk:mario_sign", TAG_OBJECT((_idx << 4) | camera->cameraId));
+    gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);
+    gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
+
+    mtxf_pos_rotation_xyz(sp38, Pos, Rot);
+    if (render_set_position(sp38, 0) != 0) {
+        gSPDisplayList(gDisplayListHead++, (Gfx*)d_course_wario_stadium_dl_sign);
     }
-    if (!(unk < 0.0f)) {
-        FrameInterpolation_RecordOpenChild("mk:mario_sign", TAG_OBJECT((_idx << 4) | camera->cameraId));
-        gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);
-        gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
-
-        mtxf_pos_rotation_xyz(sp38, Pos, Rot);
-        if (render_set_position(sp38, 0) != 0) {
-
-            gSPDisplayList(gDisplayListHead++, (Gfx*)d_course_wario_stadium_dl_sign);
-        }
-        FrameInterpolation_RecordCloseChild();
-    }
+    FrameInterpolation_RecordCloseChild();
 }

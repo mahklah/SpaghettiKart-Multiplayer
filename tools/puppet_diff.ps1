@@ -80,7 +80,7 @@ if ($H.Count -eq 0 -or $J.Count -eq 0) {
 
 "host own-kart spd: mean {0:N1}  max {1}   (units are PER FRAME; x60 ~= units/s)" -f `
     (($H.spd | Measure-Object -Average).Average), (($H.spd | Measure-Object -Maximum).Maximum)
-"host cull flag    : {0}   (1 = gNoCulling ON, which forces draw=1 and pins the texture double-buffer)" -f `
+"host cull flag    : {0}   (always 0 since 2026-12-16: the no-culling build has no disable-culling toggle)" -f `
     (($H.cull | Sort-Object -Unique) -join '/')
 "host draw         : {0}" -f (($H.draw | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ')
 "host onframe      : {0}" -f (($H.onframe | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ')
@@ -89,8 +89,8 @@ if ($H.Count -eq 0 -or $J.Count -eq 0) {
     (($H.age | Sort-Object)[[int]($H.Count * 0.95)]), (($H.age | Measure-Object -Maximum).Maximum)
 
 # ---- VERDICT for the model-refresh fix ------------------------------------------------
-# reload= is the CVar as the running build saw it, cull= must be 0 for the run to
-# mean anything (gNoCulling forces draw=1 and pins the texture double-buffer).
+# reload= is the constant as the running build saw it (1 now: unconditional);
+# cull= is always 0 on the no-culling build.
 $reloadVals = @($H | ForEach-Object { $_.reload } | Where-Object { $_ -ge 0 } | Sort-Object -Unique)
 "host reload flag  : {0}   (1 = force-puppet-model-refresh was ACTIVE)" -f `
     $(if ($reloadVals.Count) { $reloadVals -join '/' } else { 'not logged (build too old)' })

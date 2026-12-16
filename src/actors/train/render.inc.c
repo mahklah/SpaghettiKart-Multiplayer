@@ -18,21 +18,10 @@ void render_actor_train_engine(Camera* camera, struct TrainCar* actor) {
     Mat4 mainMtx;
     Mat4 objectMtx;
     Mat4 resultMtx;
+    (void) camera;
 
-    f32 distance = is_within_render_distance(camera->pos, actor->pos, camera->rot[1], 2500.0f,
-                                             camera->fieldOfView, 9000000.0f);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        distance = MAX(distance, 0.0f);
-    }
-
-    if (distance < 0.0f) {
-        return;
-    }
-
-    if (CVarGetInteger("gDisableLod", 1) == 1) {
-        distance = 0.0f;
-    }
+    // No culling and no LOD switching on PC: highest detail, always drawn.
+    f32 distance = 0.0f;
 
     gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
 
@@ -173,21 +162,10 @@ void render_actor_train_tender(Camera* camera, struct TrainCar* actor) {
     Vec3f sp160;
     Mat4 spE0;
     Mat4 spA0;
+    (void) camera;
 
-    f32 temp_f0 = is_within_render_distance(camera->pos, actor->pos, camera->rot[1], 625.0f,
-                                            camera->fieldOfView, 9000000.0f);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        temp_f0 = MAX(temp_f0, 0.0f);
-    }
-
-    if (temp_f0 < 0.0f) {
-        return;
-    }
-
-    if (CVarGetInteger("gDisableLod", 1) == 1) {
-        temp_f0 = 0.0f;
-    }
+    // No culling and no LOD switching on PC: highest detail, always drawn.
+    f32 temp_f0 = 0.0f;
 
     gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
 
@@ -266,21 +244,10 @@ void render_actor_train_passenger_car(Camera* camera, struct TrainCar* actor) {
     Vec3f sp160;
     Mat4 spE0;
     Mat4 spA0;
+    (void) camera;
 
-    f32 temp_f0 = is_within_render_distance(camera->pos, actor->pos, camera->rot[1], 2025.0f,
-                                            camera->fieldOfView, 9000000.0f);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        temp_f0 = MAX(temp_f0, 0.0f);
-    }
-
-    if (temp_f0 < 0.0f) {
-        return;
-    }
-
-    if (CVarGetInteger("gDisableLod", 1) == 1) {
-        temp_f0 = 0.0f;
-    }
+    // No culling and no LOD switching on PC: highest detail, always drawn.
+    f32 temp_f0 = 0.0f;
 
     gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
 

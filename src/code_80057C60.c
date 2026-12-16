@@ -492,7 +492,9 @@ void func_80057FC4(ScreenContext* ctx, u32 arg0) {
         case 9:
         case 10:
         case 11:
-            if (CVarGetInteger("gMultiplayerNoFeatureCuts", 0) == true) {
+            // FIXED multiplayer ruleset: the vanilla multiplayer cuts apply in a
+            // net race regardless of the local toggle.
+            if (CVarGetInteger("gMultiplayerNoFeatureCuts", 0) == true && !NetplaySessionActive()) {
                 func_80052080(ctx);
             }
             break;

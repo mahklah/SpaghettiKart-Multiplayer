@@ -30,37 +30,13 @@ void render_actor_piranha_plant(Camera* camera, Mat4 arg1, struct PiranhaPlant* 
     s16 temp_lo = camera - camera1;
     s16 animationFrame; // unconfirmed
     s16 temp = arg2->flags;
-    f32 temp_f0;
     s32 maxObjectsReached;
 
     if (temp & 0x800) {
         return;
     }
 
-    temp_f0 = is_within_render_distance(camera->pos, arg2->pos, camera->rot[1], 0, camera->fieldOfView, 1000000.0f);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        temp_f0 = MAX(temp_f0, 0.0f);
-    }
-
-    if (temp_f0 < 0.0f) {
-
-        switch (temp_lo) {
-            case 0:
-                arg2->visibilityStates[0] = -1;
-                break;
-            case 1:
-                arg2->visibilityStates[1] = -1;
-                break;
-            case 2:
-                arg2->visibilityStates[2] = -1;
-                break;
-            case 3:
-                arg2->visibilityStates[3] = -1;
-                break;
-        }
-        return;
-    }
+    // No culling and no LOD switching on PC: always draw and always animate.
     arg1[3][0] = arg2->pos[0];
     arg1[3][1] = arg2->pos[1];
     arg1[3][2] = arg2->pos[2];
@@ -69,58 +45,34 @@ void render_actor_piranha_plant(Camera* camera, Mat4 arg1, struct PiranhaPlant* 
         return;
     }
 
-    if (CVarGetInteger("gDisableLod", 1) == 1) {
-        temp_f0 = 0.0f;
+    switch (temp_lo) {
+        case 0:
+            arg2->visibilityStates[0] = 1;
+            break;
+        case 1:
+            arg2->visibilityStates[1] = 1;
+            break;
+        case 2:
+            arg2->visibilityStates[2] = 1;
+            break;
+        case 3:
+            arg2->visibilityStates[3] = 1;
+            break;
     }
 
-    if (90000.0f < temp_f0) {
-
-        switch (temp_lo) {
-            case 0:
-                arg2->visibilityStates[0] = 0;
-                break;
-            case 1:
-                arg2->visibilityStates[1] = 0;
-                break;
-            case 2:
-                arg2->visibilityStates[2] = 0;
-                break;
-            case 3:
-                arg2->visibilityStates[3] = 0;
-                break;
-        }
-        animationFrame = 0;
-
-    } else {
-        switch (temp_lo) {
-            case 0:
-                arg2->visibilityStates[0] = 1;
-                break;
-            case 1:
-                arg2->visibilityStates[1] = 1;
-                break;
-            case 2:
-                arg2->visibilityStates[2] = 1;
-                break;
-            case 3:
-                arg2->visibilityStates[3] = 1;
-                break;
-        }
-
-        switch (temp_lo) {
-            case 0:
-                animationFrame = arg2->timers[0];
-                break;
-            case 1:
-                animationFrame = arg2->timers[1];
-                break;
-            case 2:
-                animationFrame = arg2->timers[2];
-                break;
-            case 3:
-                animationFrame = arg2->timers[3];
-                break;
-        }
+    switch (temp_lo) {
+        case 0:
+            animationFrame = arg2->timers[0];
+            break;
+        case 1:
+            animationFrame = arg2->timers[1];
+            break;
+        case 2:
+            animationFrame = arg2->timers[2];
+            break;
+        case 3:
+            animationFrame = arg2->timers[3];
+            break;
     }
     animationFrame /= 6;
 

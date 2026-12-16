@@ -450,7 +450,9 @@ void update_actor_triple_shell(TripleShellParent* parent, s16 shellType) {
                      * It has been re-added in for experimental purposes with slight adjustments
                      * to behave correctly and for clean code.
                      */
-                    if (CVarGetInteger("gShellsShootStraight", 0)) {
+                    // FIXED net race rule: vanilla behaviour (fire immediately);
+                    // the experimental aim-forward hold is ignored in multiplayer.
+                    if (CVarGetInteger("gShellsShootStraight", 0) && !NetplaySessionActive()) {
                         // Forces shell 1 to fire inside a cone of -5 to +5 degrees
                         if ((shell->rotAngle < -0x38E) || (shell->rotAngle > 0x38E)) {
                             break;
@@ -480,7 +482,7 @@ void update_actor_triple_shell(TripleShellParent* parent, s16 shellType) {
                 }
                 if (parent->shellIndices[1] > 0.0f) {
                     shell = (struct ShellActor*) GET_ACTOR((s16) parent->shellIndices[1]);
-                    if (CVarGetInteger("gShellsShootStraight", 0)) {
+                    if (CVarGetInteger("gShellsShootStraight", 0) && !NetplaySessionActive()) {
                         // Forces shell 2 to fire inside a cone of 5 to 14.95 degrees
                         if ((shell->rotAngle < 0x38E) || (shell->rotAngle > 0xAA1)) {
                             break;
@@ -510,7 +512,7 @@ void update_actor_triple_shell(TripleShellParent* parent, s16 shellType) {
                 }
                 if (parent->shellIndices[2] > 0.0f) {
                     shell = (struct ShellActor*) GET_ACTOR((s16) parent->shellIndices[2]);
-                    if (CVarGetInteger("gShellsShootStraight", 0)) {
+                    if (CVarGetInteger("gShellsShootStraight", 0) && !NetplaySessionActive()) {
                         /**
                          * Forces shell 3 to fire inside a cone of -5 to -14.95 degrees
                          * -0xAA1 was originally -10 degrees (0x71C). However,

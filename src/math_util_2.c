@@ -441,19 +441,11 @@ s32 func_80041924(struct Collision* arg0, Vec3f arg1) {
 }
 
 bool is_particle_on_screen(Vec3f arg0, Camera* arg1, u16 arg2) {
-    u16 temp_t9;
-    s32 ret;
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        return true;
-    }
-
-    ret = false;
-    temp_t9 = (get_angle_between_xy(arg1->pos[0], arg0[0], arg1->pos[2], arg0[2]) + (arg2 / 2)) - arg1->rot[1];
-    if ((temp_t9 >= 0) && (arg2 >= temp_t9)) {
-        ret = true;
-    }
-    return ret;
+    // No culling on PC: particles are always considered on-screen.
+    (void) arg0;
+    (void) arg1;
+    (void) arg2;
+    return true;
 }
 
 void func_800419F8(void) {

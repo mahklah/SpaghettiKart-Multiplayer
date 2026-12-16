@@ -62,8 +62,8 @@ bool func_80072320(s32 objectIndex, s32 flag); // test object flag
 // spawn_players.h wraps NetplayRowForGridIndex/NetplaySkipGridIndex in
 // extern "C", which contradicts the C++ definitions further down this file
 // (C2732). Only the symbols the probe needs are pulled in. check_player_camera_
-// collision is NOT one of them on purpose - it short-circuits to true under
-// gNoCulling, so the probe replicates its geometry instead of calling it.
+// collision is NOT one of them on purpose - it short-circuits to true (no culling
+// on PC), so the probe replicates its geometry instead of calling it.
 extern "C" {
 extern s16 D_80165578; // draw-gate radii, set per screen mode by func_80039AE4
 extern s16 D_8016557A;
@@ -466,26 +466,8 @@ extern "C" int NetCsClientOwnKart(s32 playerId) {
     return (net.GetRole() == SK::Net::Role::Client && net.ClientServerRace()) ? 1 : 0;
 }
 
-// 1 when THIS machine must run playerId's steering/physics every frame no matter
-// where it sits on screen. The engine drives a kart's whole per-frame movement
-// from the render pass, inside the camera-cull gate (render_player.c:196 -
-// `if (cull bit) func_8002934C(...)`), which is a render optimisation vanilla can
-// afford because no other machine depends on its karts. An authoritative host
-// cannot: every guest renders the host's pose, so a kart that leaves the HOST's
-// view would freeze for everyone. Observed exactly that way: "line up both karts,
-// run both, the guest is not seen on the host after a short while" - the host's
-// camera panned off it and its physics stopped. On a client every kart is a
-// puppet, so a client never needs this.
-extern "C" int NetAuthoritativeSimPlayer(s32 playerId) {
-    if (playerId < 0 || playerId >= NUM_PLAYERS) {
-        return 0;
-    }
-    auto& net = SK::Net::NetSession::Instance();
-    if (net.GetRole() != SK::Net::Role::Host || !net.ClientServerRace()) {
-        return 0;
-    }
-    return (gPlayers[playerId].type & PLAYER_EXISTS) != 0 ? 1 : 0;
-}
+// (NetAuthoritativeSimPlayer is gone with the camera-cull gate itself: no culling
+// on PC means every kart's physics runs every frame on every machine.)
 
 // Called at the tail of read_controllers() (main.c), after the four physical pads
 // have been refreshed, so a guest mapped onto gControllers[1..3] is not clobbered
@@ -936,21 +918,22 @@ uint32_t NetPuppet::PuppetMask() const {
     return sPuppetMask;
 }
 
-// Undo the race pacing, putting back exactly what was found before it. Kept as one
-// function because there are three exits (race over, cvar flipped off, machine too
-// slow) and every one of them must restore BOTH dials: leaving gTickLogic at 1
-// after restoring a 30 fps setting would run the game at half speed forever.
+// Undo the fixed race pacing, putting back exactly the local values that were in
+// place before the race started. Both dials are restored together: leaving
+// gTickLogic at 1 (or 2) after restoring the player's own fps would change their
+// offline speed forever.
 void NetPuppet::DisableRacePacing(const char* why) {
-    if (!mPaced60Applied) {
+    if (!mRacePacingOn) {
         return;
     }
-    mPaced60Applied = false;
+    mRacePacingOn = false;
+    mPaceFallback30 = false;
     GameEngine::NetplayFpsOverride = 0; // back to the player's own setting
     gTickLogic = mSavedTickLogic;
     mPaceFrames = 0;
     mPaceSinceMs = 0;
     mPaceLowWindows = 0;
-    SPDLOG_INFO("[Net] netplay pacing off ({}): {} fps x {} ticks", why, mSavedInterpFps, mSavedTickLogic);
+    SPDLOG_WARN("[Net] netplay pacing off ({}): {} fps x {} ticks", why, mSavedInterpFps, mSavedTickLogic);
 }
 
 void NetPuppet::Tick() {
@@ -1038,89 +1021,72 @@ void NetPuppet::Tick() {
         Reset();
     }
 
-    // Netplay frame pacing, and the reason a smaller kStateIntervalMs is not
-    // enough on its own. Two measured facts: the push_frame loop - the thing that
-    // calls NetSession::Tick and the puppet follow - runs at gInterpolationFPS
-    // (the NetDiag line prints fps~30), and process_game_tick() runs gTickLogic
-    // TIMES per push_frame (main.c:740, default 2). So the sim already advances
-    // 60x/s while the network and the puppet only get 30 steps per second. Halving
-    // the send interval changes nothing unless the loop that enforces it runs more
-    // often.
-    //
-    // The two dials must move together: raising the frame rate to 60 with
-    // gTickLogic still at 2 would run the logic 120x/s, i.e. DOUBLE game speed.
-    // 60 frames x 1 tick is the same 60 logic steps/s as 30 x 2, with twice as many
-    // network samples and puppet updates in between.
-    //
-    // A machine already configured for 60+ is left exactly as its owner set it up.
-    // Caveat that is real, not theoretical: the logic rate is now bounded by what
-    // the machine can actually render, so a box that cannot hold 60 fps with one
-    // tick per frame runs slower than the 30x2 default - most likely when BOTH test
-    // instances are on one PC. gNetNetplay60Hz off reverts to the old arrangement.
-    // Nothing here touches offline play, and no value is persisted to config.
+    // Netplay FIXED race pacing. The simulation advances once per RENDERED frame
+    // (`gTickLogic` times), so the logic rate is (achieved fps x gTickLogic). Any
+    // per-machine difference in that product - a local FPS slider, Match Refresh
+    // Rate, vsync clamping, or the Tools Game Speed buttons - diverges the two
+    // machines for the whole race. Therefore a live net race pins the product to
+    // exactly 60 logic steps per wall-clock second for everyone:
+    //   60 fps x 1 tick normally,
+    //   30 fps x 2 ticks as the durable fallback if this machine cannot hold 60.
+    // Both products are 60/s, so a slow machine and a fast one still advance the
+    // simulation at the same fixed rate. The local dials are re-asserted every
+    // frame while racing (so mid-race slider edits are inert) and restored exactly
+    // at race end.
+    // ponytail: frame-rate-based pacing with a fallback is the simplest thing that
+    // keeps both machines at 60 logic/s; an unevenly slow machine (e.g. a steady
+    // 45 fps) is the accepted ceiling until a wall-clock fixed-step accumulator
+    // replaces the per-frame gTickLogic loop. One PC can fall in that gap.
     {
-        const int curFps = CVarGetInteger("gInterpolationFPS", 30);
-        const bool cvarOn = CVarGetInteger("gNetNetplay60Hz", 1) != 0;
         if (!racing) {
-            // Outside a race there is nothing to pace and nothing to measure. Also
-            // forgets a give-up, so the next race gets another chance on a machine
-            // that was merely busy during the last one.
-            mPaceGaveUp = false;
-        }
-        if (!racing || !cvarOn) {
-            DisableRacePacing(cvarOn ? "race over" : "gNetNetplay60Hz off");
-        } else if (!mPaced60Applied && !mPaceGaveUp && curFps < 60) {
-            mPaced60Applied = true;
-            mSavedInterpFps = curFps;
+            DisableRacePacing("race over");
+        } else if (!mRacePacingOn) {
+            mRacePacingOn = true;
+            mPaceFallback30 = false;
+            mSavedInterpFps = CVarGetInteger("gInterpolationFPS", 30);
             mSavedTickLogic = gTickLogic;
-            // Raised through the engine's override, NOT by writing gInterpolationFPS:
-            // that cvar is saved to config.yml, and an interrupted race would leave
-            // the next solo launch at 60 fps with gTickLogic back at its default of
-            // 2 (it is not persisted). See GameEngine::NetplayFpsOverride.
-            GameEngine::NetplayFpsOverride = 60;
-            gTickLogic = 1;
+            // Set through the engine's override, NOT by writing gInterpolationFPS:
+            // that cvar is persisted to config.yml, while gTickLogic is not. A race
+            // cut off by a quit must not leave the next offline launch at the wrong
+            // pacing. See GameEngine::NetplayFpsOverride / GetInterpolationFPS().
+            GameEngine::NetplayFpsOverride = kNetPaceFps;
+            gTickLogic = kNetPaceTicksPerFrame;
             mPaceFrames = 0;
             mPaceSinceMs = 0;
             mPaceLowWindows = 0;
             mPaceAppliedMs = NowMs();
-            SPDLOG_INFO("[Net] netplay pacing: {} fps x {} ticks -> 60 fps x 1 tick", curFps, mSavedTickLogic);
-        } else if (mPaced60Applied) {
-            // Back off when the requested frame rate is not actually arriving.
-            //
-            // This is not a nicety, it is the whole safety case. Logic steps per
-            // second are (achieved fps x gTickLogic): asking for 60 while the
-            // machine still renders 30 means 30 x 1 = HALF game speed, and both
-            // instances on a shared PC do it in lockstep, so the race crawls and
-            // then snaps back when the pacing retracts. Observed exactly that on
-            // one machine: vsync hands each of two windows half the 60 Hz refresh,
-            // so the request could never be met, and the 2 s x 2 detection window
-            // left ~4 s of slow-motion at the start of every race.
-            //
-            // Deliberate direction of failure: raising the request first can only
-            // make the race too SLOW, never too fast. The reverse order - keep two
-            // ticks until 60 fps is confirmed, then drop to one - would run at 120
-            // steps/s for however long the ramp takes, and a fast-forwarded race
-            // is far worse than a brief slow one.
-            //
-            // So the exposure window is what gets tuned: 500 ms windows, back off
-            // after two consecutive low ones (~1 s of slow instead of ~4 s), with
-            // the threshold at 55 rather than 45 because at 45 the race would
-            // settle 25 % slow and nobody would notice for the rest of the race.
-            mPaceFrames++;
-            if (mPaceSinceMs == 0) {
-                mPaceSinceMs = NowMs();
-            } else if (const uint64_t span = NowMs() - mPaceSinceMs; span >= 500) {
-                const int achieved = (int) (mPaceFrames * 1000 / span);
-                mPaceFrames = 0;
-                mPaceSinceMs = NowMs();
-                if (achieved >= 55) {
-                    mPaceLowWindows = 0;
-                } else if (++mPaceLowWindows >= 2) {
-                    SPDLOG_INFO("[Net] pacing backed off after {} ms: only {} fps achieved, race would "
-                                "otherwise run slow",
-                                (unsigned) (NowMs() - mPaceAppliedMs), achieved);
-                    mPaceGaveUp = true; // do not re-arm until the next race
-                    DisableRacePacing("cannot hold 60 fps");
+            SPDLOG_WARN("[Net] netplay pacing FIXED: {} fps x {} ticks -> {} logic steps/s ({} fps x {} tick)",
+                        mSavedInterpFps, mSavedTickLogic, (unsigned) kNetLogicStepsPerSec, kNetPaceFps,
+                        kNetPaceTicksPerFrame);
+        } else {
+            // Re-assert both dials every frame: no menu slider, cvar, or Tools
+            // button may change the simulation rate mid-race.
+            GameEngine::NetplayFpsOverride = mPaceFallback30 ? kNetFallbackFps : kNetPaceFps;
+            gTickLogic = mPaceFallback30 ? kNetFallbackTicksPerFrame : kNetPaceTicksPerFrame;
+            if (!mPaceFallback30) {
+                // Watchdog: a machine that cannot sustain the 60 fps target would
+                // run 60 x 1 = 60 only if it actually renders 60. Two consecutive
+                // 500 ms windows below 55 fps switch to 30 fps x 2 ticks, which is
+                // still 60 logic steps/s (not the old half-speed restore). Latch for
+                // the rest of the race so the two rates can never flap.
+                mPaceFrames++;
+                if (mPaceSinceMs == 0) {
+                    mPaceSinceMs = NowMs();
+                } else if (const uint64_t span = NowMs() - mPaceSinceMs; span >= 500) {
+                    const int achieved = (int) (mPaceFrames * 1000 / span);
+                    mPaceFrames = 0;
+                    mPaceSinceMs = NowMs();
+                    if (achieved >= 55) {
+                        mPaceLowWindows = 0;
+                    } else if (++mPaceLowWindows >= 2) {
+                        mPaceFallback30 = true;
+                        mPaceFrames = 0;
+                        mPaceSinceMs = 0;
+                        mPaceLowWindows = 0;
+                        SPDLOG_WARN("[Net] pacing fallback after {} ms: only {} fps achieved -> 30 fps x 2 ticks "
+                                    "(still 60 logic steps/s)",
+                                    (unsigned) (NowMs() - mPaceAppliedMs), achieved);
+                    }
                 }
             }
         }
@@ -2165,7 +2131,10 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
     // feel fix; it is a pose-accuracy knob and a diagnostic ("is it us or the wire").
     // Remote puppets and classic mode are unaffected by this particular knob: a classic
     // own-kart is never a puppet, so this path never touches it.
-    const float ownFollowAlpha = (float) CVarGetInteger("gNetOwnFollowAlphaPercent", 60) / 100.0f;
+    // FIXED at 60% (the shipped, measured default): client-server own-kart follow
+    // is a pose-accuracy calibration, not a user option. No per-machine difference
+    // is allowed to change the puppet trajectory, so this is a constant now.
+    constexpr float ownFollowAlpha = 0.60f;
     // The same knob for REMOTE karts, i.e. the classic-mode other-kart pose. Measured
     // reason (netcode-architecture.md 3c + run 11b): a kart following at kFollowAlpha
     // sits ~5-7 units behind its owner's true pose, while the kart-vs-kart contact test
@@ -2181,22 +2150,10 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
     // of it along the direction of travel (plans/client-server-plan.md Run 13: 2 of 38
     // contacts agreed between machines). 75 % settles at 0.33 steps, under a unit.
     // Keep this default in step with the PortMenu widget's DefaultValue.
-    const float remoteFollowAlpha = (float) CVarGetInteger("gNetRemoteFollowAlphaPercent", 75) / 100.0f;
-    // A0 (plans/classic-contact-plan.md): log the moment the follow value MOVES, so a
-    // mid-race A/B can be split from the log itself. The 2026-12-02 owner run flipped
-    // 75 -> 100 "around 30 s" and nothing recorded it, which made that race unscoreable
-    // as an A/B. Static compare, no subscription - the cvar only ever moves by hand.
-    // WARN because release builds drop info lines (the plumbing note in the plan).
-    // ponytail: one static is enough; this process runs one race at a time.
-    {
-        static s32 sLastFollowPercent = -1;
-        const s32 followPercent = (s32) CVarGetInteger("gNetRemoteFollowAlphaPercent", 75);
-        if (sLastFollowPercent >= 0 && followPercent != sLastFollowPercent) {
-            SPDLOG_WARN("[NetCfg] remote-follow {} -> {} raceT={}", sLastFollowPercent, followPercent,
-                        (s32) gCourseTimer);
-        }
-        sLastFollowPercent = followPercent;
-    }
+    // FIXED at 75% (the shipped, measured default): remote puppet follow is part
+    // of the netcode contract, not a per-machine slider. The A/B tuning phase is
+    // over; a live value difference here changed the picture on one screen only.
+    constexpr float remoteFollowAlpha = 0.75f;
 
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         const auto& info = net.Slot(slot);
@@ -2289,8 +2246,8 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
                 const uint64_t nowMs = NowMs();
                 const int32_t sinceMs =
                         mArrivalMs[slot] != 0 ? (int32_t) (nowMs - mArrivalMs[slot]) : 0;
-                // Latch the newest observed interval - the sender's pacing can be
-                // changed mid-race (gNetNetplay60Hz) and this follows it.
+                // Latch the newest observed interval - it naturally follows the
+                // sender's actual cadence.
                 if (sinceMs > 0 && sinceMs <= 1000) {
                     mIntervalMs[slot] = sinceMs;
                 }
@@ -2602,10 +2559,10 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
         // D_80165190 is the engine's own "reload this kart" flag and NetPuppet
         // already raises it for the squish/recovery pops (:1635, :1640); raising
         // it every frame is the same request, just unconditional.
-        // Toggle kept so the fix can be A/B'd on the same build.
-        if (CVarGetInteger("gNetForcePuppetModelRefresh", 1) != 0) {
-            D_80165190[0][pid] = 1;
-        }
+        // FIXED ON: a puppet's animation state can sit still while it is close
+        // enough to fail the render cone tiers; raising the engine's own reload
+        // request unconditionally keeps it drawn on every machine.
+        D_80165190[0][pid] = 1;
         // Toggleable probe (Developer > "Netplay Puppet Debug") for the "a kart
         // overtaking me disappears" report. Dumps, per puppet row every 250 ms,
         // exactly the numbers that decide whether it gets drawn: the vanilla draw
@@ -2661,15 +2618,11 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
                 f32 rel = atan2f(vx, vz) - (f32) camera1->rot[1] * (kProbePi / 32768.0f);
                 rel = atan2f(sinf(rel), cosf(rel)); // wrap to [-pi, pi]
                 const s32 drawn = (pl->unk_002 & UNK_002_UNKNOWN_0x2) ? 1 : 0;
-                // Recompute the gate ourselves instead of trusting `draw`: with
-                // gNoCulling set, check_player_camera_collision returns true for
-                // everything, so the latched bit is forced and says nothing (a
-                // field run proved it - ang=-178 with draw=1). This is the same
-                // point-in-triangle test as render_player.c:137, apex at the
-                // camera, corners A/B on the rot +/- 0x293C (=58 deg) rays at
+                // No culling on PC: every kart is drawn, so `draw` is always 1 and
+                // `incone` is purely informational geometry (the old +/-58 deg cone
+                // test, apex at the camera, corners A/B on the rot +/- 0x293C rays at
                 // radius D_80165578 and C on the rot + 0x5FFA ray at radius
-                // D_8016557A (-10 in 1P, i.e. behind the camera). Engine angle
-                // convention: X goes with sins, Z with coss.
+                // D_8016557A). Engine angle convention: X goes with sins, Z with coss.
                 const f32 probeDist = sqrtf(vx * vx + vz * vz);
                 s16 gateHalf;
                 switch (gActiveScreenMode) {
@@ -2777,11 +2730,15 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
                          rawErr, leadApplied, (int) (followAlpha * 100.0f + 0.5f),
                          fwd, lat, probeDist, rel * (180.0f / kProbePi),
                          pl->pos[1] - camera1->pos[1], ndcX, ndcY, (unsigned) onFrame,
-                         (unsigned) (CVarGetInteger("gNetForcePuppetModelRefresh", 1) != 0), (int) D_80165190[0][pid],
+                         // FIXED ON: the puppet model-refresh request is unconditional
+                         // now (no per-machine toggle).
+                         1u, (int) D_80165190[0][pid],
                          dist,
                          (unsigned long long) (probeNow - net.LastStateMs(slot)), (unsigned) drawn,
                          (unsigned) inCone, (int) D_80165578, pl->speed, camera1->fieldOfView, gScreenAspect,
-                         (unsigned) CVarGetInteger("gNoCulling", 0), (int) gPlayers[0].pos[0],
+                         // No culling on PC: the column stays in the line (tools parse it)
+                         // and always reads 0.
+                         0u, (int) gPlayers[0].pos[0],
                          (int) gPlayers[0].pos[1], (int) gPlayers[0].pos[2], (int) gPlayers[0].rotation[1],
                          (int) camera1->rot[1]);
                 // warn, not info: Context::InitLogging sets the runtime logger

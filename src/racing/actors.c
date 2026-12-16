@@ -647,17 +647,10 @@ void render_palm_trees(Camera* camera, Mat4 arg1) {
     struct UnkActorSpawnData* var_s1 = (struct UnkActorSpawnData*) LOAD_ASSET(d_course_dks_jungle_parkway_tree_spawn);
     UNUSED s32 pad;
     Vec3f spD4;
-    f32 var_f22;
     Mat4 sp90;
     Vec3s sp88 = { 0, 0, 0 };
     s32 test;
     size_t i = 0;
-
-    if (gGamestate == CREDITS_SEQUENCE) {
-        var_f22 = 9000000.0f;
-    } else {
-        var_f22 = 1000000.0f;
-    }
 
     gSPTexture(gDisplayListHead++, 0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_ON);
     gDPSetCombineMode(gDisplayListHead++, G_CC_MODULATEIDECALA, G_CC_MODULATEIDECALA);
@@ -680,12 +673,7 @@ void render_palm_trees(Camera* camera, Mat4 arg1) {
         spD4[1] = var_s1->pos[1];
         spD4[2] = var_s1->pos[2];
 
-        if (is_within_render_distance(camera->pos, spD4, camera->rot[1], 0.0f, camera->fieldOfView, var_f22) <
-                0.0f &&
-            CVarGetInteger("gNoCulling", 0) == 0) {
-            var_s1++;
-            continue;
-        }
+        // No culling on PC: always draw.
         FrameInterpolation_RecordOpenChild("render_palm_tree", TAG_ITEM_ADDR((i << 4) | (camera - cameras)));
 
         test &= 0xF;
@@ -751,15 +739,9 @@ void render_actor_shell(Camera* camera, Mat4 matrix, struct ShellActor* shell) {
 
     f32 temp_f0 =
         is_within_render_distance(camera->pos, shell->pos, camera->rot[1], 0, camera->fieldOfView, 490000.0f);
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        temp_f0 = CLAMP(temp_f0, 0.0f, 40000.0f);
-    }
     s32 maxObjectsReached;
-    if (temp_f0 < 0.0f) {
-        actor_not_rendered(camera, (struct Actor*) shell);
-        return;
-    }
 
+    // No culling on PC: always draw; temp_f0 only decides the nearby shadow.
     actor_rendered(camera, (struct Actor*) shell);
     if (temp_f0 < 40000.0f) {
         func_802979F8((struct Actor*) shell, 3.4f);
@@ -830,12 +812,9 @@ UNUSED void func_8029ABD4(f32* pos, s16 state) {
 }
 
 void func_8029AC18(Camera* camera, Mat4 arg1, struct Actor* arg2) {
-    if (is_within_render_distance(camera->pos, arg2->pos, camera->rot[1], 0, camera->fieldOfView,
-                                  4000000.0f) < 0 &&
-        CVarGetInteger("gNoCulling", 0) == 0) {
-        return;
-    }
+    (void) camera;
 
+    // No culling on PC: always draw.
     arg1[3][0] = arg2->pos[0];
     arg1[3][1] = arg2->pos[1] - arg2->boundingBoxSize;
     arg1[3][2] = arg2->pos[2];

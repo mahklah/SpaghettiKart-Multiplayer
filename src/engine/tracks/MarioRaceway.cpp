@@ -136,18 +136,8 @@ void MarioRaceway::Load() {
 
     generate_collision_mesh_with_defaults((Gfx*) d_course_mario_raceway_packed_dl_1140);
     
-    // Generate pipe collision mesh
-    if (gScreenModeSelection == SCREEN_MODE_1P) {
-        // d_course_mario_raceway_packed_dl_8E8
-        generate_collision_mesh_with_defaults((Gfx*) d_course_mario_raceway_packed_dl_8E8);
-    } else {
-        if (CVarGetInteger("gDisableLod", 1) == true) {
-            generate_collision_mesh_with_defaults((Gfx*) d_course_mario_raceway_packed_dl_8E8);
-        } else {
-            // d_course_mario_raceway_packed_dl_2D68
-            generate_collision_mesh_with_defaults((Gfx*) d_course_mario_raceway_packed_dl_2D68);
-        }
-    }
+    // Generate pipe collision mesh (no LOD switching on PC: highest-detail mesh).
+    generate_collision_mesh_with_defaults((Gfx*) d_course_mario_raceway_packed_dl_8E8);
 
     parse_track_displaylists((TrackSections*)LOAD_ASSET_RAW(d_course_mario_raceway_addr));
     func_80295C6C();
@@ -239,17 +229,8 @@ void MarioRaceway::SetStaffGhost() {
 }
 
 void render_mario_raceway_pipe(void) {
-    if (gScreenModeSelection == SCREEN_MODE_1P) {
-        // d_course_mario_raceway_packed_dl_8E8
-        gSPDisplayList(gDisplayListHead++, (Gfx*) d_course_mario_raceway_packed_dl_8E8);
-    } else {
-        if (CVarGetInteger("gDisableLod", 1) == true) {
-            gSPDisplayList(gDisplayListHead++, (Gfx*) d_course_mario_raceway_packed_dl_8E8);
-            return;
-        }
-        // d_course_mario_raceway_packed_dl_2D68
-        gSPDisplayList(gDisplayListHead++, (Gfx*) d_course_mario_raceway_packed_dl_2D68);
-    }
+    // No LOD switching on PC: always the highest-detail pipe.
+    gSPDisplayList(gDisplayListHead++, (Gfx*) d_course_mario_raceway_packed_dl_8E8);
 }
 
 void MarioRaceway::Draw(ScreenContext* arg0) {

@@ -67,25 +67,19 @@ void AMarioSign::Tick() {
 
 void AMarioSign::Draw(Camera *camera) {
     Mat4 sp40;
-    f32 unk;
 
     if (Flags & 0x800) {
         return;
     }
 
-    unk = is_within_render_distance(camera->pos, Pos, camera->rot[1], 0, camera->fieldOfView, 16000000.0f);
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        unk = MAX(unk, 0.0f);
-    }
-    if (!(unk < 0.0f)) {
-        FrameInterpolation_RecordOpenChild("mk:mario_sign", TAG_OBJECT((_idx << 4) | camera->cameraId));
-        gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);
-        gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
-        mtxf_pos_rotation_xyz(sp40, Pos, Rot);
+    // No culling on PC: always draw.
+    FrameInterpolation_RecordOpenChild("mk:mario_sign", TAG_OBJECT((_idx << 4) | camera->cameraId));
+    gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);
+    gSPClearGeometryMode(gDisplayListHead++, G_LIGHTING);
+    mtxf_pos_rotation_xyz(sp40, Pos, Rot);
 
-        if (render_set_position(sp40, 0) != 0) {
-            gSPDisplayList(gDisplayListHead++, (Gfx*)d_course_mario_raceway_dl_sign);
-        }
-        FrameInterpolation_RecordCloseChild();
+    if (render_set_position(sp40, 0) != 0) {
+        gSPDisplayList(gDisplayListHead++, (Gfx*)d_course_mario_raceway_dl_sign);
     }
+    FrameInterpolation_RecordCloseChild();
 }

@@ -13,18 +13,14 @@
  */
 void render_actor_mario_sign(Camera* camera, UNUSED Mat4 arg1, struct Actor* arg2) {
     Mat4 mtx;
-    f32 unk;
     s16 temp = arg2->flags;
+    (void) camera;
     if (temp & 0x800) {
         return;
     }
 
-    unk = is_within_render_distance(camera->pos, arg2->pos, camera->rot[1], 0, camera->fieldOfView, 16000000.0f);
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        unk = MAX(unk, 0.0f);
-    }
-    if (!(unk < 0.0f)) {
-
+    // No culling on PC: always draw.
+    {
         FrameInterpolation_RecordOpenChild("mario_sign", TAG_OBJECT(arg2));
 
         gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);

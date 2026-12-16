@@ -1,5 +1,42 @@
 # SpaghettiKart LAN Multiplayer — Plan (revised 2026-11)
 
+## Fixed multiplayer ruleset + no culling (owner decision 2026-12-16)
+
+The owner asked for two things: no N64-era culling on a PC, and multiplayer
+settings that cannot cause problems or desync because they differ per machine.
+Both are now hardwired in code, not configurable:
+
+- **No culling anywhere.** `gNoCulling`, `gDisableLod` and `gFarFrustrum` are
+  gone from code, configs and menus. Every kart's physics runs every frame and
+  every existing kart/object/actor is always enqueued/visible; the hardware
+  frustum still clips what is genuinely off screen (far plane fixed at 10000 in
+  `guPerspectiveF.c`). Highest-detail models are unconditional.
+- **FIXED race pacing.** A live net race pins every machine to exactly 60 logic
+  steps per wall-clock second: normally 60 fps x 1 tick, with a durable
+  30 fps x 2 ticks fallback (still 60/s) if the machine cannot hold 60 fps. Local
+  FPS, Match Refresh Rate, vsync and the Tools Game Speed buttons cannot change
+  the sim rate while racing; the local dials are saved and restored at race end.
+  `gNetNetplay60Hz` and the "Netplay Race Frame Rate" checkbox are gone; the
+  `--60hz`/`--no60hz` launcher flags are accepted but inert.
+- **FIXED multiplayer feel constants.** Remote puppet follow is a constant 75 %;
+  client-server own-kart follow is a constant 60 %; the puppet model-refresh
+  request is unconditional. Those Developer sliders and the remote-follow A/B
+  watchdog are gone.
+- **FIXED mode choice.** Classic netplay is the shipping mode; the experimental
+  client-server path is reachable only via the explicit launcher `--cs` flag.
+  `gNetClientServer` is pinned on every launch (no menu checkbox).
+- **FIXED gameplay ruleset in a net session.** Per-machine gameplay toggles that
+  would spawn/alter shared world content are ignored while `NetplaySessionActive()`:
+  item boxes always on, thwomps never marty, bomb karts never chase, no harder CPU
+  (speed, tables, strategy), no classic-rubberbanding toggle, wall collision stays
+  on, moon jump inert, shells fire vanilla (no aim-forward hold), and the
+  Kalimari/Toads traffic counts pinned to vanilla defaults (trains 2 / carriages 5
+  / tender, 7 of each truck/bus/tanker/car) with the vanilla multiplayer feature
+  cuts applied. These remain user options offline only.
+- **Fix at the root of the per-machine habits:** every gate lives in one place
+  per engine path and reads the existing `NetplaySessionActive()` bridge, so a
+  hidden local toggle can no longer make one screen race a different world.
+
 ## Cleanup after the name saga (owner request 2026-12-12)
 
 The root-cause fix was one line, but the earlier save-side attempts had left residue.

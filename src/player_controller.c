@@ -23,6 +23,7 @@
 #include "port/Game.h"
 #include "src/enhancements/moon_jump.h"
 #include "engine/Matrix.h"
+#include "racing/race_logic.h" // NetplaySessionActive (fixed net race ruleset)
 
 extern s32 D_8018D168;
 
@@ -264,7 +265,9 @@ u16 check_player_camera_collision_rubberbanding(Player* player, Camera* camera, 
     s16 var_v0;
     u16 ret;
 
-    if (CVarGetInteger("gDisableRubberbanding", 0) != 0) {
+    // FIXED net race rule: CPU rubberbanding is always active in multiplayer,
+    // regardless of a local toggle.
+    if (CVarGetInteger("gDisableRubberbanding", 0) != 0 && !NetplaySessionActive()) {
         return true;
     }
 
@@ -2113,7 +2116,8 @@ void func_8002D268(Player* player, UNUSED Camera* camera, s8 screenId, s8 player
         player->pos[2] = nextZ;
     }
     player->pos[1] = nextY;
-    if (CVarGetInteger("gNoWallColision", 0)) {
+    // FIXED net race rule: wall collision stays on in multiplayer.
+    if (CVarGetInteger("gNoWallColision", 0) && !NetplaySessionActive()) {
         player->pos[1] = nextY < CVarGetFloat("gMinHeight", 0.0f) ? CVarGetFloat("gMinHeight", 0.0f) : nextY;
     }
     if ((player->type & PLAYER_HUMAN) && (!(player->type & PLAYER_CPU))) {
@@ -4279,7 +4283,8 @@ void func_80037BB4(Player* player, Vec3f arg1) {
 
 void func_80037CFC(Player* player, struct Controller* controller, s8 arg2) {
 
-    if (CVarGetInteger("gEnableMoonJump", 0)) {
+    // FIXED net race rule: the moon-jump cheat is inert in multiplayer.
+    if (CVarGetInteger("gEnableMoonJump", 0) && !NetplaySessionActive()) {
         moon_jump(player, controller);
     }
 

@@ -325,7 +325,6 @@ speed-in-time (`netplay_step_speed.ps1` corr(step,dt)) no longer 0.00 - a proper
 rate-driven draw tracks elapsed time. If one machine still pulses, the next step is
 NOT another alpha tweak: it is `kStateIntervalMs` vs the sender's real frame time,
 printed per machine.
-======>>> REPLACE
 
 ## Phase A — measure (rig; build A0 first)
 

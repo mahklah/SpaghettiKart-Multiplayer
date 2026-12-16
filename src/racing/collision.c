@@ -16,6 +16,7 @@
 #include "libultraship/bridge/resourcebridge.h"
 #include <stdio.h>
 #include "engine/RaceManager.h"
+#include "racing/race_logic.h" // NetplaySessionActive (fixed net race ruleset)
 
 // Used to delete the choco mountain guard rail
 void nullify_displaylist(uintptr_t addr) {
@@ -810,7 +811,8 @@ s32 is_colliding_with_drivable_surface(struct Collision* collision, f32 bounding
  */
 s32 is_colliding_with_wall2(struct Collision* arg, f32 boundingBoxSize, f32 x1, f32 y1, f32 z1, u16 surfaceIndex, f32 posX,
                             f32 posY, f32 posZ) {
-    if (CVarGetInteger("gNoWallColision", 0)) {
+    // FIXED net race rule: wall collision stays on in multiplayer.
+    if (CVarGetInteger("gNoWallColision", 0) && !NetplaySessionActive()) {
         return NO_COLLISION;
     }
     CollisionTriangle* triangle = &gCollisionMesh[surfaceIndex];
@@ -995,7 +997,8 @@ s32 is_colliding_with_wall2(struct Collision* arg, f32 boundingBoxSize, f32 x1, 
  */
 s32 is_colliding_with_wall1(struct Collision* arg, f32 boundingBoxSize, f32 x1, f32 y1, f32 z1, u16 surfaceIndex, f32 posX,
                             f32 posY, f32 posZ) {
-    if (CVarGetInteger("gNoWallColision", 0)) {
+    // FIXED net race rule: wall collision stays on in multiplayer.
+    if (CVarGetInteger("gNoWallColision", 0) && !NetplaySessionActive()) {
         return NO_COLLISION;
     }
     CollisionTriangle* triangle = &gCollisionMesh[surfaceIndex];

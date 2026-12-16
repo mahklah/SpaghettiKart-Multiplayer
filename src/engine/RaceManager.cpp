@@ -68,8 +68,10 @@ void RaceManager::Load() {
 }
 
 void RaceManager::PreInit() {
-    // Ruleset options
-    if (CVarGetInteger("gDisableItemboxes", false) == true) {
+    // Ruleset options. FIXED multiplayer ruleset: a net race always spawns its
+    // item boxes, whatever a machine's local toggle says - the boxes are the
+    // shared item economy, not a single-player preference.
+    if (CVarGetInteger("gDisableItemboxes", false) == true && !NetplaySessionActive()) {
         gPlaceItemBoxes = false;
     } else {
         gPlaceItemBoxes = true;
@@ -101,8 +103,10 @@ void RaceManager::BeginPlay() {
 }
 
 void RaceManager::PostInit() {
-    // Ruleset options
-    if (CVarGetInteger("gAllThwompsAreMarty", false) == true) {
+    // Ruleset options. FIXED multiplayer ruleset: the local gameplay toggles are
+    // ignored while a net session is live so no machine races a different track
+    // from its peers.
+    if (CVarGetInteger("gAllThwompsAreMarty", false) == true && !NetplaySessionActive()) {
         for (auto& object : GetWorld()->Objects) {
             if (OThwomp* thwomp = dynamic_cast<OThwomp*>(object.get())) {
                 gObjectList[thwomp->_objectIndex].unk_0D5 = OThwomp::States::JAILED; // Sets all the thwomp behaviour flags to marty
@@ -123,7 +127,7 @@ void RaceManager::PostInit() {
                                      }),
                       objects.end());
     }
-    if (CVarGetInteger("gAllBombKartsChase", false) == true) {
+    if (CVarGetInteger("gAllBombKartsChase", false) == true && !NetplaySessionActive()) {
         for (auto& object : GetWorld()->Objects) {
             if (OBombKart* kart = dynamic_cast<OBombKart*>(object.get())) {
                 kart->Behaviour = OBombKart::States::CHASE;
@@ -142,7 +146,8 @@ void RaceManager::SetItemTables() {
 
     switch(gModeSelection) {
         case GRAND_PRIX:
-            if (CVarGetInteger("gHarderCPU", false) == true) {
+            // FIXED multiplayer ruleset: harder-CPU tables are local-only.
+            if (CVarGetInteger("gHarderCPU", false) == true && !NetplaySessionActive()) {
                 humanTableName = "mk:hard_cpu_grand_prix";
                 cpuTableName = "mk:hard_cpu_grand_prix";
             } else { // normal gameplay

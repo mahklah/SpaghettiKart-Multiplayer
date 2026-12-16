@@ -1081,7 +1081,6 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
     using namespace SK::Net;
     bool host = false, join = false, gotName = false, gotPort = false;
     bool csMode = false, classicMode = false, puppetDebug = false;
-    bool pace60 = false, noPace60 = false;
     std::string ip, name = "Player", track, character;
     uint16_t port = kDefaultPort;
     for (int i = 1; i < argc; i++) {
@@ -1124,41 +1123,31 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             classicMode = true;
         } else if (a == "--puppetdebug") {
             puppetDebug = true;
-        } else if (a == "--60hz") {
-            pace60 = true;
-        } else if (a == "--no60hz") {
-            noPace60 = true;
+        } else if (a == "--60hz" || a == "--no60hz") {
+            // Accepted for launcher compatibility but INERT: net race pacing is
+            // fixed (60 logic steps/s) and can no longer be toggled per machine.
+            printf("[net] pacing flags are inert: net race pacing is fixed\n");
         }
     }
-    // Launcher-pinned toggles. A test run must not depend on a menu checkbox that
-    // survived from some earlier session: the client-server box is read on one
-    // machine only, so a stale tick there silently changes what the OTHER machine
-    // experiences (this cost more than one rig cycle). netplay.bat passes exactly
-    // one of --cs/--classic; a plain double-click launch passes neither and keeps
-    // honouring whatever the Multiplayer menu last saved.
-    if (csMode || classicMode) {
-        CVarSetInteger("gNetClientServer", csMode ? 1 : 0);
+    // FIXED multiplayer model: classic netplay is the shipping mode. The
+    // client-server experiment is reachable ONLY through the explicit --cs
+    // launcher flag, and `gNetClientServer` is pinned on every launch (there is
+    // no menu toggle any more, so a stale 1 left over from a previous --cs run
+    // could never be unticked otherwise). --classic is accepted as an explicit
+    // synonym. A plain double-click launch therefore always means classic.
+    {
+        const int cs = csMode ? 1 : 0;
+        (void) classicMode;
+        CVarSetInteger("gNetClientServer", cs);
         CVarSave();
-        printf("[net] client-server mode %s (launcher-pinned)\n", csMode ? "ON" : "off");
+        printf("[net] client-server mode %s (fixed: classic is the shipping mode)\n", cs ? "ON" : "off");
     }
     if (puppetDebug) {
         CVarSetInteger("gNetPuppetDebug", 1);
         CVarSave();
     }
-    // Same stale-checkbox trap as the mode above, and the reason the netplay bats
-    // pass --60hz explicitly: a tick left over in one instance's config from some
-    // earlier comparison run would otherwise silently decide whether this race runs
-    // at 30 or 60 fps, and the two machines would be compared against each other on
-    // different pacing. --no60hz is the escape hatch for a deliberate A/B pass; edit
-    // BOTH bats so the pair stays symmetric, or the comparison means nothing.
-    if (pace60 || noPace60) {
-        // --no60hz wins if both were somehow passed: the conservative choice is the
-        // behaviour that has always worked.
-        const int on = noPace60 ? 0 : 1;
-        CVarSetInteger("gNetNetplay60Hz", on);
-        CVarSave();
-        printf("[net] race frame pacing %s (launcher-pinned for this run)\n", on ? "ON" : "OFF");
-    }
+    // Race pacing is fixed on every machine by NetPuppet::Tick while a net race
+    // is live; there is no per-instance pacing toggle to pin any more.
     // FIX (owner report "it is still Player after restarting"): the config read
     // for gMultiplayer.Name USED to live inside the (!host && !join) block below,
     // so it only ran for a parameterless launch. The netplay launchers pass

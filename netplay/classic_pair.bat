@@ -16,11 +16,10 @@ rem rather than by repeating their command lines here: those two carry the sync
 rem step and the "run from the instance folder" rule, and this way there is one
 rem place to fix when a launch flag changes.
 rem
-rem Frame pacing: while a net race runs, each instance raises itself to 60 fps at
-rem one logic tick per frame (same game speed as the 30 fps x 2 default, twice as
-rem many network samples). Turn that off per instance with gNetNetplay60Hz in its
-rem config.yml. Note both windows share this PC, so if the machine cannot hold
-rem 60 fps, the race runs slower than it would at 30 fps - that is the trade.
+rem Race pacing is FIXED by the game while a net race runs: every machine pins
+rem itself to 60 logic steps per second (60 fps x 1 tick, or 30 fps x 2 ticks as
+rem a fallback), ignoring local FPS settings. There is no per-instance toggle.
+rem Note both windows share this PC; the fallback still keeps 60 logic steps/s.
 rem
 rem Logs: host_classic.log and client_classic.log next to this file. Close the
 rem game windows when done; if one refuses to close:

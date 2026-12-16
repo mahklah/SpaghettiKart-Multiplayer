@@ -23,23 +23,13 @@ void render_actor_paddle_boat(Camera* camera, struct PaddleWheelBoat* boat, UNUS
     Mat4 spE0;
     Mat4 spA0;
     Mat4 sp60;
-    f32 temp;
+    (void) camera;
 
     if ((pathCounter > 20) && (pathCounter < 25)) {
         return;
     }
 
-    temp = is_within_render_distance(camera->pos, boat->pos, camera->rot[1], 90000.0f, camera->fieldOfView,
-                                     9000000.0f);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        temp = MAX(temp, 0.0f);
-    }
-
-    if (temp < 0.0f) {
-        return;
-    }
-
+    // No culling on PC: always draw.
     gSPSetLights1(gDisplayListHead++, D_800DC610[1]);
     gSPSetGeometryMode(gDisplayListHead++, G_SHADE | G_LIGHTING | G_SHADING_SMOOTH);
 

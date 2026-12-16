@@ -22,7 +22,6 @@
 #include <assets/models/common_data.h>
 #include "racing/skybox_and_splitscreen.h"
 #include "spawn_players.h"
-#include "racing/race_logic.h" // NetAuthoritativeSimPlayer (host must run off-screen physics)
 #include <assets/textures/karts/mario_kart.h>
 #include <assets/textures/karts/luigi_kart.h>
 #include <assets/textures/karts/peach_kart.h>
@@ -81,75 +80,19 @@ void func_8001F980(s32* arg0, s32* arg1) {
 }
 
 void func_8001F9E4(Player* player, Camera* camera, s8 screenId) {
-    UNUSED s32 pad;
-    s32 sp30;
-    s32 sp2C;
-    UNUSED s32 pad2;
+    (void) camera;
 
-    get_player_index_for_player(player);
-    func_8001F980(&sp30, &sp2C);
-
-    player->unk_002 &= ~(UNK_002_UNKNOWN_0x2 << (screenId * 4));
-    player->unk_002 &= ~(SIDE_OF_KART << (screenId * 4));
-
-    if (check_player_camera_collision(player, camera, (f32) (D_80165578 + sp30), (f32) (D_8016557A + sp2C)) == 1) {
-        player->unk_002 |= UNK_002_UNKNOWN_0x2 << (screenId * 4);
-    }
-    if (check_player_camera_collision(player, camera, (f32) D_80165580, (f32) D_80165582) == 1) {
-        player->unk_002 |= SIDE_OF_KART << (screenId * 4);
-    }
+    // No culling on PC: every kart that exists is always in the camera's render cone.
+    player->unk_002 |= UNK_002_UNKNOWN_0x2 << (screenId * 4);
+    player->unk_002 |= SIDE_OF_KART << (screenId * 4);
 }
 
 u16 check_player_camera_collision(Player* player, Camera* camera, f32 arg2, f32 arg3) {
-    UNUSED f32 pad[6];
-    f32 sp64;
-    f32 sp60;
-    f32 sp5C;
-    f32 sp58;
-    f32 sp54;
-    f32 sp50;
-    f32 sp4C;
-    f32 sp48;
-    f32 sp44;
-    s16 var_v0;
-    u16 ret;
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        return true;
-    }
-
-    ret = false;
-    switch (gActiveScreenMode) { /* irregular */
-        case SCREEN_MODE_1P:
-            var_v0 = 0x293C;
-            break;
-        case SCREEN_MODE_2P_SPLITSCREEN_HORIZONTAL:
-        case SCREEN_MODE_2P_SPLITSCREEN_VERTICAL:
-            var_v0 = 0x3058;
-            break;
-        case SCREEN_MODE_3P_4P_SPLITSCREEN:
-            var_v0 = 0x1FFE;
-            break;
-        default:
-            if (1) {}
-            var_v0 = 0x1FFE;
-            break;
-    }
-    sp4C = (arg2 * coss((camera->rot[1] - var_v0))) + camera->pos[2];
-    sp58 = (arg2 * sins((camera->rot[1] - var_v0))) + camera->pos[0];
-    sp48 = (arg2 * coss((camera->rot[1] + var_v0))) + camera->pos[2];
-    sp54 = (arg2 * sins((camera->rot[1] + var_v0))) + camera->pos[0];
-    sp44 = (arg3 * coss((camera->rot[1] + 0x5FFA))) + camera->pos[2];
-    sp50 = (arg3 * sins((camera->rot[1] + 0x5FFA))) + camera->pos[0];
-
-    sp64 = ((sp4C - player->pos[2]) * (sp54 - player->pos[0])) - ((sp48 - player->pos[2]) * (sp58 - player->pos[0]));
-    sp60 = ((sp48 - player->pos[2]) * (sp50 - player->pos[0])) - ((sp44 - player->pos[2]) * (sp54 - player->pos[0]));
-    sp5C = ((sp44 - player->pos[2]) * (sp58 - player->pos[0])) - ((sp4C - player->pos[2]) * (sp50 - player->pos[0]));
-
-    if (((sp64 >= 0) && (sp60 >= 0) && (sp5C >= 0)) || (((sp64) <= 0) && (sp60 <= 0) && (sp5C <= 0))) {
-        ret = true;
-    }
-    return ret;
+    (void) player;
+    (void) camera;
+    (void) arg2;
+    (void) arg3;
+    return true;
 }
 
 u16 func_8001FD78(Player* player, f32 posX, UNUSED f32 arg2, f32 posZ) {
@@ -186,100 +129,32 @@ u16 func_8001FD78(Player* player, f32 posX, UNUSED f32 arg2, f32 posZ) {
  * @brief one of his function is to put the frame to load in to a list to load it to be only applied for the next frame
  */
 void init_render_player(Player* player, Camera* camera, s8 playerId, s8 screenId) {
-    UNUSED s32 pad[4];
-    s32 sp4C;
-    s32 sp48;
-    UNUSED s32 pad2;
-    s32 temp_v0;
-    s32 temp_v0_2;
-
-    if ((player->type & PLAYER_EXISTS) == PLAYER_EXISTS) {
-        func_8001F9E4(player, camera, screenId);
-        temp_v0 = UNK_002_UNKNOWN_0x2 << (screenId << 2);
-        // Netplay client-server (full host authority): a kart the HOST simulates for
-        // everyone's benefit must run its per-frame steering/physics (func_8002934C)
-        // EVERY frame, not only while it is inside this screen's camera cone. That
-        // cull gate is a render optimisation vanilla can afford because no other
-        // machine depends on its karts; an authoritative host cannot - every guest
-        // draws the host's pose, so a kart that leaves the HOST's view would freeze
-        // for everyone (observed: "line up both karts, run, then the guest is not
-        // seen on the host after a short while"). Render-enqueue below stays gated
-        // unchanged, so an off-screen kart still is NOT drawn - only its physics
-        // runs unconditionally. Offline/classic: NetAuthoritativeSimPlayer is 0, so
-        // the condition is exactly the original cull test and nothing changes.
-        if ((temp_v0 == (player->unk_002 & temp_v0)) || NetAuthoritativeSimPlayer(playerId)) {
-            if (!(player->type & PLAYER_START_SEQUENCE)) {
-                func_8002934C(player, camera, screenId, playerId);
-            } else {
-                func_8002934C(player, camera, screenId, playerId);
-                player->slopeAccel = 0;
-                player->unk_206 = 0;
-                player->unk_050[screenId] = 0;
-            }
-        }
-        func_8001F980(&sp4C, &sp48);
-        temp_v0_2 = CHANGING_ANIMATION << (screenId << 2);
-        // Netplay: a puppeted remote kart is replicated from the peer's snapshots, so
-        // its pose is only as fresh as the wire. When it lags (interpolation buffer,
-        // a late packet) vanilla's camera-cone test can drop it from the render list
-        // exactly while it is beside or behind the local driver - the "I cannot see
-        // the kart racing behind me" report. Puppets therefore bypass the cone gate
-        // and are always enqueued; the frustum still clips what is genuinely off
-        // screen. Offline NetIsPuppetPlayer is 0, so this is byte-identical to before.
-        if (((temp_v0 == (player->unk_002 & temp_v0)) && (temp_v0_2 == (player->unk_002 & temp_v0_2))) ||
-            NetIsPuppetPlayer(playerId)) {
-            if ((check_player_camera_collision(player, camera, D_80165570 + sp4C, D_80165572 + sp48) == 1) & 0xFFFF) {
-                gPlayersToRenderPlayerId[gPlayersToRenderCount] = (s16) playerId;
-                gPlayersToRenderScreenId[gPlayersToRenderCount] = (s16) screenId;
-                gPlayersToRenderPlayer[gPlayersToRenderCount] = player;
-                gPlayersToRenderCount += 1;
-                D_80165190[screenId][playerId] = 0;
-                gLastAnimFrameSelector[screenId][playerId] = player->animFrameSelector[screenId];
-                gLastAnimGroupSelector[screenId][playerId] = player->animGroupSelector[screenId];
-                D_80165150[screenId][playerId] = player->unk_0A8;
-                D_801651D0[screenId][playerId] += 1;
-                if (D_801651D0[screenId][playerId] == 2) {
-                    D_801651D0[screenId][playerId] = 0;
-                }
-            } else {
-                if ((check_player_camera_collision(player, camera, D_80165574 + sp4C, D_80165576) == 1) & 0xFFFF) {
-                    if ((sRenderingFramebuffer == gRenderingFramebufferByPlayer[playerId]) ||
-                        ((gLastAnimFrameSelector[screenId][playerId] - player->animFrameSelector[screenId]) > 0x13) ||
-                        ((gLastAnimFrameSelector[screenId][playerId] - player->animFrameSelector[screenId]) < -0x13) ||
-                        (D_80165190[screenId][playerId] == (s16) 1U)) {
-                        gPlayersToRenderPlayerId[gPlayersToRenderCount] = (s16) playerId;
-                        gPlayersToRenderScreenId[gPlayersToRenderCount] = (s16) screenId;
-                        gPlayersToRenderPlayer[gPlayersToRenderCount] = player;
-                        gPlayersToRenderCount += 1;
-                        gLastAnimFrameSelector[screenId][playerId] = player->animFrameSelector[screenId];
-                        gLastAnimGroupSelector[screenId][playerId] = player->animGroupSelector[screenId];
-                        D_80165150[screenId][playerId] = player->unk_0A8;
-                        D_80165190[screenId][playerId] = 0;
-                        D_801651D0[screenId][playerId] += 1;
-                        if (D_801651D0[screenId][playerId] == 2) {
-                            D_801651D0[screenId][playerId] = 0;
-                        }
-                    }
-                } else {
-                    if (((gLastAnimFrameSelector[screenId][playerId] - player->animFrameSelector[screenId]) > 0x13) ||
-                        ((gLastAnimFrameSelector[screenId][playerId] - player->animFrameSelector[screenId]) < -0x13) ||
-                        (D_80165190[screenId][playerId] == (s16) 1U)) {
-                        gPlayersToRenderPlayerId[gPlayersToRenderCount] = (s16) playerId;
-                        gPlayersToRenderScreenId[gPlayersToRenderCount] = (s16) screenId;
-                        gPlayersToRenderPlayer[gPlayersToRenderCount] = player;
-                        gPlayersToRenderCount += 1;
-                        gLastAnimFrameSelector[screenId][playerId] = (s16) player->animFrameSelector[screenId];
-                        gLastAnimGroupSelector[screenId][playerId] = player->animGroupSelector[screenId];
-                        D_80165150[screenId][playerId] = player->unk_0A8;
-                        D_80165190[screenId][playerId] = 0;
-                        D_801651D0[screenId][playerId] += 1;
-                        if (D_801651D0[screenId][playerId] == 2) {
-                            D_801651D0[screenId][playerId] = 0;
-                        }
-                    }
-                }
-            }
-        }
+    // No culling on PC: every existing kart runs its per-frame steering/physics and
+    // is enqueued for drawing every frame, regardless of where it sits on screen.
+    // The hardware frustum still clips anything genuinely outside the view.
+    if ((player->type & PLAYER_EXISTS) != PLAYER_EXISTS) {
+        return;
+    }
+    func_8001F9E4(player, camera, screenId);
+    if (!(player->type & PLAYER_START_SEQUENCE)) {
+        func_8002934C(player, camera, screenId, playerId);
+    } else {
+        func_8002934C(player, camera, screenId, playerId);
+        player->slopeAccel = 0;
+        player->unk_206 = 0;
+        player->unk_050[screenId] = 0;
+    }
+    gPlayersToRenderPlayerId[gPlayersToRenderCount] = (s16) playerId;
+    gPlayersToRenderScreenId[gPlayersToRenderCount] = (s16) screenId;
+    gPlayersToRenderPlayer[gPlayersToRenderCount] = player;
+    gPlayersToRenderCount += 1;
+    D_80165190[screenId][playerId] = 0;
+    gLastAnimFrameSelector[screenId][playerId] = player->animFrameSelector[screenId];
+    gLastAnimGroupSelector[screenId][playerId] = player->animGroupSelector[screenId];
+    D_80165150[screenId][playerId] = player->unk_0A8;
+    D_801651D0[screenId][playerId] += 1;
+    if (D_801651D0[screenId][playerId] == 2) {
+        D_801651D0[screenId][playerId] = 0;
     }
 }
 

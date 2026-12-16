@@ -35,6 +35,7 @@ extern "C" {
     #include "replays.h"
     #include "racing/actors.h"
     #include "racing/collision.h"
+    #include "racing/race_logic.h" // NetplaySessionActive (fixed net race ruleset)
     #include "memory.h"
     #include "code_80086E70.h"
     extern const char *d_course_toads_turnpike_dl_list[81];
@@ -153,10 +154,20 @@ void ToadsTurnpike::BeginPlay() {
         f32 a = ((gCCSelection * 90.0) / 216.0f) + 4.583333333333333;
         f32 b = ((gCCSelection * 90.0) / 216.0f) + 2.9166666666666665;
 
-        _numTrucks = CVarGetInteger("gNumTrucks", 7);
-        _numBuses = CVarGetInteger("gNumBuses", 7);
-        _numTankerTrucks = CVarGetInteger("gNumTankerTrucks", 7);
-        _numCars = CVarGetInteger("gNumCars", 7);
+        // FIXED multiplayer ruleset: vehicle counts are pinned to the vanilla
+        // defaults in a net race so both machines spawn the same traffic field;
+        // the local sliders apply offline only.
+        if (NetplaySessionActive()) {
+            _numTrucks = 7;
+            _numBuses = 7;
+            _numTankerTrucks = 7;
+            _numCars = 7;
+        } else {
+            _numTrucks = CVarGetInteger("gNumTrucks", 7);
+            _numBuses = CVarGetInteger("gNumBuses", 7);
+            _numTankerTrucks = CVarGetInteger("gNumTankerTrucks", 7);
+            _numCars = CVarGetInteger("gNumCars", 7);
+        }
 
         // Other game modes spawn seven of each vehicle
         if (gModeSelection == TIME_TRIALS) {

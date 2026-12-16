@@ -100,9 +100,8 @@ void OBoos::Draw(s32 cameraId) {
         objectIndex = _indices[i]; // indexObjectList3[i];
         if (gObjectList[objectIndex].state >= 2) {
             temp_s2 = func_8008A364(objectIndex, cameraId, 0x4000U, 0x00000320);
-            if (CVarGetInteger("gNoCulling", 0) == 1) {
-                temp_s2 = MIN(temp_s2, 0x15F91U);
-            }
+            // No culling on PC: the proximity animation threshold is always met.
+            temp_s2 = MIN(temp_s2, 0x15F91U);
 
             FrameInterpolation_RecordOpenChild("boo", (objectIndex << 4) | cameraId);
             

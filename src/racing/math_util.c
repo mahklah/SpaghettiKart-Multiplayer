@@ -1096,80 +1096,22 @@ s32 is_visible_between_angle(u16 arg0, u16 arg1, u16 arg2) {
 
 f32 is_within_render_distance(Vec3f cameraPos, Vec3f objectPos, u16 orientationY, f32 minDistance, f32 fov,
                               f32 maxDistance) {
-    u16 angleObject;
-    u16 temp_v0;
-    f32 distanceX;
-    f32 distance;
-    f32 distanceY;
-    f32 scaleFov;
-    UNUSED f32 maxDistance2;
-    s32 plus_fov_angle;
-    s32 minus_fov_angle;
-    u16 temp;
-    UNUSED s32 count = 0;
+    // PC build: the N64 camera-cone and distance culling is gone. This helper
+    // never rejects an object (never returns -1): it only reports the horizontal
+    // squared distance in the same scale the old callers used for LOD/shadow
+    // thresholds, so callers still make their distance-based drawing decisions.
+    (void) orientationY;
+    (void) fov;
+    (void) maxDistance;
 
-    maxDistance *= 6.5f;
-    maxDistance2 = 1.0f;
-    scaleFov = 1.25;
-
-    f32 extended_fov = ((f32) fov * 0xB6 * scaleFov); // Sets the Culling for objects on the left and right
-
-    distanceX = objectPos[0] - cameraPos[0];
-    distanceX = distanceX * distanceX;
-    if (maxDistance < distanceX) {
-        return -1.0f;
-    }
-
-    distanceY = objectPos[2] - cameraPos[2];
-    distanceY = distanceY * distanceY;
-    if (maxDistance < distanceY) {
-        return -1.0f;
-    }
-
-    distance = distanceX + distanceY;
-    if (distance < minDistance) {
-        return distance;
-    }
-
-    if (distance > maxDistance) {
-        return -1.0f;
-    }
-
-    angleObject = get_angle_between_two_vectors(cameraPos, objectPos);
-    minus_fov_angle = (s32)orientationY - (s32)extended_fov;
-    plus_fov_angle = (s32)orientationY + (s32)extended_fov;
+    const f32 distanceX = objectPos[0] - cameraPos[0];
+    const f32 distanceZ = objectPos[2] - cameraPos[2];
+    const f32 distance = distanceX * distanceX + distanceZ * distanceZ;
 
     if (minDistance == 0.0f) {
-        if (is_visible_between_angle(plus_fov_angle, minus_fov_angle, angleObject) == 1) {
-            if (IsKalimariDesert()) {
-                return distance / 6.5f; // set for better DD settings in Desert
-            } else {
-                return distance / 10.0f; // Items
-            }
-        }
-        return -1.0f;
+        return IsKalimariDesert() ? distance / 6.5f : distance / 10.0f;
     }
-
-    if (is_visible_between_angle((u16) plus_fov_angle, (u16) minus_fov_angle, angleObject) == 1) {
-        if (IsKalimariDesert()) {
-            return distance / 2.0f;
-        } else {
-            return distance / 10.0f; // DD Vhicles
-        }
-    }
-
-    temp_v0 = func_802B7CA8(minDistance / distance);
-    temp = angleObject + temp_v0;
-
-    if (is_visible_between_angle(plus_fov_angle, minus_fov_angle, temp) == 1) {
-        return distance;
-    }
-
-    temp = angleObject - temp_v0;
-    if (is_visible_between_angle(plus_fov_angle, minus_fov_angle, temp) == 1) {
-        return distance;
-    }
-    return -1.0f;
+    return IsKalimariDesert() ? distance / 2.0f : distance / 10.0f;
 }
 
 // No idea if arg1 is actually a Mat4 or not, but since this function is unused

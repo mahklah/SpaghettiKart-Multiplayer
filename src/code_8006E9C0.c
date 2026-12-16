@@ -22,6 +22,7 @@
 #include "main.h"
 #include "menus.h"
 #include <assets/textures/other_textures.h>
+#include "racing/race_logic.h" // NetplaySessionActive (fixed net race ruleset)
 #include "render_objects.h"
 #include "menu_items.h"
 #include "src/data/some_data.h"
@@ -874,7 +875,9 @@ void init_hud_three_four_player(void) {
 
     init_object_list_index();
 
-    if (CVarGetInteger("gMultiplayerNoFeatureCuts", false) == true) {
+    // FIXED multiplayer ruleset: the vanilla multiplayer cuts apply in a net race
+    // regardless of the local toggle.
+    if (CVarGetInteger("gMultiplayerNoFeatureCuts", false) == true && !NetplaySessionActive()) {
         func_8007055C(gScreenOneCtx);
         func_8007055C(gScreenTwoCtx);
         func_8007055C(gScreenThreeCtx);

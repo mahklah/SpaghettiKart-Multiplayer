@@ -187,8 +187,8 @@ void render_track_sections(const char* addr[], ScreenContext* arg1) {
     index = ((index - 1) * 4) + direction;
     gSPDisplayList(gDisplayListHead++, addr[index]);
 
-    if (CVarGetInteger("gDisableLod", 1) == 1 && (IsBowsersCastle()) &&
-        (index < 20 || index > 99)) { // always render higher version of bowser statue
+    // No LOD switching on PC: always render the higher-detail Bowser statue.
+    if ((IsBowsersCastle()) && (index < 20 || index > 99)) {
         gDisplayListHead--;
         gSPDisplayList(gDisplayListHead++, d_course_bowsers_castle_dl_9148); // use credit version of the track
     }

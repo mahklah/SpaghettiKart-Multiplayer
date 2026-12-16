@@ -25,26 +25,11 @@ void render_actor_yoshi_egg(Camera* camera, Mat4 arg1, struct YoshiValleyEgg* eg
         return;
     }
 
-    if (gGamestate != CREDITS_SEQUENCE) {
-        temp_f0 = is_within_render_distance(camera->pos, egg->pos, camera->rot[1], 200.0f, camera->fieldOfView,
-                                            16000000.0f);
-
-        if (CVarGetInteger("gNoCulling", 0) == 1) {
-            temp_f0 = MAX(temp_f0, 0.0f);
-        }
-
-        if (temp_f0 < 0.0f) {
-            return;
-        }
-    } else {
-        arg3 = 15;
-        temp_f0 = 0.0f;
-    }
-
-    if (CVarGetInteger("gDisableLod", 1) == 1) {
-        arg3 = 15;
-        temp_f0 = 0.0f;
-    }
+    // No culling and no LOD switching on PC: always draw the highest-detail egg
+    // with its shadow.
+    (void) camera;
+    arg3 = 15;
+    temp_f0 = 0.0f;
 
     gSPSetGeometryMode(gDisplayListHead++, G_SHADING_SMOOTH);
     if ((arg3 > 12) && (arg3 < 20)) {

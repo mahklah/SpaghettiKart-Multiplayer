@@ -1070,12 +1070,33 @@ static void TestBye() {
     printf("bye ok\n");
 }
 
+// FIXED net race pacing (2026-12-16): a live net race pins every machine to the
+// same logic rate regardless of local fps/vsync/refresh-rate settings. The logic
+// rate is (fps x ticks per frame); primary (60x1) and fallback (30x2) both equal
+// kNetLogicStepsPerSec, and a per-machine FPS difference cannot change it.
+// This pins the invariant so a future edit to one dial cannot silently make the
+// two machines simulate at different speeds.
+static void TestFixedPaceInvariant() {
+    assert(kNetLogicStepsPerSec == 60);
+    assert(kNetPaceFps * (uint32_t) kNetPaceTicksPerFrame == kNetLogicStepsPerSec);
+    assert(kNetFallbackFps * (uint32_t) kNetFallbackTicksPerFrame == kNetLogicStepsPerSec);
+    // Both pacing rows produce the same 60 logic steps per wall-clock second.
+    assert(kNetPaceFps * (uint32_t) kNetPaceTicksPerFrame ==
+           kNetFallbackFps * (uint32_t) kNetFallbackTicksPerFrame);
+    // The fallback is genuinely slower in frames (30 < 60) but double in ticks,
+    // so it is NOT the old half-speed 30/s row.
+    assert(kNetFallbackFps < kNetPaceFps);
+    assert(kNetFallbackTicksPerFrame == 2 * kNetPaceTicksPerFrame);
+    printf("fixed pace invariant ok\n");
+}
+
 int main() {
     TestFix16();
     TestRoundTrips();
     TestTruncationGuard();
     TestKartBump();
     TestBye();
+    TestFixedPaceInvariant();
     TestPuppetPredict();
     TestFollowSteadyStateLag();
     TestSpeedScaledFollow();

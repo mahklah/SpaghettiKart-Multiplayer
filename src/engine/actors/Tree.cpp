@@ -38,16 +38,9 @@ void ATree::Draw(Camera* camera) {
         return;
     }
 
+    // No culling on PC: always draw; dist only decides the nearby shadow.
     dist = is_within_render_distance(camera->pos, Pos, camera->rot[1], 0, camera->fieldOfView,
                                         DrawDistance);
-
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        dist = MAX(dist, 0.0f);
-    }
- 
-    if (dist < 0.0f) {
-        return;
-    }
 
     if (((Flags & 0x400) == 0) && (dist < MinDrawDistance)) {
         func_8029794C(Pos, Rot, 3.0f);

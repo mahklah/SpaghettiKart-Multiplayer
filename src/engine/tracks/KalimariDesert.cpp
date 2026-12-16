@@ -32,6 +32,7 @@ extern "C" {
     #include "replays.h"
     #include "racing/actors.h"
     #include "racing/collision.h"
+    #include "racing/race_logic.h" // NetplaySessionActive (fixed net race ruleset)
     #include "memory.h"
     extern const char *kalimari_desert_dls[80];
 }
@@ -175,9 +176,18 @@ void KalimariDesert::BeginPlay() {
 
         s32 centerWaypoint = 160;
 
-        _numTrains = CVarGetInteger("gNumTrains", 2);
-        _numCarriages = CVarGetInteger("gNumCarriages", 5);
-        _tender = (ATrain::TenderStatus)CVarGetInteger("gHasTender", 1);
+        // FIXED multiplayer ruleset: track vehicle counts are pinned to the
+        // vanilla defaults in a net race so both machines spawn the same field;
+        // the local sliders apply offline only.
+        if (NetplaySessionActive()) {
+            _numTrains = 2;
+            _numCarriages = 5;
+            _tender = ATrain::TenderStatus::HAS_TENDER;
+        } else {
+            _numTrains = CVarGetInteger("gNumTrains", 2);
+            _numCarriages = CVarGetInteger("gNumCarriages", 5);
+            _tender = (ATrain::TenderStatus)CVarGetInteger("gHasTender", 1);
+        }
 
         // Spawn two trains
         for (size_t i = 0; i < _numTrains; ++i) {
@@ -185,7 +195,7 @@ void KalimariDesert::BeginPlay() {
             // If using more trains, it wraps the value to always output a valid waypoint.
             uint32_t waypoint = CalculateWaypointDistribution(i, _numTrains, gVehiclePathSize, centerWaypoint);
 
-            if (CVarGetInteger("gMultiplayerNoFeatureCuts", 0) == false) {
+            if (CVarGetInteger("gMultiplayerNoFeatureCuts", 0) == false || NetplaySessionActive()) {
                 // Multiplayer modes have no tender and no carriages
                 if (gActiveScreenMode != SCREEN_MODE_1P) {
                     _tender = ATrain::TenderStatus::NO_TENDER;

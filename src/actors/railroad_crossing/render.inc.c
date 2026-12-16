@@ -13,14 +13,10 @@
 void render_actor_railroad_crossing(Camera* camera, struct RailroadCrossing* rr_crossing) {
     UNUSED Vec3s sp80 = { 0, 0, 0 };
     Mat4 sp40;
-    f32 unk = is_within_render_distance(camera->pos, rr_crossing->pos, camera->rot[1], 0.0f, camera->fieldOfView,
-                                        4000000.0f);
+    (void) camera;
 
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        unk = MAX(unk, 0.0f);
-    }
-
-    if (!(unk < 0.0f)) {
+    // No culling on PC: always draw.
+    {
         mtxf_pos_rotation_xyz(sp40, rr_crossing->pos, rr_crossing->rot);
 
         if (render_set_position(sp40, 0) != 0) {

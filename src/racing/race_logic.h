@@ -114,11 +114,6 @@ int NetHostGuestKart(s32 playerId);
 // machinery that ENDS the race on that machine, so it must run for this kart as if
 // it were human (the inverse of NetHostGuestKart). (NetPuppet.cpp)
 int NetCsClientOwnKart(s32 playerId);
-// Non-zero when this machine simulates playerId for everyone's benefit (an
-// authoritative host, where every other machine draws this kart's pose). The render
-// pass must then run its physics even when the camera cull rejects it, or the kart
-// freezes the moment it leaves this machine's view. (NetPuppet.cpp, render_player.c)
-int NetAuthoritativeSimPlayer(s32 playerId);
 #ifdef __cplusplus
 }
 #endif

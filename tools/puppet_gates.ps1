@@ -3,9 +3,10 @@
 # queued= is USELESS and this script proves why: gPlayersToRenderCount is reset
 # to 0 at render_player.c:349 and :389, so the load list only exists inside the
 # render pass. Reading it from the logic thread always sees 0 - do not interpret
-# it. What IS trustworthy with gNoCulling off (cull=0) is `draw`, the bit the
-# render pass latched itself, plus `incone` (the probe's own recomputation of the
-# same gate) and `onframe` (whether the kart projects inside the visible frame).
+# it. Since the 2026-12-16 no-culling build every kart's draw bit is always 1
+# (cull= always 0, draw always 1); `incone` remains the probe's own informational
+# cone geometry test and `onframe` still tells whether the kart projects inside
+# the visible frame.
 param([string] $Log = 'C:\temp\sk-host\logs\Spaghetti Kart.log', [string] $Label = 'host')
 
 $Rx = 'onframe=(?<onf>\d+).*?err=\s*(?<err>\d+) age=\s*(?<age>\d+)ms draw=(?<draw>\d) ' +
@@ -51,9 +52,9 @@ foreach ($b in @(@(0, 0.5), @(0.5, 2), @(2, 3.5), @(3.5, 99))) {
     }
 }
 
-# Runs on a build before draw was meaningful (gNoCulling on) are excluded by the
-# caller passing the right log; guard so a bad log cannot mislead.
+# Since the 2026-12-16 no-culling build the draw bit is always 1 on every row;
+# this note replaces the old gNoCulling warning (the cvar no longer exists).
 if ((@($rows | Where-Object { $_.draw -eq 0 }).Count) -eq 0) {
-    "`nWARNING: draw is 1 on every row - this log was taken with gNoCulling ON,"
-    "so the draw bit is forced and this whole analysis is meaningless for it."
+    "`nNOTE: draw is 1 on every row - expected: this build has no culling, so every"
+    "kart is enqueued for drawing every frame. Use onframe= to judge visibility."
 }

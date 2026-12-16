@@ -300,10 +300,14 @@ bool GameEngine::GenAssetFile() {
 uint32_t GameEngine::NetplayFpsOverride = 0;
 
 uint32_t GameEngine::GetInterpolationFPS() {
-    // The requested rate is the player's own setting, raised to whatever a live
-    // net race asked for. "Match Refresh Rate" ignores both, as before.
-    const uint32_t requested = std::max<uint32_t>(
-        static_cast<uint32_t>(CVarGetInteger("gInterpolationFPS", 30)), NetplayFpsOverride);
+    // FIXED net race pacing: while a race is live the render target is pinned to
+    // the override (60, or 30 in the fallback), ignoring the local Current FPS,
+    // Match Refresh Rate and vsync settings. The logic rate is fps x gTickLogic,
+    // so any per-machine difference between those settings would desync the race.
+    if (NetplayFpsOverride != 0) {
+        return NetplayFpsOverride;
+    }
+    const uint32_t requested = static_cast<uint32_t>(CVarGetInteger("gInterpolationFPS", 30));
     if (CVarGetInteger("gMatchRefreshRate", 0)) {
         return Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate();
 
@@ -443,7 +447,9 @@ void GameEngine::RunCommands(Gfx* pool, const std::vector<std::unordered_map<Mtx
 void GameEngine::ProcessGfxCommands(Gfx* pool) {
     std::vector<std::unordered_map<Mtx*, MtxF>> mtx_replacements;
     int target_fps = GameEngine::Instance->GetInterpolationFPS();
-    if (CVarGetInteger("gModifyInterpolationTargetFPS", 0)) {
+    // FIXED net race pacing: while a net race is live the target rate is pinned
+    // and the test-only interpolation-target override is inert too.
+    if (CVarGetInteger("gModifyInterpolationTargetFPS", 0) && NetplayFpsOverride == 0) {
         target_fps = CVarGetInteger("gInterpolationTargetFPS", 60);
     }
     static int last_fps;

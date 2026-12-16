@@ -680,10 +680,9 @@ s32 set_vehicle_render_distance_flags(Vec3f vehiclePos, f32 renderDistance, s32 
             }
         }
     }
-    if (CVarGetInteger("gNoCulling", 0) == 1) {
-        flag |= (RENDER_VEHICLE << PLAYER_ONE) | (RENDER_VEHICLE << PLAYER_TWO) | (RENDER_VEHICLE << PLAYER_THREE) |
-                (RENDER_VEHICLE << PLAYER_FOUR);
-    }
+    // No culling on PC: vehicles always have their render flags set.
+    flag |= (RENDER_VEHICLE << PLAYER_ONE) | (RENDER_VEHICLE << PLAYER_TWO) | (RENDER_VEHICLE << PLAYER_THREE) |
+            (RENDER_VEHICLE << PLAYER_FOUR);
     return flag;
 }
 
@@ -2005,8 +2004,9 @@ void update_player(s32 playerId) {
                 if ((D_801630E8[playerId] == 2) || (D_801630E8[playerId] == -2) || (D_801630E8[playerId] == 3)) {
                     cpu_TargetSpeed[playerId] = 3.3333333f;
                 }
-                // Override cpu speed for harder cpu enhancment
-                if (CVarGetInteger("gHarderCPU", 0) == 1) {
+                // Override cpu speed for harder cpu enhancment. FIXED multiplayer
+                // ruleset: the target speed must match on every machine.
+                if (CVarGetInteger("gHarderCPU", 0) == 1 && !NetplaySessionActive()) {
                     cpu_TargetSpeed[playerId] = player->topSpeed * 1.5f;
                 }
 
@@ -7060,7 +7060,8 @@ void cpu_decisions_branch_item(UNUSED s32 playerId, s16* branch, s32 itemId) {
             break;
     }
 
-    if (CVarGetInteger("gHarderCPU", false) == true) {
+    // FIXED multiplayer ruleset: item strategy tables are shared, never local.
+    if (CVarGetInteger("gHarderCPU", false) == true && !NetplaySessionActive()) {
         switch (itemId) {
             case ITEM_NONE:
                 value = -1;
@@ -7142,7 +7143,7 @@ void cpu_use_item_strategy(s32 playerId) {
 
             // Harder CPU Items
             if (((gNumPathPointsTraversed[playerId] + (playerId * 20) + 100) % 8 == 0) && (cpuStrategy->timer >= 512) &&
-                (CVarGetInteger("gHarderCPU", 0) == true)) {
+                (CVarGetInteger("gHarderCPU", 0) == true) && !NetplaySessionActive()) {
 
                 cpu_decisions_branch_item(playerId, &cpuStrategy->branch,
                                           RaceManager_GetRandomCPUItem(gGPCurrentRaceRankByPlayerId[playerId]));

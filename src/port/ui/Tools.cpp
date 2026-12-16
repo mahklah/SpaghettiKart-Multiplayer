@@ -18,6 +18,7 @@ extern "C" {
 #include "code_800029B0.h"
 #include "code_80057C60.h"
 #include "racing/actors.h"
+#include "racing/race_logic.h" // NetplaySessionActive (fixed net race pacing)
 }
 
 namespace TrackEditor {
@@ -255,8 +256,13 @@ namespace TrackEditor {
 
         ImGui::PushStyleColor(ImGuiCol_Button, defaultColor);
 
+        // FIXED net race pacing: a live net race pins the simulation to 60 logic
+        // steps/s on every machine, and gTickLogic is re-asserted each frame by
+        // NetPuppet::Tick, so the Game Speed buttons are inert during a net race.
+        const bool speedLocked = NetplaySessionActive() != 0;
+
         // Decrease
-        if (ImGui::Button("-", ImVec2(25, 25))) {
+        if (ImGui::Button("-", ImVec2(25, 25)) && !speedLocked) {
             gTickLogic--;
             if (gTickLogic < 1) gTickLogic = 1; // clamp min
         }
@@ -265,14 +271,17 @@ namespace TrackEditor {
 
         // Label with current value
         std::string label = "Game Speed: " + std::to_string(gTickLogic);
-        if (ImGui::Button(label.c_str(), ImVec2(120, 25))) {
+        if (speedLocked) {
+            label += " (net race: fixed 60/s)";
+        }
+        if (ImGui::Button(label.c_str(), ImVec2(120, 25)) && !speedLocked) {
             gTickLogic = 2; // reset on click
         }
 
         ImGui::SameLine();
 
         // Increase
-        if (ImGui::Button("+", ImVec2(25, 25))) {
+        if (ImGui::Button("+", ImVec2(25, 25)) && !speedLocked) {
             gTickLogic++;
         }
 
