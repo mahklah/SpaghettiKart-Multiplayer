@@ -116,14 +116,15 @@ void OSeagull::Tick() {
 void OSeagull::Draw(s32 cameraId) { // render_object_seagulls
     s32 objectIndex = _objectIndex;
 
-    // No culling on PC: the proximity sound/animation trigger always counts.
+    // Vanilla audio/animation trigger restored (2026-12-16 narrowing): func_8008A364
+    // performs the distance/cone tests again, so the seagull sound fires only in
+    // vanilla range.
     if (func_8008A364(objectIndex, cameraId, 0x5555U, 0x000005DC) < 0x9C401) {
         D_80165908 = 1;
         _toggle = true;
     }
-    if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-        OSeagull::func_800552BC(cameraId, objectIndex);
-    }
+    // RENDER no-pop-in: always draw the seagull; its draw func checks state >= 2.
+    OSeagull::func_800552BC(cameraId, objectIndex);
 }
 
 void OSeagull::func_800552BC(s32 cameraId, s32 objectIndex) {

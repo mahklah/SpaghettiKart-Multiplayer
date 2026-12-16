@@ -52,9 +52,9 @@ void OTrashBin::Tick() {
 void OTrashBin::Draw(s32 cameraId) {
     Object* object;
 
+    // Keep vanilla flag bookkeeping; draw unconditionally (no-pop-in 2026-12-16).
     func_8008A364(_objectIndex, cameraId, 0x5555U, 0x00000320);
-    if (is_obj_flag_status_active(_objectIndex, VISIBLE) != 0) {
-        object = &gObjectList[_objectIndex];
+    object = &gObjectList[_objectIndex];
         if (object->state >= 2) {
             func_80043220(object->pos, object->orientation, object->sizeScaling, object->model);
         }
@@ -73,7 +73,6 @@ void OTrashBin::Draw(s32 cameraId) {
             }
 
             FrameInterpolation_RecordCloseChild();
-        }
     }
 }
 

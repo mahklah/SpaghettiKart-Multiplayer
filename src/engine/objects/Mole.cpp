@@ -356,8 +356,8 @@ void OMole::func_80054D00(s32 objectIndex, s32 cameraId) {
 
     camera = &camera1[cameraId];
     if (gObjectList[objectIndex].state >= 3) {
+        // Keep vanilla flags; draw the mole unconditionally (no-pop-in 2026-12-16).
         func_8008A364(objectIndex, cameraId, 0x2AABU, 0x0000012C);
-        if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
 
             // @port: Tag the transform.
             FrameInterpolation_RecordOpenChild("func_80054D00", TAG_OBJECT((_idx << 5) | cameraId));
@@ -372,7 +372,6 @@ void OMole::func_80054D00(s32 objectIndex, s32 cameraId) {
 
             // @port Pop the transform id.
             FrameInterpolation_RecordCloseChild();
-        }
     }
 }
 
@@ -389,8 +388,7 @@ void OMole::func_80054F04(s32 cameraId) {
             Object* object = &gObjectList[objectIndex];
             if (object->state > 0) {
                 func_8008A364(objectIndex, cameraId, 0x2AABU, 0x000000C8);
-                if ((is_obj_flag_status_active(objectIndex, VISIBLE) != 0) &&
-                    (gMatrixHudCount <= MTX_HUD_POOL_SIZE_MAX)) {
+                if (gMatrixHudCount <= MTX_HUD_POOL_SIZE_MAX) {
 
                     FrameInterpolation_RecordOpenChild("func_80054F04", TAG_OBJECT(_idx << 13) | (cameraId << 8) | i);
 

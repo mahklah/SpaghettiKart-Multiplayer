@@ -5,9 +5,13 @@ void guPerspectiveF(float mf[4][4], u16* perspNorm, float fovy, float aspect, fl
     float yscale;
     int row;
     int col;
-    // No culling on PC: use a wide far plane so distant geometry is not clipped
-    // by the original N64 frustum distances.
-    far = 10000.0f;
+    // No culling on PC: extend the far plane, never shorten it. Menus pass 12800
+    // and some tracks pass shorter per-track values; use at least 10000 so distant
+    // geometry is not clipped by the original N64 frustum distances, but keep any
+    // larger caller value untouched.
+    if (far < 10000.0f) {
+        far = 10000.0f;
+    }
     guMtxIdentF(mf);
     fovy *= GU_PI / 180.0;
     yscale = cosf(fovy / 2) / sinf(fovy / 2);

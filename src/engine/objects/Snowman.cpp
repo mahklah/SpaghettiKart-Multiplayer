@@ -120,8 +120,8 @@ void OSnowman::DrawHead(s32 cameraId) {
     Camera* camera = &camera1[cameraId];
     objectIndex = _bodyIndex;
     if (gObjectList[objectIndex].state >= 2) {
+        // Keep vanilla flag bookkeeping; draw unconditionally (no-pop-in 2026-12-16).
         func_8008A364(objectIndex, cameraId, 0x2AABU, 0x00000258);
-        if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
 
             FrameInterpolation_RecordOpenChild("OSnowman::DrawHead", (uintptr_t) (_idx << 5) | cameraId);
 
@@ -153,7 +153,6 @@ void OSnowman::DrawHead(s32 cameraId) {
 
             // @port Pop the transform id.
             FrameInterpolation_RecordCloseChild();
-        }
     }
 }
 
@@ -175,8 +174,8 @@ void OSnowman::DrawBody(s32 cameraId) {
             if (objectIndex != NULL_OBJECT_ID) {
                 object = &gObjectList[objectIndex];
                 if (object->state > 0) {
+                    // Keep vanilla flags, draw unconditionally (no-pop-in 2026-12-16).
                     func_8008A364(objectIndex, cameraId, 0x2AABU, 0x000001F4);
-                    if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
 
                         FrameInterpolation_RecordOpenChild("OSnowman::DrawBody", (uintptr_t) (_idx << 5) | cameraId);
 
@@ -186,7 +185,6 @@ void OSnowman::DrawBody(s32 cameraId) {
 
                         // @port Pop the transform id.
                         FrameInterpolation_RecordCloseChild();
-                    }
                 }
             }
         }

@@ -3706,14 +3706,14 @@ void render_object_smoke_particles(s32 cameraId) {
 
             FrameInterpolation_RecordOpenChild("smokes_particles", (uintptr_t) (objectIndex << 4) | cameraId);
             if (object->state >= 2) {
+                // Keep vanilla flag bookkeeping for gameplay; draw the smoke
+                // particle unconditionally (no-pop-in 2026-12-16).
                 if (object->unk_0D8 == 3) {
                     func_8008A364(objectIndex, cameraId, 0x4000U, 0x00000514);
                 } else {
                     func_8008A364(objectIndex, cameraId, 0x4000U, 0x000001F4);
                 }
-                if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-                    func_8005477C(objectIndex, object->unk_0D8, sp54->pos);
-                }
+                func_8005477C(objectIndex, object->unk_0D8, sp54->pos);
             }
             FrameInterpolation_RecordCloseChild();
         }
@@ -3784,8 +3784,9 @@ void render_object_neon(s32 cameraId) {
         if (D_8018E838[cameraId] == 0) {
             object = &gObjectList[objectIndex];
             FrameInterpolation_RecordOpenChild("neon_sign", TAG_OBJECT((objectIndex << 8) | (cameraId << 4) | i));
-            if ((object->state >= 2) && (is_obj_index_flag_status_inactive(objectIndex, 0x00080000) != 0) &&
-                (is_object_visible_on_camera(objectIndex, camera, 0x2AABU) != 0)) {
+            // No-pop-in (2026-12-16): draw the neon sign whenever it exists and
+            // its blink timer allows it; the vanilla camera-angle cull is gone.
+            if ((object->state >= 2) && (is_obj_index_flag_status_inactive(objectIndex, 0x00080000) != 0)) {
                 object->orientation[1] = angle_between_object_camera(objectIndex, camera);
                 rsp_set_matrix_transformation(object->pos, object->orientation, object->sizeScaling);
                 gSPDisplayList(gDisplayListHead++, D_0D007D78);

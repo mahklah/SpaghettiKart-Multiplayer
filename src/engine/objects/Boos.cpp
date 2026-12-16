@@ -99,15 +99,17 @@ void OBoos::Draw(s32 cameraId) {
     for (size_t i = 0; i < _numBoos; i++) {
         objectIndex = _indices[i]; // indexObjectList3[i];
         if (gObjectList[objectIndex].state >= 2) {
+            // Vanilla proximity value restored (2026-12-16 narrowing): func_8008A364
+            // performs the distance/cone checks again, so the Boo hoo proximity
+            // threshold behaves as the original game. The visual no-pop decision is
+            // decoupled from the VISIBLE flag below.
             temp_s2 = func_8008A364(objectIndex, cameraId, 0x4000U, 0x00000320);
-            // No culling on PC: the proximity animation threshold is always met.
-            temp_s2 = MIN(temp_s2, 0x15F91U);
 
             FrameInterpolation_RecordOpenChild("boo", (objectIndex << 4) | cameraId);
             
-            if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-                func_800523B8(objectIndex, cameraId, temp_s2);
-            }
+            // RENDER no-pop-in: draw regardless of the camera cone; temp_s2 still
+            // carries vanilla proximity semantics for the hoo effect.
+            func_800523B8(objectIndex, cameraId, temp_s2);
 
             FrameInterpolation_RecordCloseChild();
         }

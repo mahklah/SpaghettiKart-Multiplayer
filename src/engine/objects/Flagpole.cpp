@@ -50,10 +50,10 @@ void OFlagpole::Tick() { // func_80083080
 void OFlagpole::Draw(s32 cameraId) { // func_80055228
     s32 objectIndex = _objectIndex;
 
+    // Keep vanilla flag bookkeeping for gameplay, but draw unconditionally so
+    // the flagpole never pops out of view (2026-12-16 no-pop-in).
     func_8008A364(objectIndex, cameraId, 0x4000U, 0x000005DC);
-    if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-        OFlagpole::func_80055164(cameraId, objectIndex);
-    }
+    OFlagpole::func_80055164(cameraId, objectIndex);
 }
 
 void OFlagpole::func_80055164(s32 cameraId, s32 objectIndex) { // func_80055164

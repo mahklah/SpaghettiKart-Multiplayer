@@ -680,9 +680,12 @@ s32 set_vehicle_render_distance_flags(Vec3f vehiclePos, f32 renderDistance, s32 
             }
         }
     }
-    // No culling on PC: vehicles always have their render flags set.
-    flag |= (RENDER_VEHICLE << PLAYER_ONE) | (RENDER_VEHICLE << PLAYER_TWO) | (RENDER_VEHICLE << PLAYER_THREE) |
-            (RENDER_VEHICLE << PLAYER_FOUR);
+    // NO forced RENDER_VEHICLE flags here: this helper feeds gameplay/audio AI
+    // too (TrainCrossing.cpp uses the return as a proximity gate; smoke flags
+    // are read by Smoke.cpp), so it keeps vanilla distance semantics after the
+    // 2026-12-16 narrowing. The vehicle geometry itself is not gated by these
+    // flags (appendix: track Draw calls do not read them), so this does not
+    // reintroduce pop-in for the vehicles.
     return flag;
 }
 

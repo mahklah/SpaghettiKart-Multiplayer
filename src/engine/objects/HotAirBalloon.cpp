@@ -63,10 +63,10 @@ void OHotAirBalloon::Draw(s32 cameraId) {
     objectIndex = _objectIndex;
     if (*_visible) {
         if (gGamestate != CREDITS_SEQUENCE) {
+            // Keep the vanilla far-distance flag for the draw's LOD choice, but
+            // draw unconditionally (no-pop-in, 2026-12-16).
             func_8008A1D0(objectIndex, cameraId, 0x000005DC, 0x00000BB8);
-            if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-                OHotAirBalloon::func_80055CCC(objectIndex, cameraId);
-            }
+            OHotAirBalloon::func_80055CCC(objectIndex, cameraId);
         } else {
             clear_object_flag(objectIndex, 0x00100000);
             OHotAirBalloon::func_80055CCC(objectIndex, cameraId);

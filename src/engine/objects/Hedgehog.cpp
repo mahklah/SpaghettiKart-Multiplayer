@@ -55,9 +55,9 @@ void OHedgehog::Tick() {
 }
 
 void OHedgehog::Draw(s32 cameraId) {
+    // Vanilla proximity value restored (2026-12-16 narrowing): func_8008A364
+    // checks distance and camera cone again, so Tick's flags match the original.
     u32 something = func_8008A364(_objectIndex, cameraId, 0x4000U, 0x000003E8);
-    // No culling on PC: the proximity animation threshold is always met.
-    something = MIN(something, 0x52211U - 1);
     if (is_obj_flag_status_active(_objectIndex, VISIBLE) != 0) {
         set_object_flag(_objectIndex, 0x00200000);
         if (something < 0x2711U) {
@@ -68,10 +68,11 @@ void OHedgehog::Draw(s32 cameraId) {
         if (something < 0x57E41U) {
             set_object_flag(_objectIndex, 0x00400000);
         }
-        if (something < 0x52211U) {
-            OHedgehog::func_800555BC(_objectIndex, cameraId);
-        }
     }
+    // RENDER no-pop-in: draw the hedgehog regardless of the camera cone or range
+    // (its func checks state >= 2 itself); only the gameplay flags above stay
+    // vanilla.
+    OHedgehog::func_800555BC(_objectIndex, cameraId);
 }
 
 void OHedgehog::func_800555BC(s32 objectIndex, s32 cameraId) {

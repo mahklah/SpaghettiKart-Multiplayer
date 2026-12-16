@@ -1284,27 +1284,44 @@ s32 func_8008A0B4(s32 objectIndex, Player* player, Camera* camera, u16 arg3) {
 }
 
 bool is_object_visible_on_camera(s32 objectIndex, Camera* camera, u16 angle) {
-    // PC build: the camera-angle visibility cull is gone. Objects are always
-    // considered visible; only genuine gameplay distance checks remain.
-    (void) objectIndex;
-    (void) camera;
-    (void) angle;
-    return true;
+    u16 temp_t2;
+    s32 var_t0;
+
+    // Vanilla camera-angle test restored (2026-12-16 narrowing): this helper is
+    // gameplay/audio/AI-relevant (seagull trigger, thwomps, Boos, Hedgehog, vehicle
+    // proximity), so it must keep its original behaviour. The RENDER path never
+    // calls this gate - see render_object in render_objects.c.
+    var_t0 = false;
+    temp_t2 = (get_angle_between_xy(camera->pos[0], gObjectList[objectIndex].pos[0], camera->pos[2],
+                                    gObjectList[objectIndex].pos[2]) +
+               ((s32) angle / 2)) -
+              camera->rot[1];
+    if ((temp_t2 >= 0) && (angle >= temp_t2)) {
+        var_t0 = true;
+    }
+    return var_t0;
 }
 
 void func_8008A1D0(s32 objectIndex, s32 cameraId, s32 arg2, s32 arg3) {
     u32 temp_v0;
+    u16 var_a2;
     Camera* camera;
 
     camera = &camera1[cameraId];
     clear_object_flag(objectIndex, 0x00100000 | VISIBLE);
     temp_v0 = get_horizontal_distance_to_camera(objectIndex, camera);
-    temp_v0 = MIN(temp_v0, (u32) (arg3 * arg3));
-    // No culling: the object is always VISIBLE; the far-distance flag still rides
-    // on the distance scale callers use for effects.
-    set_object_flag(objectIndex, VISIBLE);
-    if (temp_v0 >= (u32) (arg2 * arg2)) {
-        set_object_flag(objectIndex, 0x00100000);
+    if (temp_v0 < 0x2711U) {
+        var_a2 = 0x5555;
+    } else if (temp_v0 < 0x9C41U) {
+        var_a2 = 0x4000;
+    } else {
+        var_a2 = 0x2AAB;
+    }
+    if ((is_object_visible_on_camera(objectIndex, camera, var_a2) != 0) && ((u32) (arg3 * arg3) >= temp_v0)) {
+        set_object_flag(objectIndex, VISIBLE);
+        if (temp_v0 >= (u32) (arg2 * arg2)) {
+            set_object_flag(objectIndex, 0x00100000);
+        }
     }
 }
 
@@ -1331,16 +1348,24 @@ UNUSED void func_8008A2CC(s32 objectIndex, s32 cameraId, u16 arg2) {
 s32 func_8008A364(s32 objectIndex, s32 cameraId, u16 arg2, s32 arg3) {
     Camera* camera;
     u32 dist;
+    u16 var_a2;
 
     camera = &camera1[cameraId];
     clear_object_flag(objectIndex, 0x00020000 | VISIBLE);
     dist = get_horizontal_distance_to_camera(objectIndex, camera);
-    // No culling: objects are always VISIBLE. The distance is optionally clamped
-    // for callers that use it as a proximity scale (near/medium/far effects).
-    dist = MIN(dist, (u32) ((arg3 * arg3) - 1));
-    set_object_flag(objectIndex, 0x00020000);
-    set_object_flag(objectIndex, VISIBLE);
-    (void) arg2;
+    if (dist < (u32) (arg3 * arg3)) {
+        set_object_flag(objectIndex, 0x00020000);
+        if (dist < 0x2711U) {
+            var_a2 = 0x5555;
+        } else if (dist < 0x9C41U) {
+            var_a2 = 0x4000;
+        } else {
+            var_a2 = arg2;
+        }
+        if (is_object_visible_on_camera(objectIndex, camera, var_a2) != 0) {
+            set_object_flag(objectIndex, VISIBLE);
+        }
+    }
     return dist;
 }
 

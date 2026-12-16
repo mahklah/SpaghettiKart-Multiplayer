@@ -135,10 +135,10 @@ void OPenguin::Draw(s32 cameraId) {
         //        var_s1 = 0x5555;
         //    }
         //}
+        // Keep vanilla proximity for the draw's animation-rate branch, draw
+        // unconditionally (no-pop-in 2026-12-16).
         temp_s1 = func_8008A364(objectIndex, cameraId, var_s1, drawDistance);
-        if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-            func_800557B4(objectIndex, cameraId, (u32) temp_s1, var_s3);
-        }
+        func_800557B4(objectIndex, cameraId, (u32) temp_s1, var_s3);
     }
 }
 

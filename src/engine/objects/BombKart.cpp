@@ -376,16 +376,20 @@ void OBombKart::Draw(s32 cameraId) {
         gObjectList[_objectIndex].pos[1] = Pos[1];
         gObjectList[_objectIndex].pos[2] = Pos[2];
         s32 temp_s4 = func_8008A364(_objectIndex, cameraId, 0x31C4U, 0x000001F4);
+        // Vanilla gameplay flag: Unk_4A tracks whether Player One's camera has
+        // this kart visible.
         if (is_obj_flag_status_active(_objectIndex, VISIBLE) != 0) {
             set_object_flag(_objectIndex, 0x00200000);
-            D_80183E80[0] = 0;
-            D_80183E80[1] = func_800418AC(Pos[0], Pos[2], camera->pos);
-            D_80183E80[2] = 0x8000;
-            OBombKart::func_800563DC(cameraId, 0x000000FF);
-            OBombKart::SomeRender(cameraId, camera->pos);
-            if (((u32) temp_s4 < 0x4E21U) && (state != OBombKart::States::EXPLODE)) {
-                OBombKart::LoadMtx(cameraId);
-            }
+        }
+        // RENDER no-pop-in: draw regardless of the camera cone/range gate; the
+        // proximity threshold below still decides the nearby shadow.
+        D_80183E80[0] = 0;
+        D_80183E80[1] = func_800418AC(Pos[0], Pos[2], camera->pos);
+        D_80183E80[2] = 0x8000;
+        OBombKart::func_800563DC(cameraId, 0x000000FF);
+        OBombKart::SomeRender(cameraId, camera->pos);
+        if (((u32) temp_s4 < 0x4E21U) && (state != OBombKart::States::EXPLODE)) {
+            OBombKart::LoadMtx(cameraId);
         }
     }
 }

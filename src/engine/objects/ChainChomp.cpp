@@ -61,10 +61,10 @@ void OChainChomp::Draw(s32 cameraId) {
     s32 objectIndex;
 
     objectIndex = indexObjectList2[_idx];
+    // Keep the vanilla proximity flag for the LOD branch below (0x00100000).
     func_8008A1D0(objectIndex, cameraId, 0x000005DC, 0x000009C4);
-    if (is_obj_flag_status_active(objectIndex, VISIBLE) != 0) {
-        func_80055AB8(objectIndex, cameraId);
-    }
+    // RENDER no-pop-in: draw regardless of the camera cone/range gate.
+    func_80055AB8(objectIndex, cameraId);
 }
 
 void OChainChomp::func_80055AB8(s32 objectIndex, s32 cameraId) {
