@@ -716,8 +716,19 @@ StatePayload SnapshotKart(Player* pl) {
     // by vanilla (func_8002C11C), so it fits a byte.
     p.driftState = (uint8_t) (pl->driftState > 3 ? 3 : pl->driftState);
     p.driftTimer = (uint8_t) (pl->driftDuration > 0x64 ? 0x64 : (pl->driftDuration < 0 ? 0 : pl->driftDuration));
+    // v24: engine-sound input. Emitted as the value the audio engine actually
+    // reads (see NetProtocol.h: enginePitch); clamp to the u16 wire slot.
+    p.enginePitch = (uint16_t) (pl->unk_098 < 0.0f ? 0.0f : (pl->unk_098 > 65535.0f ? 65535.0f : pl->unk_098 + 0.5f));
     if (pl->effects & BOO_EFFECT) {
         p.flags2 |= 1u; // boo: invisible + intangible to items
+    }
+    // v24: engine audio. THROTTLE is set/cleared inside the movement path a puppet
+    // skips (player_accelerate/decelerate, player_controller.c:3391 etc.), and the
+    // audio loop's idle/engine transitions key on it (func_800C5D04, func_800C6108).
+    // Mirror the owner's bit so a puppet's engine sound drops and picks up with the
+    // owner's throttle exactly like a CPU kart's.
+    if (pl->kartProps & THROTTLE) {
+        p.flags2 |= 2u;
     }
     // The item window is the inventory between pickup and use (a held actor is
     // only spawned when the button is pressed), so this byte - not the actor
@@ -2272,6 +2283,7 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             mTargetSteer[slot] = rs.snap.steer;
             mTargetDriftState[slot] = rs.snap.driftState;
             mTargetDriftTimer[slot] = rs.snap.driftTimer;
+            mTargetEngine[slot] = rs.snap.enginePitch;
             mHasTarget[slot] = true;
             // Lap counting for OUR own puppet stays LOCAL: gLapCountByPlayerId[0]
             // advances when the interpolated kart crosses the line (update_player
@@ -2545,6 +2557,24 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
         pl->rotation[1] = (s16) LerpAngle((uint16_t) pl->rotation[1], mTargetRot[slot], followAlpha);
         pl->speed = FromFix16(mTargetSpeed[slot]);
         pl->currentSpeed = pl->speed;
+        // v24: engine sound input, copied straight from the owner. This is the
+        // value the audio engine reads for the bank-3 engine voice: its pointer
+        // is handed to play_sound at start (func_800C9A88 -> func_800C1C88), it
+        // rescales the playing voice every frame (func_800C1E2C: unk_098 / 1569
+        // + 0.35), and the idle/rev transitions threshold it (func_800C5E38,
+        // func_800C6108). The movement path writes it on CPU/human karts; a puppet
+        // skips that path, so mirror the owner's value rather than recomputing
+        // (speed is a displacement scale here, not the audio's 0..4100 scale).
+        pl->unk_098 = (f32) mTargetEngine[slot];
+        // v24: owner's throttle bit, re-asserted every frame from the last snapshot.
+        // The engine/skid audio state machine keys on it (func_800C5D04, func_800C6108),
+        // and the movement path that runs between snapshots can clear it locally, so
+        // applying it only on snapshot arrival would let a puppet's engine voice flicker.
+        if (mPrevFlags2[slot] & 2u) {
+            pl->kartProps |= THROTTLE;
+        } else {
+            pl->kartProps &= ~THROTTLE;
+        }
         // Force a model refresh every frame, the way a locally driven kart gets
         // one for free. init_render_player (render_player.c:211-259) queues a
         // kart's model in three tiers: the tight cone at :211, the wider cone at

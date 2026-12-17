@@ -18,6 +18,7 @@
 #include "spawn_players.h"
 #include "menu_items.h"
 #include "port/Game.h"
+#include "racing/race_logic.h" // NetIsPuppetPlayer (net puppet CPU impact sounds)
 
 s32 D_8018D900[8];
 s16 D_8018D920[8];
@@ -713,7 +714,11 @@ void trigger_squish(Player* player, s8 arg1) {
         }
 
         player->effects |= HIT_EFFECT;
-        if (((player->type) & PLAYER_CPU) != 0) {
+        // A network puppet carries neither PLAYER_CPU nor PLAYER_HUMAN, so the
+        // CPU-only branch below skipped it and its replicated thwomp squish was
+        // silent. Treat it as CPU for audio only: play_cpu_sound_effect has no
+        // state side effects beyond its own debounce counters.
+        if ((((player->type) & PLAYER_CPU) != 0) || NetIsPuppetPlayer(arg1)) {
             play_cpu_sound_effect(arg1, player);
         }
     }

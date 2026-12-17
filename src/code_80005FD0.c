@@ -1639,6 +1639,20 @@ void update_player(s32 playerId) {
             gLapCompletionPercentByPlayerId[playerId] = -1000.0f;
             return;
         }
+        // Network puppet: tick the CPU sound-effect debounce counters the way
+        // update_player_timer_sound does for PLAYER_CPU karts (below, inside the
+        // PLAYER_CPU branch). Puppets carry neither PLAYER_CPU nor PLAYER_HUMAN,
+        // so that branch never runs for them and play_cpu_sound_effect's >= 0xB
+        // gates would never open - a replicated shell/squish on a puppet stayed
+        // silent while the same hit on a CPU filler grunted.
+        if (NetIsPuppetPlayer(playerId)) {
+            if (D_80163398[playerId] < 0xC8) {
+                D_80163398[playerId]++;
+            }
+            if (D_801633B0[playerId] < 0xC8) {
+                D_801633B0[playerId]++;
+            }
+        }
         D_801633E0[playerId] = 0;
         // clang-format off
         if (player->pos[0] < gTrackMinX) {            D_801633E0[playerId] = 1;        }

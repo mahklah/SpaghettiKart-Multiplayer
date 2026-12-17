@@ -2903,6 +2903,17 @@ void func_800C8CCC() {
         func_800C847C(var_s0);
         func_800C86D8(var_s0);
     }
+    // B1 (plans/puppet-audio-plan.md): the above loop's `D_800EA1C0 + 1` bound IS
+    // the human-player count (1P -> pid 0, 2P -> pids 0-1, ...). func_800C5D04 ->
+    // func_800C94A4 and func_800C5E38 start the *human* rev/idle engine voices from
+    // &D_800E9F7C[pid].pos, which nothing ever writes (stays {0,0,0}) -> distance 0
+    // -> volume 1.0, no attenuation and no doppler. Running that human machinery
+    // for CPU fillers and puppets (an earlier net-race extension) made every
+    // CPU/puppet engine sound like the local player's engine at full volume.
+    // Vanilla CPU karts instead use the positional bank-3 engine voice started by
+    // func_80027DA8 -> func_800C9A88 (registered via func_800C1C88 with the kart's
+    // real pos/velocity/unk_098 pointers, so func_800C1F8C dopplers and attenuates
+    // it). Keep this loop at the human scope.
     if (gModeSelection == GRAND_PRIX) {
         for (var_s0 = 0; var_s0 < 8; var_s0++) {
             func_800C8770(var_s0);

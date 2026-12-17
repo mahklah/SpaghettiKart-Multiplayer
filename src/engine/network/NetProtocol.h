@@ -27,7 +27,7 @@
 namespace SK::Net {
 
 constexpr uint16_t kDefaultPort = 23516;
-constexpr uint8_t kProtocolVersion = 23; // v23: ccSpeedTenths on StartPayload (host-authoritative CC speed)
+constexpr uint8_t kProtocolVersion = 24; // v24: puppet engine audio: flags2 bit1 THROTTLE + enginePitch field
 constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
 
 // FIXED net race pacing (2026-12-16). The simulation advances once per rendered
@@ -481,6 +481,10 @@ struct StatePayload {
     int32_t speed;
     uint16_t tumbleFrame; // 8.8 frame counter used by the kart tumble textures
     uint8_t flags2;     // bit0: BOO_EFFECT (invisible + intangible to items)
+                        // v24: bit1 = owner's kartProps THROTTLE. The audio engine
+                        // reads it every frame (func_800C5D04 / func_800C6108), and a
+                        // puppet skips the movement path that sets it, so its engine
+                        // voice never rose/stopped like a CPU kart's.
     uint8_t windowItem; // NetItem id in the kart's item window (0 = empty). The
                         // window, not the actors, is the inventory between
                         // pickup and use - the Boo steal reads this mirror.
@@ -522,6 +526,16 @@ struct StatePayload {
     // mirroring these two bytes makes a remote kart's smoke escalate correctly.
     uint8_t driftState;
     uint8_t driftTimer;
+    // v24: owner's player->unk_098, the engine-sound input. Bank-3 engine
+    // voices take its address at start (func_800C9A88 -> func_800C1C88) and
+    // rescale from it every frame (func_800C1E2C: pitch factor unk_098/1569 +
+    // 0.35); the idle/rev transitions also threshold it (func_800C5E38 >400,
+    // func_800C6108 <1800). The movement path writes it every tick on
+    // CPU/human karts (currentSpeed^2/25, 0..~4100), and a puppet skips that
+    // path - so without this field its engine voice never rose with speed.
+    // Stored clamped to 0..65535 (u16); 4 units per engine-pitch notch is
+    // below what the 50 Hz audio mixer can resolve anyway.
+    uint16_t enginePitch;
 };
 
 // One-shot briefing for a client that joins a race already in progress: the
@@ -889,6 +903,7 @@ inline void Write(ByteWriter& w, const StatePayload& p) {
     w.i16(p.steer);
     w.u8(p.driftState);
     w.u8(p.driftTimer);
+    w.u16(p.enginePitch);
 }
 inline void Read(ByteReader& r, StatePayload& p) {
     p.slot = r.u8();
@@ -912,6 +927,7 @@ inline void Read(ByteReader& r, StatePayload& p) {
     p.steer = r.i16();
     p.driftState = r.u8();
     p.driftTimer = r.u8();
+    p.enginePitch = r.u16();
 }
 
 inline void Write(ByteWriter& w, const HandoffPayload& p) {

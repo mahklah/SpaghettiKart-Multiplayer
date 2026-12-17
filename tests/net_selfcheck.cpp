@@ -41,7 +41,7 @@ static void TestRoundTrips() {
     assert(h2.modsetHash == 0xDEADBEEF);
 
     StatePayload s{ 3, 2, 7, 0b101, 0x2A, 0x60, -12345, 18000, -7, ToFix16(-314.15f), ToFix16(25.5f),
-                    ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x01, 0x09, 4, -7000, -900, 2, 0x64 };
+                    ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x03, 0x09, 4, -7000, -900, 2, 0x64, 4096 };
     auto sb = Pack(PacketType::State, s);
     StatePayload s2{};
     assert(ParseHeader(sb.data(), sb.size(), fh));
@@ -52,7 +52,8 @@ static void TestRoundTrips() {
     assert(s2.angX == -12345 && s2.angY == 18000 && s2.angZ == -7);
     assert(s2.x == s.x && s2.y == s.y && s2.z == s.z && s2.speed == s.speed);
     assert(s2.tumbleFrame == 0x1234);
-    assert(s2.flags2 == 0x01);   // boo invisibility bit (v7)
+    assert(s2.flags2 == 0x03);   // boo invisibility bit (v7) + THROTTLE bit (v24)
+    assert((s2.flags2 & 2u) != 0); // v24 THROTTLE mirror survived the trip
     assert(s2.windowItem == 0x09); // item-window mirror byte (v7)
     assert(s2.rank == 4);        // host-stamped race rank (v11)
     // v18 lean/slide angle: signed on purpose. It is the one field that gives a
@@ -73,6 +74,10 @@ static void TestRoundTrips() {
     assert(s2.driftState == 2);
     assert(s2.driftTimer == 0x64);
     assert(kProtocolVersion >= 20);
+    assert(kProtocolVersion >= 24); // v24: flags2 bit1 carries the owner's THROTTLE
+    // v24 engine-sound input: the audio engine reads unk_098 as an f32 scale
+    // (0..~4100 on a 150cc kart), so the wire holds the rounded value as u16.
+    assert(s2.enginePitch == 4096);
 
     // v16 Input packet (client-server Phase 0). The signed stick values are the
     // ones worth pinning: they travel as u16 and are re-read as int16, so a

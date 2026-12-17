@@ -218,6 +218,9 @@ private:
     // v20: owner's drift tier (0 white / 1 yellow / 2+ orange) and drift timer.
     uint8_t mTargetDriftState[kMaxPlayers];
     uint8_t mTargetDriftTimer[kMaxPlayers];
+    // v24: owner's player->unk_098, the engine-sound input; copied straight
+    // onto the puppet (see SnapshotKart for why the consumer reads it).
+    uint16_t mTargetEngine[kMaxPlayers] = {};
     bool mHasTarget[kMaxPlayers];
     // The interpolation segment's OLD end: the pose that was newest when the
     // CURRENT snapshot arrived. The draw traverses prev -> newest across one
