@@ -1080,7 +1080,7 @@ int ParseNetCharacter(const std::string& s) {
 void ApplyNetLaunchArgs(int argc, char** argv) {
     using namespace SK::Net;
     bool host = false, join = false, gotName = false, gotPort = false;
-    bool csMode = false, classicMode = false, puppetDebug = false;
+    bool csMode = false, classicMode = false, puppetDebug = false, audioDebug = false;
     std::string ip, name = "Player", track, character;
     uint16_t port = kDefaultPort;
     for (int i = 1; i < argc; i++) {
@@ -1123,6 +1123,8 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             classicMode = true;
         } else if (a == "--puppetdebug") {
             puppetDebug = true;
+        } else if (a == "--audiodebug") {
+            audioDebug = true;
         } else if (a == "--60hz" || a == "--no60hz") {
             // Accepted for launcher compatibility but INERT: net race pacing is
             // fixed (60 logic steps/s) and can no longer be toggled per machine.
@@ -1144,6 +1146,10 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
     }
     if (puppetDebug) {
         CVarSetInteger("gNetPuppetDebug", 1);
+        CVarSave();
+    }
+    if (audioDebug) {
+        CVarSetInteger("gNetAudioDebug", 1);
         CVarSave();
     }
     // Race pacing is fixed on every machine by NetPuppet::Tick while a net race

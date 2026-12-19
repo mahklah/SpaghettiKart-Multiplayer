@@ -14,9 +14,13 @@
 #include "code_80005FD0.h"
 #include "menu_items.h"
 #include <stdbool.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include "port/Game.h"
 #include "port/audio/HMAS.h"
 #include "engine/TrackBrowser.h"
+#include "main.h"               // gTickCounter (sound debug throttle)
+#include "racing/race_logic.h" // NetAudioLog / NetIsPuppetPlayer / NetplaySessionActive (sound debug)
 
 s8 D_8018EF10;
 UnkStruct8018EF18 D_8018EF18[16];
@@ -337,6 +341,87 @@ f32 func_800C1934(u8 bank, u8 soundId) {
     return phi_f2;
 }
 
+// ---- sound debug (gNetAudioDebug) ------------------------------------------
+// Logs what audio reaches the mixer and from which kart (HOST/CLIENT = this
+// machine's own kart, CPU = host-side AI filler, PUPPET = remote snapshot-driven
+// kart, HUMAN = offline kart). The cvar is re-read at most once per logic tick.
+static bool AudioDebugOn(void) {
+    static u32 sAudioDbgTick = 0xFFFFFFFFu;
+    static bool sAudioDbgCached = false;
+    const u32 tick = (u32) gTickCounter;
+    if (tick != sAudioDbgTick) {
+        sAudioDbgTick = tick;
+        sAudioDbgCached = CVarGetInteger("gNetAudioDebug", 0) != 0;
+    }
+    return sAudioDbgCached;
+}
+
+// Role word for a playerId on this machine. Pid 0 is this machine's own kart:
+// HOST/CLIENT by net role (HUMAN offline). Other karts: PUPPET (snapshot-driven
+// remote kart) or CPU (host-side AI filler).
+static const char* AudioKartKind(s32 pid) {
+    if (pid < 0 || pid >= NUM_PLAYERS) {
+        return "?";
+    }
+    if (NetIsPuppetPlayer(pid)) {
+        return "PUPPET";
+    }
+    if (pid == 0) {
+        if (!NetplaySessionActive()) {
+            return "HUMAN";
+        }
+        return NetIsHostRole() ? "HOST" : "CLIENT";
+    }
+    if ((gPlayers[pid].type & PLAYER_CPU) != 0) {
+        return "CPU";
+    }
+    return "HUMAN";
+}
+
+// Which kart owns a bank voice? The voice's position pointer is either a human
+// table entry (D_800E9F7C[pid].pos) or a doppler entry (D_8018EFD8[i].unk18,
+// whose unk30 carries the playerId). Returns -1 for unattributable (world) sounds.
+static s32 AudioPidForVoice(struct SoundCharacteristics* sc) {
+    s32 i;
+    if (sc->unk00 == NULL) {
+        return -1;
+    }
+    for (i = 0; i < NUM_PLAYERS; i++) {
+        if ((const void*) sc->unk00 == (const void*) &D_800E9F7C[i].pos) {
+            return i;
+        }
+    }
+    for (i = 0; i < 50; i++) {
+        if ((const void*) sc->unk00 == (const void*) &D_8018EFD8[i].unk18) {
+            return (s32) D_8018EFD8[i].unk30;
+        }
+    }
+    return -1;
+}
+
+static void AudioLogLine(const char* fmt, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    NetAudioLog(line);
+}
+
+// B5 (plans/puppet-audio-plan.md): music volume byte for the N64 synth from the
+// Main Music Volume slider. func_800CA008 (called by setup_race) and the audio
+// reset func_800C3F70 used to hardcode 0x7F, which overwrote the slider every
+// race even though gMainMusicVolume was 0.0.
+static u8 AudioMusicVolumeByte(void) {
+    f32 v = CVarGetFloat("gMainMusicVolume", 1.0f);
+    if (v < 0.0f) {
+        v = 0.0f;
+    } else if (v > 1.0f) {
+        v = 1.0f;
+    }
+    return (u8) (v * 127.0f + 0.5f);
+}
+
 void func_800C19D0(u8 arg0, u8 arg1, u8 arg2) {
     f32 sp3C;
     s8 sp3B;
@@ -349,6 +434,7 @@ void func_800C19D0(u8 arg0, u8 arg1, u8 arg2) {
     sp33 = 0x40;
     sp3C = 1.0f;
     sp34 = 1.0f;
+    temp_s0 = NULL;
     switch (arg0) {
         case 0:
         case 1:
@@ -372,6 +458,14 @@ void func_800C19D0(u8 arg0, u8 arg1, u8 arg2) {
             break;
     }
     temp_s0_2 = &D_8018EF18[arg2];
+    if (AudioDebugOn() && (temp_s0 != NULL) &&
+        ((sp3C != temp_s0_2->unk0) || (sp34 != temp_s0_2->unk4) || (sp33 != (s8) temp_s0_2->unk9) ||
+         (sp3B != (s8) temp_s0_2->unk8))) {
+        const s32 pid = AudioPidForVoice(temp_s0);
+        AudioLogLine("range bank=%u snd=%u ch=%u pid=%d %s dist=%.1f vol=%.3f freq=%.3f pan=%d rev=%d status=%u bits=%08X",
+                     arg0, arg1, arg2, pid, pid >= 0 ? AudioKartKind(pid) : "WORLD", temp_s0->distance, sp3C, sp34,
+                     sp33, sp3B, temp_s0->soundStatus, temp_s0->soundBits);
+    }
     if (sp3C != temp_s0_2->unk0) {
         func_800CBBE8(((arg2 & 0xFF) << 8) | 0x06020000 | 3, (u8) (u32) (sp3C * 127.0f));
         temp_s0_2->unk0 = sp3C;
@@ -466,6 +560,20 @@ void func_800C1E2C(Camera* camera, Vec3f velocity, struct Unk_8018EFD8* arg2) {
     if ((*arg2->unk24) != 0.0f) {
         arg2->unk2C *= (((*arg2->unk24) / D_800EA06C[arg2->unk30].unk00[1]) + D_800EA06C[arg2->unk30].unk00[0]) +
                        D_800E9F34[arg2->unk30];
+    }
+    if (AudioDebugOn()) {
+        // Per-entry throttle: the doppler pass runs every frame for every live
+        // entry; 8 ticks (~133 ms at 60 steps/s) keeps the line readable while
+        // still following a moving kart's fade.
+        static u32 sDopplerLogTick[50] = { 0 };
+        const s32 idx = (s32) (arg2 - D_8018EFD8);
+        if (idx >= 0 && idx < 50 && (u32) (gTickCounter - sDopplerLogTick[idx]) >= 8u) {
+            sDopplerLogTick[idx] = (u32) gTickCounter;
+            const s32 pid = (s32) arg2->unk30;
+            AudioLogLine("doppler ent=%d pid=%d %s dist=%.1f raw=%.3f pitch=%.3f unk098=%.1f ent34=%.1f bits=%08X",
+                         idx, pid, AudioKartKind(pid), dist0, temp_f2, arg2->unk2C, *arg2->unk24, arg2->unk34,
+                         arg2->soundBits);
+        }
     }
 }
 
@@ -1227,7 +1335,7 @@ void func_800C3F70(void) {
         D_801930D0[var_v0].unk_041 = 0;
         D_801930D0[var_v0].unk_042 = 0;
         D_801930D0[var_v0].unk_012 = 0;
-        D_801930D0[var_v0].unk_00E[0] = 0x7F;
+        D_801930D0[var_v0].unk_00E[0] = (var_v0 == SEQ_PLAYER_LEVEL) ? AudioMusicVolumeByte() : 0x7F; // B5
         D_801930D0[var_v0].unk_00E[1] = 0x7F;
         D_801930D0[var_v0].unk_00E[2] = 0x7F;
         D_801930D0[var_v0].unk_244 = 0;
@@ -1934,6 +2042,11 @@ void func_800C5E38(u8 playerId) {
                                            &D_800E9F7C[playerId].unk_38, &D_800E9F04[playerId],
                                            (s8*) &D_800E9F7C[playerId].unk_14);
                             }
+                            if (AudioDebugOn()) {
+                                AudioLogLine("idle pid=%d %s unk098=%.1f state=%u (func_800C5E38 human idle/rev voice)",
+                                             (int) playerId, AudioKartKind((s32) playerId),
+                                             gPlayers[playerId].unk_098, (unsigned) D_800EA0EC[playerId]);
+                            }
                         }
                         break;
                     default:
@@ -2094,6 +2207,11 @@ void func_800C683C(u8 cameraId) {
     if ((D_800EA108 == 0) && (D_800EA0EC[cameraId] == 0)) {
         if (D_800E9E74[cameraId] != D_800E9E84[cameraId]) {
             func_800C5578(&D_800E9F7C[cameraId].pos, D_800E9E94[cameraId]);
+            if (AudioDebugOn()) {
+                AudioLogLine("skid pid=%d %s state %d -> %d (prev soundBits=%08X)", (int) cameraId,
+                             AudioKartKind((s32) cameraId), (int) D_800E9E84[cameraId],
+                             (int) D_800E9E74[cameraId], D_800E9E94[cameraId]);
+            }
             switch (D_800E9E74[cameraId]) {
                 case 3:
                     play_sound(SOUND_ACTION_TYRE_SQUEAL, &D_800E9F7C[cameraId].pos, cameraId, &D_800E9F14[cameraId],
@@ -2978,14 +3096,53 @@ void func_800C9018(u8 arg0, u32 soundBits) {
     func_800C5578(&D_800E9F7C[arg0].pos, soundBits);
 }
 
+// B7 (plans/puppet-audio-plan.md): a puppeted kart has no audio-setup entry in
+// the human voice table - D_800E9F7C[pid].pos is never written (stays {0,0,0}),
+// so func_800C9060/90F4 voices for a puppet played at distance 0 -> volume 1.0
+// at any range (owner heard the triple-shell equip chime full blast while the
+// puppet was out of hearing range). Register the same voice through the
+// positional/doppler path (like func_800C92CC does for CPU karts) from the
+// puppet's real 3D position instead, so it fades with distance and dopplers.
+static void AudioPuppetSfx(u8 playerId, u32 soundBits) {
+    u8 var_s0;
+    struct Unk_8018EFD8* temp_v0;
+
+    if ((D_800EA108 == 0) && (D_800EA0F0 == 0) && ((s32) D_800EA1C0 < 2)) {
+        for (var_s0 = 0; var_s0 < D_800EA1C0 + 1; var_s0++) {
+            temp_v0 = func_800C1C88(playerId, gPlayers[playerId].pos, gPlayers[playerId].velocity, D_800EA1C8,
+                                    var_s0, soundBits);
+            if (temp_v0 != NULL) {
+                temp_v0->unk34 = 170.0f;
+                play_sound(soundBits, &temp_v0->unk18, var_s0, &temp_v0->unk2C, &D_800EA1D4,
+                           (s8*) &D_800EA06C[playerId].unk0C);
+                if (AudioDebugOn()) {
+                    AudioLogLine("sfx-puppet-pos pid=%d %s ch=%u bits=%08X (AudioPuppetSfx positional/doppler)",
+                                 (int) playerId, AudioKartKind((s32) playerId), (unsigned) var_s0, soundBits);
+                }
+            } else if (AudioDebugOn()) {
+                AudioLogLine("sfx-puppet FAILED pid=%d %s bits=%08X (AudioPuppetSfx doppler pool full)",
+                             (int) playerId, AudioKartKind((s32) playerId), soundBits);
+            }
+        }
+    }
+}
+
 void func_800C9060(u8 playerId, u32 soundBits) {
     if (D_800EA108 == 0) {
+        if (NetIsPuppetPlayer((s32) playerId)) {
+            AudioPuppetSfx(playerId, soundBits);
+            return;
+        }
         switch (D_800EA0EC[playerId]) {
             case 2:
                 D_800EA0EC[playerId] = 1;
             case 0:
                 play_sound(soundBits, &D_800E9F7C[playerId].pos, playerId, &D_800EA1D4, &D_800EA1D4,
                            (s8*) &D_800E9F7C[playerId].unk_14);
+                if (AudioDebugOn()) {
+                    AudioLogLine("sfx-human pos pid=%d %s bits=%08X (func_800C9060)", (int) playerId,
+                                 AudioKartKind((s32) playerId), soundBits);
+                }
                 break;
         }
     }
@@ -2993,6 +3150,10 @@ void func_800C9060(u8 playerId, u32 soundBits) {
 
 void func_800C90F4(u8 playerId, u32 soundBits) {
     if (D_800EA108 == 0) {
+        if (NetIsPuppetPlayer((s32) playerId)) {
+            AudioPuppetSfx(playerId, soundBits);
+            return;
+        }
         switch (D_800EA0EC[playerId]) {
             case 2:
                 D_800EA0EC[playerId] = 1;
@@ -3008,6 +3169,10 @@ void func_800C90F4(u8 playerId, u32 soundBits) {
                 } else {
                     play_sound(soundBits, &D_800E9F7C[playerId].pos, playerId, &D_800EA1D4, &D_800EA1D4,
                                (s8*) &D_800E9F7C[playerId].unk_14);
+                }
+                if (AudioDebugOn()) {
+                    AudioLogLine("sfx-char pid=%d %s bits=%08X (func_800C90F4 character voice)", (int) playerId,
+                                 AudioKartKind((s32) playerId), soundBits);
                 }
                 break;
             default:
@@ -3038,6 +3203,13 @@ void func_800C92CC(u8 playerId, u32 soundBits) {
                     play_sound((gPlayers[playerId].characterId * 0x10) + soundBits, &temp_v0->unk18, var_s0,
                                &temp_v0->unk2C, &D_800EA1D4, (s8*) &D_800EA06C[playerId].unk0C);
                 }
+                if (AudioDebugOn()) {
+                    AudioLogLine("sfx-pos pid=%d %s bits=%08X (func_800C92CC positional/doppler)", (int) playerId,
+                                 AudioKartKind((s32) playerId), soundBits);
+                }
+            } else if (AudioDebugOn()) {
+                AudioLogLine("sfx-pos FAILED pid=%d %s bits=%08X (func_800C92CC doppler pool full)", (int) playerId,
+                             AudioKartKind((s32) playerId), soundBits);
             }
         }
     }
@@ -3128,6 +3300,10 @@ void func_800C94A4(u8 playerId) {
                 }
                 play_sound(var_a0, &D_800E9F7C[playerId].pos, playerId, &D_800E9F7C[playerId].unk_0C,
                            &D_800E9F7C[playerId].unk_10, (s8*) &D_800E9F7C[playerId].unk_14);
+                if (AudioDebugOn()) {
+                    AudioLogLine("rev pid=%d %s bits=%08X (func_800C94A4 human rev voice)", (int) playerId,
+                                 AudioKartKind((s32) playerId), var_a0);
+                }
                 break;
             default:
                 break;
@@ -3216,6 +3392,15 @@ void func_800C9A88(u8 playerId) {
                             temp_v0_6->unk34 = 40.0f;
                             play_sound(soundBits, &temp_v0_6->unk18, var_s0, &temp_v0_6->unk2C,
                                        &D_800EA06C[playerId].unk00[2], (s8*) &D_800EA06C[playerId].unk0C);
+                            if (AudioDebugOn()) {
+                                AudioLogLine("bank3 start pid=%d %s ch=%u char=%u unk098=%.1f bits=%08X (func_800C9A88 positional engine)",
+                                             (int) playerId, AudioKartKind((s32) playerId), (unsigned) var_s0,
+                                             (unsigned) gPlayers[playerId].characterId, gPlayers[playerId].unk_098,
+                                             soundBits);
+                            }
+                        } else if (AudioDebugOn()) {
+                            AudioLogLine("bank3 FAILED pid=%d %s ch=%u bits=%08X (func_800C9A88 doppler pool full)",
+                                         (int) playerId, AudioKartKind((s32) playerId), (unsigned) var_s0, soundBits);
                         }
                     }
                 }
@@ -3279,7 +3464,7 @@ void func_800C9F90(u8 arg0) {
 }
 
 void func_800CA008(u8 arg0, u8 arg1) {
-    func_800C36C4(0, 0, 0x7F, 1);
+    func_800C36C4(0, 0, AudioMusicVolumeByte(), 1); // music follows the slider (B5)
     func_800C36C4(1, 0, 0x7F, 1);
 
     if (arg1 >= 4) {

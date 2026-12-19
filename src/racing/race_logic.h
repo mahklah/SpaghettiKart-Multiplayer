@@ -57,6 +57,11 @@ void NetGetHostName(char* out, int outLen);
 // is on): records one line per resolved kart-vs-kart contact, rate limited per pair.
 void NetLogKartContact(int idOne, int idTwo, float dist, float contactDist, float penetration, float relSpeed,
                        int oneLocal, int twoLocal);
+// Sound diagnostic (implemented in NetPuppet.cpp, gated in external.c by the
+// gNetAudioDebug cvar): one SPDLOG_WARN "[AudioDbg] ..." line attributed to a
+// kart (HOST/CLIENT/CPU/PUPPET) - engine start, doppler, range/vol/freq/pan,
+// skid state changes and one-shot sounds.
+void NetAudioLog(const char* line);
 // Overwrite the engine's per-player rank arrays with the authoritative order
 // (host: own progress sort; guest: the host's stamps) - implemented in
 // NetPuppet.cpp, called from func_80290B14 right before func_80059C50 copies

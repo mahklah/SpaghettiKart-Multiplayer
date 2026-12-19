@@ -585,6 +585,13 @@ static void BumpPairMark(uint8_t a, uint8_t b) {
 // reading the code has settled, so it gets measured instead.
 // Throttled per unordered pair because the engine runs the overlap test every tick
 // while a pair stays in contact, which is otherwise sixty lines a second per pair.
+extern "C" void NetAudioLog(const char* line) {
+    if (line == NULL || line[0] == '\0') {
+        return;
+    }
+    SPDLOG_WARN("[AudioDbg] {}", line);
+}
+
 extern "C" void NetLogKartContact(s32 idOne, s32 idTwo, f32 dist, f32 contactDist, f32 penetration, f32 relSpeed,
                                   s32 oneLocal, s32 twoLocal) {
     if (CVarGetInteger("gNetPuppetDebug", 0) == 0) {
@@ -3248,6 +3255,18 @@ bool NetPuppet::ReleaseHeldReplica(const EventPayload& ev, int8_t pid) {
             struct ShellActor* s = (struct ShellActor*) rep;
             s->state = MOVING_SHELL;
             s->someTimer = 0x001E;
+            // B7 (plans/puppet-audio-plan.md): the replica jumps straight to
+            // MOVING_SHELL, skipping vanilla's RELEASED_SHELL animation that
+            // emits the throw whoosh + character grunt (actors/*/update.inc.c),
+            // and vanilla gates those on PLAYER_HUMAN (a puppet has none), so
+            // the thrower's owner heard the shell thrown while this machine
+            // was silent. Play the same two one-shots here; func_800C9060 /
+            // func_800C90F4 redirect puppets through the positional doppler
+            // path (AudioPuppetSfx), so it fades with distance like any kart.
+            if (NetIsPuppetPlayer((s32) pid)) {
+                func_800C9060((u8) pid, 0x19008004U);
+                func_800C90F4((u8) pid, (u32) (gPlayers[pid].characterId * 0x10) + 0x29008000U);
+            }
             if (rep->type == ACTOR_BLUE_SPINY_SHELL) {
                 add_blue_shell_in_unexpired_actor_list(CM_FindActorIndex(rep));
             } else if (rep->type == ACTOR_RED_SHELL) {

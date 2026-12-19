@@ -194,6 +194,11 @@ void PortMenu::AddSettings() {
                      .IsPercentage());
     AddWidget(path, "Main Music Volume: %.0f%%", WIDGET_CVAR_SLIDER_FLOAT)
         .CVar("gMainMusicVolume")
+        // B5: the slider used to only change the CVar, never the synth player
+        // (audio_init read it once at boot; setup_race then reset it to full).
+        .Callback([](WidgetInfo& info) {
+            audio_set_player_volume(SEQ_PLAYER_LEVEL, CVarGetFloat("gMainMusicVolume", 1.0f));
+        })
         .Options(FloatSliderOptions()
                      .Tooltip("Adjust the background music volume.")
                      .ShowButtons(false)
@@ -518,6 +523,11 @@ void PortMenu::AddDevTools() {
     // --cs test override, not a menu toggle. The puppet follow constants (75 %
     // remote, 60 % client-server own) and the puppet model refresh are constants
     // in NetPuppet.cpp so no per-machine slider can change a race's trajectory.
+    AddWidget(path, "Netplay Audio Debug", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetAudioDebug")
+        .Options(CheckboxOptions().Tooltip(
+            "Logs what audio reaches the mixer and from which kart (HOST/CLIENT/CPU/PUPPET): engine voice start, "
+            "doppler pitch, range volume/freq/pan, skid state changes and one-shot sounds."));
     AddWidget(path, "Debug Mode", WIDGET_CVAR_CHECKBOX)
         .CVar("gEnableDebugMode")
         .Callback([](WidgetInfo& info) {

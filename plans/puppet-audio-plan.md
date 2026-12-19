@@ -91,7 +91,232 @@
 - **Verdict:** B1/B2/B3 resolved; v24 audio wire works; remaining ceilings
   unchanged (movement-path chirps, puppet tyre surfaceType, 1P 2-voice bank).
 
+### Log verdict - rig run 2026-12-17 19:05-19:06 (gNetAudioDebug=1 on both machines)
+
+- Host 8393 `[AudioDbg]` lines, client 6079. No `[error]` lines. Host 19:05:17
+  hosting, Peer 1 joined 19:05:22, GP/race started 19:05:29, client Bye
+  19:06:23; same 30 fps x 2 ticks pacing fallback on both as before.
+- **B4 (puppet engine voice) CONFIRMED FIXED on the wire:**
+  - `bank3 start pid=1 PUPPET ch=0 char=1 unk098=0.0 bits=31028001`
+    (host, 19:05:34.812) and client `bank3 start pid=1 PUPPET ch=0 char=0 ...`
+    (host's kart as Mario) - both machines start the positional bank-3 engine
+    voice for the remote kart once at green light.
+  - Host doppler for the puppet: `ent=2 pid=1 PUPPET dist=50.0 -> 116 -> 553`,
+    `pitch=0.351` when `unk098=1.4` rising to `1.562` at `unk098=1901` - the
+    v24 enginePitch mirror arrives and the engine pitch tracks the owner's
+    speed. Range line follows the distance: `dist=62.4 vol=0.909` ->
+    `dist=553.2 vol=0.342` (MK64 distance fade restored).
+  - Client puppet p1 (`char=0` = host's kart) shows the same doppler/range.
+  - No "bank3 FAILED ... doppler pool full" lines (pool has room for 7 CPU
+    voices + puppet = 8 entries of 50).
+- **Human voices stay human-only:** `rev pid=0 HOST`, `idle pid=0 HOST` only;
+  no rev/idle for puppets or CPUs (B1/B2/B3 revert holds).
+- **skid state machine** emits human-only lines: host states 0->1 drift,
+  0->3 brake, 0->19 (A+B) burnout, 0->12 (0x12) spinout, 12->10, 10->11, ...
+  No skid lines for non-human pids (the B1 revert stands).
+
+### B5: "couldn't turn off the music" (Main Music Volume 0 still plays)
+- **Complaint:** owner set the music volume to off in the Audio settings, but the
+  race music kept playing.
+- **Cause (from 19:05 rig logs/config, 2026-12-17 22:xx):** the race music is the
+  N64 synth sequence (`play_sequence` -> `func_800C3448(arg0 | 0x10000)`; no
+  HMAS sequence is registered: `sound/sequences/*` has no ogg/wav file, so
+  `HMAS_IsIDRegistered` is false and the HMAS_SetVolume calls are inert). The
+  synth volume comes from `D_801930D0[SEQ_PLAYER_LEVEL].unk_00E[0]`. Even though
+  both instance configs read `"gMainMusicVolume": 0.0`, music stays full
+  because:
+  1. `func_800CA008` (`external.c:3413-3415`, called by `setup_race`) hardcodes
+     `func_800C36C4(0, 0, 0x7F, 1)` -> music volume byte 127 (full);
+  2. its queued 0xF0000000 command runs `func_800C5C40` -> `func_800C3F70`
+     (`external.c:1309-1330`) which resets every `unk_00E` to 0x7F, clobbering
+     any volume set before the race;
+  3. the Audio widget "Main Music Volume" (`PortMenu.cpp:195-201`) has no
+     callback, so dragging the slider never calls
+     `audio_set_player_volume(SEQ_PLAYER_LEVEL, v)`; only the one-shot read in
+     `audio_init()` (`load.c:810`) copied it at boot, and step 1+2 overwrite
+     that at every race setup.
+- **Attempts:**
+  1. STEP 1 fix applied:
+     - `external.c`: new static `AudioMusicVolumeByte()` (clamps `gMainMusicVolume`
+       0..1 -> 0..127). `func_800CA008` player 0 and `func_800C3F70`'s
+       `unk_00E[0]` (when `var_v0 == SEQ_PLAYER_LEVEL`) use it instead of 0x7F.
+     - `PortMenu.cpp`: Main Music Volume slider gets a `.Callback` calling
+       `audio_set_player_volume(SEQ_PLAYER_LEVEL, CVarGetFloat("gMainMusicVolume",1.0f))`
+       so dragging applies live.
+     - `build_check.bat` -> `BUILD+SELFCHECK OK`.
+- **Attempts:**
+  2. Owner re-test 2026-12-17 22:5x: "music is still there, it comes from the track
+     music". Found the missing clobber: `start_race` -> `func_8028EC98` ->
+     `func_800029B0` (`code_800029B0.c:175`) calls `update_music_volume(127)` on
+     every race start - and that function (`:169`, added by commit `7eb925d35`
+     "Fixed L button volume") did `CVarSetFloat("gMainMusicVolume", target/127)`,
+     i.e. it WROTE 1.0 BACK into the user's slider CVar and set the synth player
+     to 1.0, so the track music restarted at full and the slider's 0.0 was gone.
+     Fix: removed the CVar write; the L-button target now scales by the slider:
+     `volume = target/127 * CVarGetFloat("gMainMusicVolume", 1.0f)`. Also verified
+     the remaining `func_800C36C4` sites only touch channel index 1 (sound
+     effects / item banners) or are gated by `D_800EA108`, not the music byte.
+     Build green (`BUILD+SELFCHECK OK`).
+- **Fix:** above (4 spots total: external.c helper + 2 call sites, PortMenu
+  callback, `code_800029B0.c` stop-writing the CVar).
+- status: fixed, verified (owner re-test 2026-12-18 00:08: "the music is off
+  now, thank you"; config after the run still `"gMainMusicVolume": 0.0` on both
+  instances - race start/L no longer overwrite it).
+
+- Note (sibling defect, not fixed here): the Environment/SFX sliders hit the
+  same `func_800C3F70` 0x7F reset and also lack live callbacks - left alone
+  because the owner asked for music only.
+
+### B6: brake/burnout sounds quiet (A+B or B, skid states 3 / 19, bits 0100F908 / 0100F822)
+- **Complaint:** "the burnout wasn't that audible" then (owner re-test 00:08):
+  "the tire squeal is not that important, i don't think the original game even
+  had it. the braking sounds are there, but very low, i think it is ok".
+- **Cause (from the 00:08 host log):** not a netplay defect. The brake voice
+  (`0100F908`, skid state 3) plays with a speed-scaled volume:
+  `func_800C64A0` case 3 -> `D_800E9EF4 = (speed / 5.0f) + 0.2f` (clamped 1.0),
+  `func_800C6758` case 3 -> `D_800E9F14 = (speed / 9.0f) + 0.6f` (clamped
+  1.0). Observed host brake range lines (229): vol min 0.200 max 1.000 avg
+  0.622, freq min 0.600 max 1.144 avg 0.841; 15 status=2 bursts, 12 skid
+  0->3 transitions. So braking at low speed is 0.2-0.4 by vanilla design
+  (speed 1 -> 0.4, speed 4 -> 1.0). The A+B burnout voice (`0100F822`, skid
+  state 19) reaches the mixer at vol 1.000 freq 1.000 (`bank=0 snd=4 ch=2
+  pid=0 HOST`, 00:08:59.428, 00:09:01.661, 00:09:05.195, 00:09:33.428,
+  00:09:43.495), 5 bursts / 5 skid transitions 0->19.
+  Spinout state 18 (`0100F81D`) showed 0 range lines this run: its 0->12
+  transitions go straight to state 10/1 too fast for the allocator to reach
+  status 2 (only 0.3 s), a vanilla voice-slot timing path, not a netplay break.
+- **Attempts:**
+  1. Log inspection only (no code change): brake and burnout volumes are
+     vanilla formulas; the owner accepted the current levels ("i think it is
+     ok") and deprioritised the tyre squeal ("not that important").
+- **Fix:** none needed (vanilla behaviour; owner accepted).
+- status: closed - owner accepted (no fix), 2026-12-18 00:08
+
+### B7: puppet item sounds leak / missing (owner report 2026-12-18 00:2x)
+- **Complaint:** (1) host equipped 3 red shells -> the client heard the
+  distinctive triple-shell equip chime on the puppet (Luigi) at full volume
+  "even though he was out of hearing range". (2) host behind the puppet shot a
+  shell -> client heard nothing ("couldn't hear it at all").
+- **Log evidence (client logs .1/.2.log, host log 00:20-00:24 run):**
+  - client `.2.log` 00:21:24.632/24.865/25.132:
+    `sfx-human pos pid=1 PUPPET bits=19008012 (func_800C9060)` and
+    `range bank=1 snd=1 ch=4 pid=1 PUPPET dist=0.0 vol=1.000 freq=1.000 pan=64 ...`
+    -> the puppet's equip chime plays at dist 0 / vol 1.0 (no range fade).
+  - client `.1.log` 00:23:56.865/57.101/57.365: same `pid=1 PUPPET bits=19008012`
+    again (second triple equip).
+  - host 00:21:24.569/.836/25.069 and 00:23:56.803/57.069/57.303:
+    `sfx-human pos pid=0 HOST bits=19008012` -> the host's own chime (fine).
+  - no `19008004` (throw) or `29008000` (character voice) line for pid=1
+    PUPPET anywhere in the client logs -> the puppet's shell-fire sound is
+    never played on the client.
+- **Cause (hypothesis, to confirm):**
+  - equip: replica triple parent on the client runs vanilla
+    `update_actor_triple_shell` (actors.c:2581) -> `func_800C9060(pid=1, 0x19008012)`;
+    that voice plays from `&D_800E9F7C[pid].pos` which nothing writes (B1 root
+    cause) -> distance 0 -> vol 1.0 always.
+  - throw: client replica takes the `Use` event path
+    `ReleaseHeldReplica` (NetPuppet.cpp:3627), which likely flips held->free
+    in place without the vanilla RELEASED_SHELL animation that emits
+    func_800C9060(0x19008004)+func_800C90F4(29008000).
+- **Attempts:**
+  1. Fix applied:
+     - `external.c`: new `AudioPuppetSfx(pid, soundBits)` -> `func_800C1C88(pid,
+       gPlayers[pid].pos, gPlayers[pid].velocity, ...)` + `play_sound` (same
+       positional/doppler path as `func_800C92CC`). `func_800C9060` and
+       `func_800C90F4` now redirect `NetIsPuppetPlayer(pid)` voices to it, so
+       puppet item sfx fade with distance/doppler instead of playing from the
+       never-written `D_800E9F7C[pid].pos` at dist 0 / vol 1.0. Debug lines
+       `sfx-puppet-pos` / `sfx-puppet FAILED`.
+     - `NetPuppet.cpp` `ReleaseHeldReplica` shell branch: a puppet shell throw
+       now plays the vanilla throw pair (`func_800C9060(pid, 0x19008004)` +
+       `func_800C90F4(pid, characterId*0x10 + 0x29008000)`), which the replica
+       skipped (it jumps straight to MOVING_SHELL; the vanilla gate is
+       PLAYER_HUMAN-only so a puppet never fired it).
+     - `build_check.bat` -> `BUILD+SELFCHECK OK`.
+- **Fix:** above (2 files: `external.c`, `NetPuppet.cpp`).
+- status: fixed, untested (owner re-run: equip chime on puppet fades with
+  distance, shell throw audible on the guest).
+- ceiling: all puppet shell throws play the sound, including host-side CPU
+  filler puppets on the guest (vanilla silences CPU item-use); guest-side audio
+  only, no desync risk.
+
+### Log verdict - rig run 2026-12-18 00:08-00:10 (gNetAudioDebug=1, music fix in)
+
+- Host log 3.99 MB / client 9.19 MB; session 00:08:17 host -> Player joined
+  00:08:23 -> Race started 00:08:29 -> peer 1 disconnected 00:10:02.
+  No `[error]` lines; the only "Failed" strings are the pre-existing SDL
+  gamecontrollerdb warnings.
+- **B5 verified:** both `spaghettify.cfg.json` still read
+  `"gMainMusicVolume": 0.0` after the race (host line 291, client line 470) -
+  `update_music_volume` no longer writes the CVar at race start; the synth
+  music volume byte follows the slider at 0. Owner: "the music is off now".
+- **B4 still good:** both machines start bank-3 engine voices for PUPPET and
+  CPU at green light (host 00:08:34.295, client 00:08:34.259, 7 starts each).
+  Host puppet doppler `ent=2 pid=1 PUPPET` 663 lines, pitch range
+  0.796..1.336 tracking speed; no bank3 FAILED lines.
+- **AudioDbg kinds host:** range 11970, doppler 5612, sfx 22, skid 91, rev 25,
+  idle 22, bank3 7; client: range 4397, doppler 5340, sfx 13, skid 2, rev 1,
+  bank3 7. Client brake count 0 (client did not brake this run).
+- **B6 verified as vanilla:** brake vol 0.200..1.000 (avg 0.622), burnout vol
+  1.000 - speed-scaled formulas, owner accepted.
+
 ---
+
+# Network puppet audio: plan (engine sounds first, small steps)
+
+## Sound debug setting (owner request 2026-12-17) - DONE, build green
+
+**Status: implemented and built (`BUILD+SELFCHECK OK`). Not yet committed** (the
+v1 audio commit `d0a607cee` contains only the audio fix; this debug work is a
+separate uncommitted diff).
+
+How to turn on: Developer > General > "Netplay Audio Debug" checkbox
+(`gNetAudioDebug`), or launch flag `--audiodebug` (same pattern as
+`--puppetdebug`), or `gNetAudioDebug: 1` in the instance's config.yml. Lines
+appear as `[AudioDbg] ...` in the normal log file.
+
+What was built:
+- `src/racing/race_logic.h`: `void NetAudioLog(const char* line);` declaration.
+- `src/engine/network/NetPuppet.cpp`: bridge `NetAudioLog` -> `SPDLOG_WARN("[AudioDbg] {}", line)`.
+- `src/port/ui/PortMenu.cpp`: checkbox widget in Developer > General.
+- `src/port/Game.cpp`: `--audiodebug` sets `gNetAudioDebug=1` and CVarSave().
+- `src/audio/external.c` (all gated by `AudioDebugOn()`; cvar re-read once per tick):
+  - `AudioKartKind(pid)` classification: pid 0 -> HOST (host machine) / CLIENT
+    (guest machine) / HUMAN offline; other karts -> PUPPET (`NetIsPuppetPlayer`)
+    or CPU (`PLAYER_CPU` filler).
+  - `AudioPidForVoice(sc)` reverse attribution of a bank voice: position
+    pointer == `&D_800E9F7C[pid].pos` (human table) or `&D_8018EFD8[i].unk18`
+    (doppler entry, pid in `unk30`); otherwise WORLD.
+  - `func_800C9A88` (bank-3 positional engine voice start): pid/kind/ch/char/
+    unk098/bits, plus "bank3 FAILED ... doppler pool full" on NULL.
+  - `func_800C94A4` (human rev voice), `func_800C5E38` (idle voice): pid/kind/bits.
+  - `func_800C1E2C` (doppler + pitch): per-entry, throttled 8 ticks (~133 ms):
+    dist, raw doppler factor, pitch multiplier, unk098, entry unk34, bits.
+  - `func_800C19D0` (range voice update): bank/snd/ch, attributed pid/kind,
+    dist, vol scale, freq scale, pan, reverb, status, bits - only logged on an
+    actual mixer value change.
+  - `func_800C683C` (skid state machine): pid/kind, state old->new, prev bits.
+  - `func_800C9060`/`func_800C90F4`/`func_800C92CC` one-shots: pid/kind/bits, and
+    "sfx-pos FAILED" when the doppler pool is full.
+
+CVar `gNetAudioDebug` (Developer > General checkbox "Netplay Audio Debug"). When on,
+external.c logs through a C-callable bridge `NetAudioLog` (implemented in
+NetPuppet.cpp, SPDLOG_WARN "[AudioDbg] ...") what audio reaches the mixer and from
+which kart:
+- Kart classification for every line: `HUMAN` (this machine's own kart), `CPU`
+  (host-side AI filler), `PUPPET` (remote snapshot-driven kart), via
+  `NetIsPuppetPlayer`/`PLAYER_CPU` bits.
+- Engine voice start (bank-3 positional `func_800C9A88`, human `func_800C94A4`):
+  pid, kind, character, camera index, registered/FAILED (doppler pool full).
+- Doppler/pitch per positional entry (`func_800C1E2C`): pid, kind, distance to
+  camera, raw doppler factor, final pitch multiplier, throttled per entry ~133 ms.
+- Range/volume/freq/pan per voice (`func_800C19D0`): bank, sound id, channel,
+  distance, volume scale, freq scale, pan, attributed pid via position-pointer
+  scan (human table or doppler entry), throttled ~133 ms.
+- Skid state changes (`func_800C683C`): pid, kind, old->new state, soundBits.
+- One-shot sounds: `func_800C9060`, `func_800C90F4`, `func_800C92CC` with pid,
+  kind, soundBits.
+All debug output is gated by the CVar with zero cost/behavior change when off.
 
 # Network puppet audio: plan (engine sounds first, small steps)
 

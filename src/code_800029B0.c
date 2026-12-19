@@ -167,8 +167,12 @@ uintptr_t D_801625F8;
 f32 D_801625FC;
 
 void update_music_volume(s32 target){
-    float volume = (float) target / 127.0f;
-    CVarSetFloat("gMainMusicVolume", volume);
+    // B5 (plans/puppet-audio-plan.md): the L-button cycle must NOT overwrite the
+    // user's Main Music Volume slider. It used to CVarSetFloat("gMainMusicVolume",
+    // target/127) here, and start_race -> func_8028EC98 -> func_800029B0 calls this
+    // with 127 on every race start - overwriting the slider's 0.0 to 1.0 so the
+    // track music came straight back. Scale the L-button target by the slider.
+    float volume = (float) target / 127.0f * CVarGetFloat("gMainMusicVolume", 1.0f);
     audio_set_player_volume(SEQ_PLAYER_LEVEL, volume);
 }
 
