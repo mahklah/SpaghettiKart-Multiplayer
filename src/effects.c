@@ -1527,6 +1527,10 @@ void func_8008FC1C(Player* player) {
         playerIndex = get_player_index_for_player(player);
         player->type = PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU;
         func_80056A94(playerIndex);
+        // v25 net Battle: the ghost bomb tagged someone and vanished. Only the
+        // kart's owner machine announces it (never the relayed peers); the host
+        // relays and every peer clears its puppet ghost state.
+        NetBattleGhostReset(playerIndex);
     }
 }
 

@@ -15,9 +15,13 @@
 #include "engine/network/NetSession.h"
 #include "port/Game.h" // gTrackRegistry, TrackInfo (map-by-map recap names)
 
+extern "C" int NetBattleDebugEnabled(void);
+extern "C" void NetBattleLog(const char* line);
+
 extern "C" {
 #include "defines.h" // PLAYER_EXISTS, NUM_PLAYERS
 #include "main.h"    // gPlayers, Player
+extern s16 gPlayerBalloonCount[]; // v25 net Battle live balloon counts
 }
 
 namespace SK::Net {
@@ -372,6 +376,388 @@ void DrawGrandPrixFinale(NetSession& net) {
     }
 }
 
+// v25 net Battle result board. Drawn on the foreground list (over the vanilla
+// menus) whenever a BattleOver result is valid on this session and this machine
+// stands on a menu - the same lifecycle as the GP finale, except it opens while
+// the still-connected lobby resumes. The next Start wipes the result, so no
+// watermark is needed. A tall hold of any button (~1.2 s) hides the board so a
+// button-mash at the end of a match can never eat it.
+void DrawBattleBoard(NetSession& net) {
+    static bool sDismissed = false;
+    static uint32_t sHoldFrames = 0;
+    static bool sLoggedOnce = false;
+    if (net.GetRole() == Role::Offline || !net.BattleResultValid() || !net.IsBattleMode()) {
+        sDismissed = false;
+        sHoldFrames = 0;
+        sLoggedOnce = false;
+        return;
+    }
+    const bool inScene = gGamestate == RACING || gGamestate == ENDING || gGamestate == CREDITS_SEQUENCE;
+    if (inScene || sDismissed) {
+        return;
+    }
+    static constexpr uint32_t kHoldFramesToDismiss = 72;
+    uint16_t anyHeld = 0;
+    for (int i = 0; i < NUM_PLAYERS; i++) {
+        anyHeld |= gControllers[i].button;
+    }
+    if (anyHeld != 0 || ImGui::IsMouseDown(0)) {
+        if (++sHoldFrames >= kHoldFramesToDismiss) {
+            sDismissed = true;
+            sHoldFrames = 0;
+            return;
+        }
+    } else {
+        sHoldFrames = 0;
+    }
+
+    const uint8_t winnerSlot = net.BattleWinnerSlot();
+    const uint8_t elimCount = net.BattleElimCount();
+    if (!sLoggedOnce) {
+        sLoggedOnce = true;
+        if (NetBattleDebugEnabled()) {
+            char line[160];
+            snprintf(line, sizeof(line), "battle board open role=%d winnerSlot=%d elimCount=%d",
+                     (int) net.GetRole(), (int) winnerSlot, (int) elimCount);
+            NetBattleLog(line);
+        }
+    }
+
+    ImFont* font = ImGui::GetFont();
+    const float win = WindowScale();
+    const float fs = ImGui::GetFontSize() * win * 0.85f;
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
+    const float lineH = LineH(font, fs) + ImGui::GetStyle().ItemSpacing.y;
+
+    // heading + winner + elim header + up to 8 elims + hint = 12.
+    char lines[4 + kMaxPlayers][128];
+    int count = 0;
+    char fallback[24];
+    const char* arenaName = MapNameForHash(net.RaceTrackHash(), 0, fallback, sizeof(fallback));
+    snprintf(lines[count], sizeof(lines[0]), "BATTLE - %s - last kart standing", arenaName);
+    float widest = TextW(font, fs, lines[count]);
+    count++;
+
+    const char* winnerName = "?";
+    uint8_t winnerChar = 0;
+    if (winnerSlot < kMaxPlayers) {
+        const NetSlot& s = net.Slot(winnerSlot);
+        winnerChar = s.character;
+        winnerName = kCharacterNames[winnerChar < kNumCharacters ? winnerChar : 0];
+    }
+    // v26 Battle hit feed: per-kart hit counts only when the hit log option is
+    // on (owner report 2026-12-19: totals dropped, hits conditional).
+    const bool showBattleHits = CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
+    if (showBattleHits) {
+        snprintf(lines[count], sizeof(lines[0]), "WINNER: %s  (%d hits)", winnerName,
+                 (int) net.BattleHitCount(winnerSlot));
+    } else {
+        snprintf(lines[count], sizeof(lines[0]), "WINNER: %s", winnerName);
+    }
+    widest = std::max(widest, TextW(font, fs, lines[count]));
+    count++;
+
+    snprintf(lines[count], sizeof(lines[0]), "eliminated (%d):", (int) elimCount);
+    widest = std::max(widest, TextW(font, fs, lines[count]));
+    count++;
+    for (uint8_t i = 0; i < elimCount && i < kMaxPlayers; i++) {
+        const uint8_t slot = net.BattleElimSlot(i);
+        const char* nm = "?";
+        uint8_t ch = 0;
+        if (slot < kMaxPlayers) {
+            const NetSlot& s = net.Slot(slot);
+            ch = s.character;
+            nm = kCharacterNames[ch < kNumCharacters ? ch : 0];
+        }
+        if (showBattleHits) {
+            snprintf(lines[count], sizeof(lines[0]), "  %d. %s  (%d hits)", (int) i + 1, nm,
+                     (int) net.BattleHitCount(slot));
+        } else {
+            snprintf(lines[count], sizeof(lines[0]), "  %d. %s", (int) i + 1, nm);
+        }
+        widest = std::max(widest, TextW(font, fs, lines[count]));
+        count++;
+    }
+    snprintf(lines[count], sizeof(lines[0]), "HOLD any button to hide - Settings > Multiplayer: again or Leave");
+    widest = std::max(widest, TextW(font, fs, lines[count]));
+    count++;
+
+    const float px = 22.0f * scale;
+    const float py = 16.0f * scale;
+    const float blockW = widest + 2.0f * px;
+    const float blockH = (float) count * lineH + 2.0f * py;
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.12f);
+
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    fg->AddRectFilled(top, ImVec2(top.x + blockW, top.y + blockH),
+                      ImGui::GetColorU32(ImVec4(0.03f, 0.03f, 0.05f, 0.92f)), 10.0f * scale);
+    fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.55f)),
+                10.0f * scale, 0, 1.5f * scale);
+    float y = top.y + py;
+    for (int i = 0; i < count; i++) {
+        ImU32 col;
+        if (i == 0) {
+            col = ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)); // heading
+        } else if (i == 1) {
+            col = ImGui::GetColorU32(CharacterColor(winnerChar)); // winner identity color
+        } else if (i == count - 1) {
+            col = ImGui::GetColorU32(ImVec4(0.62f, 0.64f, 0.70f, 1.0f)); // hint
+        } else {
+            col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        fg->AddText(font, fs, ImVec2(top.x + px, y), col, lines[i]);
+        y += lineH;
+    }
+}
+
+// One row of the Battle balloon board. Mirrors RankRow's ownership rules so
+// the board names the PLAYER (human name, or "CPU" for a filler) exactly like
+// the Versus rank list instead of only the character.
+enum BattleRowStatus {
+    kBattleAlive = 0, // balloons >= 0
+    kBattleGhost = 1, // eliminated, still on the field (ghost-bomb roaming)
+    kBattleDead = 2,  // ghost detonated, the kart vanished (PLAYER_EXISTS cleared)
+};
+struct BattleRow {
+    int pid;
+    uint8_t slot;
+    bool human;
+    uint8_t character;
+    int16_t balloons;
+    uint8_t hits;
+    uint8_t status; // BattleRowStatus
+    char name[kMaxNameLen];
+};
+// Bugfix round 5: an eliminated kart's PLAYER_EXISTS bit is cleared when its
+// ghost bomb detonates (func_8008FC1C; DrainBattleGhost mirrors it on peers),
+// which used to drop its row from the Battle board. Remember every participant
+// of the current Battle by StartSeq so the row survives, labelled GHOST while
+// eliminated-but-present and DEAD once vanished.
+struct BattleParticipants {
+    uint32_t seq = 0; // StartSeq this record belongs to
+    bool seen[kMaxPlayers] = {};
+    uint8_t character[kMaxPlayers] = {};
+    uint8_t slot[kMaxPlayers] = {};
+    bool human[kMaxPlayers] = {};
+    char name[kMaxPlayers][kMaxNameLen] = {};
+};
+BattleParticipants sBattlePart;
+
+// v25 net Battle live HUD: replaces the race rank list (no ranks in a Battle)
+// with a balloon board styled like the Versus ranking list: a rounded badge
+// (balloon count, or OUT), the character in its identity color (Mario red,
+// Luigi green, ...), and the human player's name or "CPU" in the right column -
+// the same colors and layout CollectRows/NetOverlayWindow::Draw use. Every
+// machine already mirrors peer balloon counts (netplay task 9), so both screens
+// show the same table. Rows are sorted live-health-first (more balloons above),
+// so the gold badge marks the kart in the lead.
+void DrawBattleLiveBox(NetSession& net, float win) {
+    BattleRow rows[kMaxPlayers];
+    int rowCount = 0;
+    const uint8_t localSlot = net.LocalSlot();
+    const uint32_t puppetMask = NetPuppet::Instance().PuppetMask();
+    // Fresh Battle (new StartSeq): forget the previous match's participants.
+    if (sBattlePart.seq != net.StartSeq()) {
+        sBattlePart = BattleParticipants{};
+        sBattlePart.seq = net.StartSeq();
+    }
+    for (int pid = 0; pid < NUM_PLAYERS; pid++) {
+        const Player& pl = gPlayers[pid];
+        const bool existsNow = (pl.type & PLAYER_EXISTS) != 0;
+        // First sighting of this kart in this Battle: remember who it is so the
+        // row can outlive the PLAYER_EXISTS clear when the ghost detonates.
+        if (existsNow && !sBattlePart.seen[pid]) {
+            // Same ownership rule as CollectRows: puppethood is about WHO
+            // replicates the kart, ownership comes from the roster slot's used bit.
+            const bool puppet = (puppetMask >> pid) & 1u;
+            const bool humanHere = pid == 0;
+            const uint8_t slot = humanHere ? localSlot : (uint8_t) (pid <= localSlot ? pid - 1 : pid);
+            sBattlePart.seen[pid] = true;
+            sBattlePart.character[pid] = (uint8_t) (pl.characterId & (kNumCharacters - 1));
+            sBattlePart.slot[pid] = slot;
+            const char* nm = net.Slot(slot).name;
+            if ((puppet || humanHere) && net.Slot(slot).used && nm != nullptr && nm[0] != 0) {
+                sBattlePart.human[pid] = true;
+                strncpy(sBattlePart.name[pid], nm, kMaxNameLen - 1);
+                sBattlePart.name[pid][kMaxNameLen - 1] = 0;
+            } else {
+                sBattlePart.human[pid] = false;
+                sBattlePart.name[pid][0] = 0;
+            }
+        }
+        if (!sBattlePart.seen[pid]) {
+            continue; // not part of this Battle (empty grid tile or fresh battle)
+        }
+        BattleRow& row = rows[rowCount++];
+        row.pid = pid;
+        row.character = sBattlePart.character[pid];
+        row.slot = sBattlePart.slot[pid];
+        row.human = sBattlePart.human[pid];
+        memcpy(row.name, sBattlePart.name[pid], kMaxNameLen);
+        row.balloons = gPlayerBalloonCount[pid];
+        row.hits = net.BattleHitCount(row.slot); // v26 Battle hit feed: hits LANDED
+        // Bugfix round 5: eliminated karts stay on the board - GHOST while the
+        // kart is still on the field (ghost-bomb roaming), DEAD once the ghost
+        // detonated and PLAYER_EXISTS got cleared (func_8008FC1C).
+        if (!existsNow) {
+            row.status = (uint8_t) kBattleDead;
+        } else if (row.balloons < 0) {
+            row.status = (uint8_t) kBattleGhost;
+        } else {
+            row.status = (uint8_t) kBattleAlive;
+        }
+    }
+    // Standings order: alive karts above eliminated ones, more balloons first
+    // (same descending feel as the rank list), ghosts above dead, stable by
+    // playerId on ties.
+    std::sort(rows, rows + rowCount, [](const BattleRow& a, const BattleRow& b) {
+        if (a.status != b.status) {
+            return a.status < b.status; // alive (0) < ghost (1) < dead (2)
+        }
+        if (a.status == (uint8_t) kBattleAlive && a.balloons != b.balloons) {
+            return a.balloons > b.balloons;
+        }
+        return a.pid < b.pid;
+    });
+
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize() * win;
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
+    const float lineH = LineH(font, fs);
+    const float rowH = lineH * 1.85f;
+    const float rowGap = 4.0f * scale;
+    const float pad = 10.0f * scale;
+    const float colGap = 12.0f * scale;
+    // Badge must fit the "GHOST"/"DEAD" labels for an eliminated kart. The badge
+    // column stays always; the "Balloons" caption row labels it so it cannot be
+    // mistaken for the hit column.
+    const float elimW = std::max(TextW(font, fs, "GHOST"), TextW(font, fs, "DEAD")) + 6.0f * scale;
+    const float badge = std::max(rowH * 1.1f, elimW);
+    const float badgeColW = std::max(badge, TextW(font, fs, "Balloons"));
+
+    float charColW = 0.0f;
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        charColW = std::max(charColW, TextW(font, fs, kCharacterNames[c]));
+    }
+    float nameColW = TextW(font, fs, "CPU");
+    for (int i = 0; i < rowCount; i++) {
+        if (rows[i].human) {
+            nameColW = std::max(nameColW, TextW(font, fs, rows[i].name));
+        }
+    }
+    const bool showBattleHits = CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
+    // Hits column only when the Battle hit log option is enabled.
+    const float hitsColW = showBattleHits ? std::max(TextW(font, fs, "Hits"), TextW(font, fs, "999")) : 0.0f;
+    char header[48];
+    snprintf(header, sizeof(header), "BATTLE");
+    const float headerW = TextW(font, fs, header);
+
+    const float contentW = badgeColW + colGap + charColW + colGap + nameColW +
+                           (showBattleHits ? colGap + hitsColW : 0.0f);
+    const float panelW = std::max(contentW, headerW + ImGui::GetStyle().WindowPadding.x * 2.0f) + 2.0f * pad;
+    const float panelH = (lineH + ImGui::GetStyle().ItemSpacing.y) * 2.0f + ImGui::GetStyle().ItemSpacing.y +
+                         6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) + 2.0f * pad;
+
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 16.0f * scale,
+                                   ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale));
+    ImGui::SetNextWindowSize(ImVec2(panelW, panelH));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(colGap, rowGap));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.82f));
+    if (ImGui::Begin("##NetBattleList", nullptr, flags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float left = ImGui::GetCursorScreenPos().x;
+        DrawScaledText(dl, font, fs, header, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        ImGui::Dummy(ImVec2(0.0f, lineH));
+        // Column captions (muted, like the rank list's "Players" line):
+        // "Balloons" always labels the balloon-count badge column; "Hits" only
+        // when the Battle hit log option is on.
+        const float capY = ImGui::GetCursorScreenPos().y;
+        dl->AddText(font, fs, ImVec2(left, capY),
+                    ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Balloons");
+        if (showBattleHits) {
+            dl->AddText(font, fs, ImVec2(left + badgeColW + colGap + charColW + colGap + nameColW + colGap, capY),
+                        ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Hits");
+        }
+        ImGui::Dummy(ImVec2(0.0f, lineH));
+        for (int i = 0; i < rowCount; i++) {
+            const BattleRow& row = rows[i];
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+
+            // Row band for this machine's own kart so you can find yourself.
+            if (row.pid == 0) {
+                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + panelW - 2.0f * pad, rowMin.y + rowH),
+                                  ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.16f)), 4.0f * scale);
+            }
+
+            // Balloon badge: rounded square, live count, or GHOST (eliminated,
+            // ghost bomb still roaming) / DEAD (ghost detonated, kart vanished).
+            // Gold marks the kart in the lead (alive with the most balloons),
+            // violet marks a ghost, dark red a dead kart, dark blue-grey a live.
+            const bool leading = i == 0 && row.status == (uint8_t) kBattleAlive;
+            const ImU32 badgeBg = ImGui::GetColorU32(
+                leading ? ImVec4(1.0f, 0.78f, 0.15f, 1.0f)
+                        : (row.status == (uint8_t) kBattleDead
+                               ? ImVec4(0.38f, 0.16f, 0.16f, 1.0f)
+                               : (row.status == (uint8_t) kBattleGhost ? ImVec4(0.30f, 0.24f, 0.48f, 1.0f)
+                                                                      : ImVec4(0.22f, 0.24f, 0.32f, 1.0f))));
+            const ImU32 badgeFg = ImGui::GetColorU32(
+                leading ? ImVec4(0.08f, 0.06f, 0.0f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            const ImVec2 badgeMin = rowMin;
+            const ImVec2 badgeMax = ImVec2(rowMin.x + badge, rowMin.y + rowH);
+            dl->AddRectFilled(badgeMin, badgeMax, badgeBg, 4.0f * scale);
+            char badgeText[8];
+            if (row.status == (uint8_t) kBattleDead) {
+                snprintf(badgeText, sizeof(badgeText), "DEAD");
+            } else if (row.status == (uint8_t) kBattleGhost) {
+                snprintf(badgeText, sizeof(badgeText), "GHOST");
+            } else {
+                // count is the highest present index (0..2); live balloons = +1.
+                snprintf(badgeText, sizeof(badgeText), "%d", (int) row.balloons + 1);
+            }
+            const ImVec2 badgeSize(TextW(font, fs, badgeText), lineH);
+            dl->AddText(font, fs,
+                        ImVec2(badgeMin.x + (badge - badgeSize.x) * 0.5f, badgeMin.y + (rowH - badgeSize.y) * 0.5f),
+                        badgeFg, badgeText);
+
+            // Column 2: character in its identity color (Mario red, Luigi green,
+            // ...). Column 3: the human player's name (light blue), or "CPU"
+            // (grey) for a filler - exactly the Versus rank list's columns.
+            const ImU32 charCol = ImGui::GetColorU32(CharacterColor(row.character));
+            const float charX = left + badgeColW + colGap;
+            const ImU32 nameCol = ImGui::GetColorU32(row.human ? ImVec4(0.72f, 0.92f, 1.0f, 1.0f)
+                                                               : ImVec4(0.55f, 0.56f, 0.60f, 1.0f));
+            const float nameX = charX + charColW + colGap;
+            const float textY = rowMin.y + (rowH - lineH) * 0.5f;
+            dl->AddText(font, fs, ImVec2(charX, textY), charCol, kCharacterNames[row.character]);
+            dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
+            // Column 4 (only when the hit log option is on): hits LANDED this
+            // match (v26 hit feed), muted gold when > 0, grey at 0.
+            if (showBattleHits) {
+                const float hitsX = nameX + nameColW + colGap;
+                char hitsText[8];
+                snprintf(hitsText, sizeof(hitsText), "%d", (int) row.hits);
+                dl->AddText(font, fs, ImVec2(hitsX, textY),
+                            ImGui::GetColorU32(row.hits > 0 ? ImVec4(1.0f, 0.85f, 0.35f, 1.0f)
+                                                            : ImVec4(0.55f, 0.56f, 0.60f, 1.0f)),
+                            hitsText);
+            }
+
+            // Advance the cursor a full row; all content was absolute-drawn.
+            ImGui::Dummy(ImVec2(panelW - 2.0f * pad, rowH));
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+}
+
 // Championship totals, one row per CHARACTER, drawn inside the top-left box:
 // "Luigi 14" means the kart's points, whoever is driving it right now. All text
 // in the panel is drawn through the font API at fs, so width measurement has to
@@ -461,6 +847,45 @@ void DrawFinishRows(NetSession& net, ImFont* font, float fs) {
     }
 }
 
+// Bugfix round 5: big centred "Playername WINS" during the timed Battle win
+// ceremony (NetSession holds the exit until wait -> banner -> wait). Drawn on
+// the foreground list so it sits over the race scene; the session's battle
+// clock drives the window, both machines stage the same sequence.
+void DrawBattleWinBanner(NetSession& net) {
+    if (!net.IsBattleMode() || !net.BattleWinBannerActive()) {
+        return;
+    }
+    const uint8_t winnerSlot = net.BattleWinnerSlot();
+    const NetSlot& s = net.Slot(winnerSlot < kMaxPlayers ? winnerSlot : 0);
+    const char* winnerName = "?";
+    if (winnerSlot < kMaxPlayers) {
+        if (s.used && s.name[0] != 0) {
+            winnerName = s.name; // the human player's name ("Playname")
+        } else {
+            const uint8_t ch = s.character;
+            winnerName = kCharacterNames[ch < kNumCharacters ? ch : 0];
+        }
+    }
+    char text[64];
+    snprintf(text, sizeof(text), "%s WINS", winnerName);
+    ImFont* font = ImGui::GetFont();
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * WindowScale();
+    const float size = ImGui::GetFontSize() * 2.4f * WindowScale();
+    const ImVec2 sz(TextW(font, size, text), LineH(font, size));
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const float x = vp.x + (vs.x - sz.x) * 0.5f;
+    const float y = vp.y + (vs.y - sz.y) * 0.5f;
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const float padX = 34.0f * scale;
+    const float padY = 18.0f * scale;
+    fg->AddRectFilled(ImVec2(x - padX, y - padY), ImVec2(x + sz.x + padX, y + sz.y + padY),
+                      ImGui::GetColorU32(ImVec4(0.02f, 0.02f, 0.04f, 0.78f)), 12.0f * scale);
+    fg->AddRect(ImVec2(x - padX, y - padY), ImVec2(x + sz.x + padX, y + sz.y + padY),
+                ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.75f)), 12.0f * scale, 0, 2.0f * scale);
+    fg->AddText(font, size, ImVec2(x, y), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)), text);
+}
+
 // Big finish-line countdown, dead centre and larger than the rest of the HUD, so
 // a driver with their eyes on the track still sees how long is left to improve.
 // Drawn on the foreground list: it is session state, not part of the race scene.
@@ -528,6 +953,42 @@ uint64_t SteadyMs() {
         .count();
 }
 
+// Shared join/leave + Battle-hit banner stack: top-RIGHT (owner report
+// 2026-12-19), right-aligned and scaled with the window like every other HUD
+// panel (font drawn through the font API at fs * WindowScale, not ImGui's
+// widget-size text). Newest line at the bottom of the stack, fading over the
+// last quarter of the line lifetime.
+void DrawFeedBanners() {
+    const auto& lines = NetFeed::Instance().Lines();
+    if (lines.empty()) {
+        return;
+    }
+    ImFont* font = ImGui::GetFont();
+    const float win = WindowScale();
+    const float fs = ImGui::GetFontSize() * win;
+    const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
+    const float lineH = LineH(font, fs);
+    const float px = 14.0f * scale;
+    const float py = 7.0f * scale;
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const float rightEdge = vp.x + vs.x - 16.0f * scale;
+    float y = vp.y + 16.0f * scale;
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const uint64_t now = SteadyMs();
+    for (const FeedLine& line : lines) {
+        const uint64_t age = now - line.bornMs;
+        const uint64_t life = NetFeed::LineLifetimeMs();
+        const float fade = age > life * 3 / 4 ? 1.0f - (float) (age - life * 3 / 4) / (float) (life / 4) : 1.0f;
+        const float w = TextW(font, fs, line.text.c_str());
+        const float x = rightEdge - w;
+        fg->AddRectFilled(ImVec2(x - px, y - py), ImVec2(x + w + px, y + lineH + py),
+                          ImGui::GetColorU32(ImVec4(0.02f, 0.02f, 0.04f, 0.78f * fade)), 6.0f * scale);
+        fg->AddText(font, fs, ImVec2(x, y), ImGui::GetColorU32(ImVec4(1.0f, 0.92f, 0.55f, fade)), line.text.c_str());
+        y += lineH + py * 2.0f + 8.0f * scale;
+    }
+}
+
 } // namespace
 
 void NetOverlayWindow::Draw() {
@@ -553,6 +1014,12 @@ void NetOverlayWindow::Draw() {
     if (!SessionRacesHere(net)) {
         DrawGrandPrixFinale(net);
     }
+    // v25 net Battle result board: same lifecycle as the GP finale (a game
+    // event that opens once the match ended and this machine is back on a
+    // menu), independent of the overlay visibility toggle.
+    DrawBattleBoard(net);
+    // Bugfix round 5: big "Playername WINS" during the timed win ceremony.
+    DrawBattleWinBanner(net);
 
     if (!IsVisible()) {
         return;
@@ -560,6 +1027,16 @@ void NetOverlayWindow::Draw() {
     NetFeed::Instance().Prune();
 
     if (!SessionRacesHere(net)) {
+        SyncVisibilityConsoleVariable();
+        return;
+    }
+
+    // v25 net Battle: no race ranks exist in a Battle - the overlay shows the
+    // balloon board instead of the rank list (rank suppression, task 12).
+    if (net.IsBattleMode()) {
+        DrawBattleLiveBox(net, WindowScale());
+        // Keep the join/leave + hit banners working on top of the battle box.
+        DrawFeedBanners();
         SyncVisibilityConsoleVariable();
         return;
     }
@@ -700,28 +1177,8 @@ void NetOverlayWindow::Draw() {
         DrawFinishCountdown(net, scale, ImGui::GetMainViewport()->WorkPos.y + 96.0f * scale);
     }
 
-    // ---- top-center: join/leave banners ----
-    const auto& lines = NetFeed::Instance().Lines();
-    if (!lines.empty()) {
-        const float cx = ImGui::GetMainViewport()->WorkPos.x + ImGui::GetMainViewport()->WorkSize.x * 0.5f;
-        float y = ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale;
-        ImDrawList* fg = ImGui::GetForegroundDrawList();
-        const uint64_t now = SteadyMs();
-        for (const FeedLine& line : lines) {
-            const uint64_t age = now - line.bornMs;
-            const uint64_t life = NetFeed::LineLifetimeMs();
-            // Hold full alpha, then fade over the last quarter of the lifetime.
-            const float fade = age > life * 3 / 4 ? 1.0f - (float) (age - life * 3 / 4) / (float) (life / 4) : 1.0f;
-            const ImVec2 size = ImGui::CalcTextSize(line.text.c_str());
-            const ImVec2 pos(cx - size.x * 0.5f, y);
-            const float px = 14.0f * scale;
-            const float py = 7.0f * scale;
-            fg->AddRectFilled(ImVec2(pos.x - px, pos.y - py), ImVec2(pos.x + size.x + px, pos.y + size.y + py),
-                              ImGui::GetColorU32(ImVec4(0.02f, 0.02f, 0.04f, 0.78f * fade)), 6.0f * scale);
-            fg->AddText(pos, ImGui::GetColorU32(ImVec4(1.0f, 0.92f, 0.55f, fade)), line.text.c_str());
-            y += size.y + py * 2.0f + 8.0f * scale;
-        }
-    }
+    // ---- join/leave banners (top-right, window-scaled) ----
+    DrawFeedBanners();
 
     SyncVisibilityConsoleVariable();
 }

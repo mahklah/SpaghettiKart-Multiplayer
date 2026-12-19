@@ -21,6 +21,7 @@ PlayerBombKart::PlayerBombKart() {
 }
 
 void PlayerBombKart::Draw(size_t playerId, s32 cameraId) { // render_player_bomb_kart
+    _playerId = playerId; // v25 net Battle: own kart orientation in LoadMtx
     Player* player = &gPlayerOne[playerId];
     if (state != PlayerBombKartState::DISABLED) {
         pos.x = player->pos[0];
@@ -127,7 +128,11 @@ void PlayerBombKart::LoadMtx(s32 cameraId) { // func_800568A0
     Mat4 mtx;
     Player* player;
 
-    player = &gPlayerOne[cameraId];
+    // v25 net Battle: orient the bomb with the kart that owns it. Offline the
+    // cameraId and playerId coincide for the 4 split screens, so this is
+    // byte-identical; in a net battle cameraId 0 draws all 8 rows and
+    // _playerId (set by Draw) is the only correct kart.
+    player = &gPlayerOne[_playerId];
     D_80183E50[0] = pos.x;
     D_80183E50[1] = surfaceHeight + 0.8;
     D_80183E50[2] = pos.z;

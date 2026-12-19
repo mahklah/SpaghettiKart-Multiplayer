@@ -169,6 +169,7 @@ void RegisterTracks(Registry<TrackInfo>& r) {
         .DebugName = "block",
         .Length = "",
         .MinimapTexture = minimap_block_fort,
+        .Battle = true,
     };
 
     r.Add(info, []() { GetWorld()->SetCurrentTrack(std::make_unique<BlockFort>()); });
@@ -179,6 +180,7 @@ void RegisterTracks(Registry<TrackInfo>& r) {
         .DebugName = "skyscraper",
         .Length = "",
         .MinimapTexture = minimap_skyscraper,
+        .Battle = true,
     };
 
     r.Add(info, []() { GetWorld()->SetCurrentTrack(std::make_unique<Skyscraper>()); });
@@ -189,6 +191,7 @@ void RegisterTracks(Registry<TrackInfo>& r) {
         .DebugName = "deck",
         .Length = "",
         .MinimapTexture = minimap_double_deck,
+        .Battle = true,
     };
 
     r.Add(info, []() { GetWorld()->SetCurrentTrack(std::make_unique<DoubleDeck>()); });
@@ -209,6 +212,7 @@ void RegisterTracks(Registry<TrackInfo>& r) {
         .DebugName = "doughnut",
         .Length = "",
         .MinimapTexture = minimap_big_donut,
+        .Battle = true,
     };
 
     r.Add(info, []() { GetWorld()->SetCurrentTrack(std::make_unique<BigDonut>()); });

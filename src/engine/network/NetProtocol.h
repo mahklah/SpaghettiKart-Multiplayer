@@ -27,7 +27,34 @@
 namespace SK::Net {
 
 constexpr uint16_t kDefaultPort = 23516;
-constexpr uint8_t kProtocolVersion = 24; // v24: puppet engine audio: flags2 bit1 THROTTLE + enginePitch field
+// v25: net Battle - StatePayload balloons/balloonStatus/battleAlpha + flags2
+// ghost bits, BattleOver/BattleGhost packets, HandoffPayload balloon seeding.
+// v26: Battle hit feed - ItemEvent::BattleHit reuses EventPayload in the
+// existing relayed Event stream (slot = attacker, targetSlot = victim,
+// itemId = cause NetItem or kBattleHitStar/kBattleHitGhostBomb, extra = emitter
+// localSlot as echo-origin tag); no packet type change.
+// v27: Battle hit log is a HOST (server) setting: battleHitLog byte rides on
+// LobbyPayload + StartPayload, guests adopt it; no client-side toggle.
+constexpr uint8_t kProtocolVersion = 27;
+// v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
+// race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
+// kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
+// Pure helpers so the window math is pinned in net_selfcheck.
+constexpr uint64_t kBattleWinLeadMs = 2500;
+constexpr uint64_t kBattleWinShowMs = 3500;
+constexpr uint64_t kBattleWinTailMs = 2500;
+inline bool BattleWinBannerWindow(uint64_t elapsedMs) {
+    return elapsedMs >= kBattleWinLeadMs && elapsedMs < kBattleWinLeadMs + kBattleWinShowMs;
+}
+inline bool BattleWinExitWindow(uint64_t elapsedMs) {
+    return elapsedMs >= kBattleWinLeadMs + kBattleWinShowMs + kBattleWinTailMs;
+}
+// Battle hit cause codes beyond the NetItem ids (10 = star, 12 = ghost bomb,
+// 13 = hard kart bump spinout; 11 is Boo in NetItem so the gaps stay readable
+// next to it).
+constexpr uint8_t kBattleHitStar = 10;
+constexpr uint8_t kBattleHitGhostBomb = 12;
+constexpr uint8_t kBattleHitBump = 13;
 constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
 
 // FIXED net race pacing (2026-12-16). The simulation advances once per rendered
@@ -252,6 +279,8 @@ enum class PacketType : uint8_t {
     Rename = 19, // client -> host: rename this slot (lobby name edit). The host
                  // updates the slot's roster name and rebroadcasts the Lobby, so
                  // every machine sees the new name without a rejoin.
+    BattleOver = 20, // host -> all: net Battle decided (winner slot + elimination order)
+    BattleGhost = 21, // all -> host -> all: ghost-bomb kart reset/left (slot)
 };
 
 enum class GameMode : uint8_t { GrandPrix = 0, Battle = 1 };
@@ -286,6 +315,14 @@ enum class ItemEvent : uint8_t {
                   // "I hit him and he didn't react": previously each machine
                   // judged the contact on its own pose and the other kart's
                   // reaction never crossed the wire.
+    BattleHit = 9, // v26 Battle hit feed: the victim's owner machine (which
+                   // resolves Battle damage) announces one landed hit so every
+                   // peer can show "X hit Y with <cause>" and bump its hit
+                   // counters. slot = attacker, targetSlot = victim, itemId =
+                   // cause (NetItem id, kBattleHitStar, kBattleHitGhostBomb),
+                   // extra = emitter's localSlot (echo-origin tag so the sender
+                   // ignores its own relayed echo). No gameplay change: damage
+                   // is still resolved locally on the owner machine.
 };
 
 // Wire ids for replicated item entities; values match the game's ITEMS enum.
@@ -337,6 +374,15 @@ inline uint32_t Fnv1a(const char* s) {
         h *= 16777619u;
     }
     return h;
+}
+
+// The four Battle arenas, by FNV-1a resource name. The host validates a
+// StartBattle against this set so a stale lobby pick (e.g. a race track left
+// selected after switching from Versus) can never launch a battle on a course
+// that has no balloons or battle spawns. Unit-testable in net_selfcheck.
+inline bool IsBattleArenaHash(uint32_t h) {
+    return h == Fnv1a("mk:block_fort") || h == Fnv1a("mk:skyscraper") || h == Fnv1a("mk:double_deck") ||
+           h == Fnv1a("mk:big_donut");
 }
 
 // ------------------------------------------------------------------- streams
@@ -436,6 +482,9 @@ struct LobbyPayload {
     uint8_t gameMode; // GameMode
     uint32_t trackId;
     uint8_t cpuCount; // host's current AI-opponent pick, so guests can display it
+    // v27: battle hit log is the HOST's session setting (server setting, guests
+    // adopt it, no client toggle).
+    uint8_t battleHitLog;
     LobbySlot slots[kMaxPlayers];
 };
 
@@ -467,6 +516,10 @@ struct StartPayload {
     // races at the same speed. Appended at the end so old aggregate initialisers
     // in the self-check stay valid.
     uint16_t ccSpeedTenths;
+    // v27: the host's Battle hit log setting (0 off, 1 on). Appended at the end
+    // so old aggregate initialisers in the self-check stay valid; guests adopt
+    // it on receipt (also stamped on mid-race Takeover replays).
+    uint8_t battleHitLog;
 };
 
 struct StatePayload {
@@ -485,6 +538,13 @@ struct StatePayload {
                         // reads it every frame (func_800C5D04 / func_800C6108), and a
                         // puppet skips the movement path that sets it, so its engine
                         // voice never rose/stopped like a CPU kart's.
+                        // v25 battle bits:
+                        //   bit2 PLAYER_UNKNOWN_0x40 (ghost-bomb active: kart model
+                        //        hidden, bomb sprite drawn, items blocked)
+                        //   bit3 LOSE_BATTLE_EFFECT trigger (fade-out after last balloon)
+                        //   bit4 BECOME_BOMB_EFFECT trigger (fade-in of the ghost bomb)
+                        //   bit5 BECOME_INVISIBLE kartProp (particles cleared)
+                        //   bit6 PLAYER_CINEMATIC_MODE (eliminated/out of the match)
     uint8_t windowItem; // NetItem id in the kart's item window (0 = empty). The
                         // window, not the actors, is the inventory between
                         // pickup and use - the Boo steal reads this mirror.
@@ -536,6 +596,18 @@ struct StatePayload {
     // Stored clamped to 0..65535 (u16); 4 units per engine-pitch notch is
     // below what the 50 Hz audio mixer can resolve anyway.
     uint16_t enginePitch;
+    // v25 battle: the owner's balloon count (gPlayerBalloonCount, -1 = out of
+    // balloons through 2 = all three up). Only meaningful in a Battle; 0
+    // outside it (the value never affects Versus/GP consumers).
+    int8_t balloons;
+    // v25 battle: the three gPlayerBalloonStatus slots, packed low byte per slot
+    // (slot k in bits 2k..2k+1: 0 gone, 1 present, 2 departing). Lets a peer
+    // mirror the exact pop animation (which balloon is departing) instead of
+    // guessing from the count alone.
+    uint8_t balloonStatus;
+    // v25 battle: owner's fade alpha for the ghost-bomb transition (player->
+    // alpha, 0..255). Mirrors the translucent fade-out of an eliminated kart.
+    uint8_t battleAlpha;
 };
 
 // One-shot briefing for a client that joins a race already in progress: the
@@ -551,6 +623,11 @@ struct HandoffPayload {
     int16_t angY;       // yaw, binary angle
     int32_t x, y, z;    // world position of the kart right now
     int32_t speed;      // 16.16
+    // v25 battle: the taken-over kart's balloon count (gPlayerBalloonCount,
+    // -1 eliminated..2 live; unused 0 outside Battle). A joiner seeds its own
+    // balloon statuses from this so it starts with the same balloons the kart
+    // was carrying instead of always 3 fresh ones.
+    int8_t balloons;
 };
 
 struct EventPayload {
@@ -726,6 +803,25 @@ struct GpOverPayload {
     uint32_t pointsByChar[kNumCharacters]; // final championship totals per character
 };
 
+// ---- Netplay Battle (v25) ----------------------------------------------------
+// A Battle is a host-arbitrated match on one of the four battle arenas. Balloon
+// state, fade alpha and the ghost-bomb flags live per-kart on the owner's
+// machine and ride the existing State snapshot byte-for-byte (see StatePayload
+// v25 fields). Only the match END is host-decided: the host is the one machine
+// that sees every kart's balloon count, so it alone names the winner and
+// broadcasts the elimination order. Clients never pick a winner themselves.
+struct BattleOverPayload {
+    uint8_t winnerSlot;                 // lobby slot of the last kart standing
+    uint8_t elimCount;                  // how many karts were eliminated (0..7)
+    uint8_t elimSlots[kMaxPlayers];     // elimination order, kNoSlot-padded
+};
+// all -> host -> all: a ghost-bomb kart just reset/left the field (it tagged a
+// kart and vanished via func_8008FC1C). The host relays it; every machine
+// clears the matching puppet's ghost flag/alpha/display.
+struct BattleGhostPayload {
+    uint8_t slot;                       // lobby slot of the ghost that reset
+};
+
 // Add one race's points to the running totals. placeByChar[c] is that character's
 // finish place (0 = winner) or kNoSlot if it was not on the grid; any other
 // out-of-range value scores nothing. Pure: the scoreboard arithmetic is
@@ -797,6 +893,75 @@ inline uint8_t GpStandingsOrder(const uint32_t totalsByChar[kNumCharacters], con
     return n;
 }
 
+// ---- Netplay Battle pure helpers (v25) ---------------------------------------
+// Mirror the engine's balloon bookkeeping without needing the game headers so
+// the scoring/replication core stays unit-testable in net_selfcheck.
+//
+// Vanilla pop_player_balloon (code_80057C60.c): gPlayerBalloonCount starts at 2
+// (all three balloons present: index 2,1,0) and each pop marks that balloon
+// departing (status |= 2) then decrements. A count below 0 means the kart is
+// out of balloons -> eliminated (func_8008FD4C -> LOSE_BATTLE_EFFECT).
+// prev/next are counts (-1 eliminated through 2 live). Returns the balloon index
+// that just started departing, or -1 if no pop happened (no decrement).
+inline int8_t BattlePopIndex(int8_t prev, int8_t next) {
+    if (next < prev && next >= -1 && prev >= 0 && prev <= 3) {
+        return prev; // the balloon at the old count index went departing
+    }
+    return -1;
+}
+
+// Mirror vanilla update_player_battle_status: scan the present karts that are
+// still live (balloons >= 0). alive == 1 -> that kart wins; alive == 0 -> the
+// first eliminated kart (vanilla's fallback when a simultaneous wipe took the
+// field down) wins. Returns the winning index, or -1 while the match continues.
+// present[i] marks karts on the field (PLAYER_EXISTS); eliminated karts have
+// balloons < 0. All karts in the vanilla scan have PLAYER_CINEMATIC_MODE set
+// once out, which the owner machine mirrors; this pure helper only keys on
+// balloons so it stays verifiable without the engine's Player struct.
+inline int8_t BattleWinner(const int8_t balloons[kMaxPlayers], const bool present[kMaxPlayers]) {
+    int8_t alive[kMaxPlayers];
+    int8_t aliveCount = 0;
+    int8_t firstDead = -1;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        if (!present[i]) {
+            continue;
+        }
+        if (balloons[i] < 0) {
+            if (firstDead < 0) {
+                firstDead = (int8_t) i;
+            }
+        } else {
+            alive[aliveCount++] = (int8_t) i;
+        }
+    }
+    if (aliveCount == 1) {
+        return alive[0];
+    }
+    if (aliveCount == 0) {
+        return firstDead;
+    }
+    return -1;
+}
+
+// Serialization for the two v25 Battle packets.
+inline void Write(ByteWriter& w, const BattleOverPayload& p) {
+    w.u8(p.winnerSlot);
+    w.u8(p.elimCount);
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        w.u8(p.elimSlots[i]);
+    }
+}
+inline void Read(ByteReader& r, BattleOverPayload& p) {
+    p.winnerSlot = r.u8();
+    p.elimCount = r.u8();
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.elimSlots[i] = r.u8();
+    }
+}
+
+inline void Write(ByteWriter& w, const BattleGhostPayload& p) { w.u8(p.slot); }
+inline void Read(ByteReader& r, BattleGhostPayload& p) { p.slot = r.u8(); }
+
 // ------------------------------------------------------------- serialization
 
 inline void Write(ByteWriter& w, const HelloPayload& p) {
@@ -846,6 +1011,7 @@ inline void Write(ByteWriter& w, const LobbyPayload& p) {
     w.u8(p.gameMode);
     w.u32(p.trackId);
     w.u8(p.cpuCount);
+    w.u8(p.battleHitLog);
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Write(w, p.slots[i]);
     }
@@ -855,6 +1021,7 @@ inline void Read(ByteReader& r, LobbyPayload& p) {
     p.gameMode = r.u8();
     p.trackId = r.u32();
     p.cpuCount = r.u8();
+    p.battleHitLog = r.u8();
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Read(r, p.slots[i]);
     }
@@ -869,6 +1036,7 @@ inline void Write(ByteWriter& w, const StartPayload& p) {
     w.u8(p.gpRaceIndex);
     w.u8(p.clientServer);
     w.u16(p.ccSpeedTenths);
+    w.u8(p.battleHitLog);
 }
 inline void Read(ByteReader& r, StartPayload& p) {
     p.gameMode = r.u8();
@@ -879,6 +1047,7 @@ inline void Read(ByteReader& r, StartPayload& p) {
     p.gpRaceIndex = r.u8();
     p.clientServer = r.u8();
     p.ccSpeedTenths = r.u16();
+    p.battleHitLog = r.u8();
 }
 
 inline void Write(ByteWriter& w, const StatePayload& p) {
@@ -904,6 +1073,9 @@ inline void Write(ByteWriter& w, const StatePayload& p) {
     w.u8(p.driftState);
     w.u8(p.driftTimer);
     w.u16(p.enginePitch);
+    w.u8((uint8_t) p.balloons);   // v25 battle: gPlayerBalloonCount (-1..2)
+    w.u8(p.balloonStatus);        // v25 battle: packed 3x2-bit status
+    w.u8(p.battleAlpha);          // v25 battle: fade alpha
 }
 inline void Read(ByteReader& r, StatePayload& p) {
     p.slot = r.u8();
@@ -928,6 +1100,9 @@ inline void Read(ByteReader& r, StatePayload& p) {
     p.driftState = r.u8();
     p.driftTimer = r.u8();
     p.enginePitch = r.u16();
+    p.balloons = (int8_t) r.u8();
+    p.balloonStatus = r.u8();
+    p.battleAlpha = r.u8();
 }
 
 inline void Write(ByteWriter& w, const HandoffPayload& p) {
@@ -942,6 +1117,7 @@ inline void Write(ByteWriter& w, const HandoffPayload& p) {
     w.i32(p.y);
     w.i32(p.z);
     w.i32(p.speed);
+    w.u8((uint8_t) p.balloons);   // v25 battle: taken-over kart's balloon count
 }
 inline void Read(ByteReader& r, HandoffPayload& p) {
     p.slot = r.u8();
@@ -955,6 +1131,7 @@ inline void Read(ByteReader& r, HandoffPayload& p) {
     p.y = r.i32();
     p.z = r.i32();
     p.speed = r.i32();
+    p.balloons = (int8_t) r.u8();
 }
 
 inline void Write(ByteWriter& w, const EventPayload& p) {

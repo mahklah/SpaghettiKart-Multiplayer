@@ -37,6 +37,13 @@ void func_802903B0(void);
 void func_802909F0(void);
 void func_80290B14(void);
 
+// v26 Battle hit feed cause ids for the C side (mirror NetProtocol.h
+// kBattleHitStar / kBattleHitGhostBomb / kBattleHitBump). Item causes are the
+// plain ITEM_* ids.
+#define NET_BATTLE_HIT_STAR 10
+#define NET_BATTLE_HIT_GHOST_BOMB 12
+#define NET_BATTLE_HIT_BUMP 13
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -119,6 +126,27 @@ int NetHostGuestKart(s32 playerId);
 // machinery that ENDS the race on that machine, so it must run for this kart as if
 // it were human (the inverse of NetHostGuestKart). (NetPuppet.cpp)
 int NetCsClientOwnKart(s32 playerId);
+// Netplay battle diagnostic (implemented in NetPuppet.cpp): zero-cost guard so
+// callers only format/snprintf a line when the gNetBattleDebug cvar is on.
+int NetBattleDebugEnabled(void);
+void NetBattleLog(const char* line);
+// v25 net Battle: a ghost bomb just reset (func_8008FC1C tagged someone and
+// vanished). Only the kart's OWNER machine broadcasts; peers clear the puppet
+// on ConsumeBattleGhost (NetPuppet.cpp).
+void NetBattleGhostReset(s32 playerId);
+// v26 net Battle hit feed: a landed hit between two karts. The victim's owner
+// machine emits; attackerPid/victimPid are playerIds, cause is a NetItem id or
+// kBattleHitStar/kBattleHitGhostBomb/kBattleHitBump. Battle netplay only; no
+// gameplay change, just the banner + per-kart hit counters (NetPuppet.cpp).
+void NetReportBattleHit(s32 attackerPid, s32 victimPid, s32 cause);
+// v27 Battle bump: the contact partner of a kart, recorded by the kart-vs-kart
+// collision  so a hard-speed spinout (func_8002B9CC) can announce it. Defined
+// in race_logic.c.
+extern s32 gBattleBumpPartnerPid[];
+// v25 net Battle exit seam: true once when a Battle result is in
+// (HostFinishBattle / BattleOver received) and the race scene should drop back
+// to the live lobby (implemented in NetPuppet.cpp; consumes the session flag).
+int NetBattleShouldExitToLobby(void);
 #ifdef __cplusplus
 }
 #endif

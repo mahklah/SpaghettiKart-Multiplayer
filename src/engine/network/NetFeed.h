@@ -30,6 +30,11 @@ class NetFeed {
 public:
     static NetFeed& Instance();
 
+    // Push one announcement line into the same banner stack Observe uses (same
+    // top-centre rendering, 8 s lifetime). Bugfix round 4: events that land in
+    // the same frame are both kept and appended BELOW the still-active older
+    // line (cap raised to 8 so a rapid Battle burst never evicts a live line).
+    void Announce(const std::string& text);
     // Diff the incoming roster against the last observed one and queue a line
     // per transition. First call after ResetShadow() only stores, never talks.
     void Observe(const FeedSlot (&slots)[kMaxPlayers]);
@@ -55,7 +60,10 @@ private:
     std::deque<FeedLine> mLines;
 
     static constexpr uint64_t kLineLifetimeMs = 8000;
-    static constexpr size_t kMaxLines = 4;
+    // Bugfix round 4: was 4 - a rapid Battle burst (simultaneous bumps/hits)
+    // evicted a still-active line. 8 keeps every live event; expiry is still
+    // the lifetime so the screen never piles up beyond ~one row per hit.
+    static constexpr size_t kMaxLines = 8;
 };
 
 } // namespace SK::Net

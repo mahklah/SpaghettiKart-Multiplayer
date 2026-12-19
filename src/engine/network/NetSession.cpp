@@ -5,9 +5,16 @@
 #include <libultraship.h> // CVarGetInteger (host CPU-pick restore in HostGame)
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 #include <spdlog/spdlog.h>
+
+// Netplay Battle diagnostic bridges (implemented in NetPuppet.cpp): zero-cost
+// guard first, then a [NetBattle] SPDLOG_WARN line. Same convention as
+// NetLogKartContact / NetAudioLog.
+extern "C" int NetBattleDebugEnabled(void);
+extern "C" void NetBattleLog(const char* line);
 
 namespace SK::Net {
 
@@ -106,6 +113,17 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
             SetCpuCount((uint8_t) savedCpus);
         }
     }
+    // Restore the last lobby mode the host picked in the Multiplayer window
+    // (gMultiplayer.Mode, written by its Mode combo): Battle survives a relaunch
+    // the same way the CPU count does. Seldom the saved hash is not an arena
+    // (e.g. the file was edited): StartBattle still re-validates, so a bogus
+    // pair simply lands back on the Grand Prix/Versus default path.
+    {
+        const int savedMode = CVarGetInteger("gMultiplayer.Mode", 0);
+        if (savedMode == (int) GameMode::Battle) {
+            SetGameMode(GameMode::Battle);
+        }
+    }
     SetStatus("Hosting");
     return true;
 }
@@ -186,6 +204,10 @@ void NetSession::Leave() {
     mGpFinishers.clear();
     memset(mGpPoints, 0, sizeof(mGpPoints));
     memset(mGpPresent, 0, sizeof(mGpPresent));
+    mGameMode = GameMode::GrandPrix;
+    ResetBattleResult();
+    mBattleExitToLobby = false;
+    mBattleGhostQueue.clear();
     mCpuCount = kMaxPlayers - 1;
     mHasPendingPause = false;
     mPendingPaused = 0;
@@ -239,6 +261,15 @@ bool NetSession::SetCharacter(uint8_t character) {
 }
 
 void NetSession::StartRace() {
+    ArmRaceHost(GameMode::GrandPrix);
+}
+
+// Shared host Start sender for both race kinds (v25). Freezes the grid mask,
+// seed, CPU count, CC speed and client-server stamp, bumps StartSeq and
+// broadcasts. The mode stamp is what lets every machine pick the same engine
+// gModeSelection before the scene is built - a Battle is just a Versus-shaped
+// Start carrying gameMode = Battle.
+void NetSession::ArmRaceHost(GameMode mode) {
     // A GP advance re-arms Start from GpIntermission: the machines are still
     // sitting in a race scene, which is exactly the case NetPuppet's hot-swap
     // path handles (gGotoMode = RACING), so no lobby visit is needed.
@@ -254,7 +285,7 @@ void NetSession::StartRace() {
         mCpuCount = freeRows;
     }
     StartPayload start{};
-    start.gameMode = 0; // Versus, single race (net sessions do not run Grand Prix)
+    start.gameMode = (uint8_t) mode; // 0 = Versus/GP race, 1 = Battle (v25)
     start.trackId = mTrackHash;
     start.seed = (uint32_t) (NowMs() ^ 0x5EED);
     start.cpuCount = mCpuCount;
@@ -272,6 +303,7 @@ void NetSession::StartRace() {
     // cleared only between GP races, host-only, so a client entered race 2
     // still showing race 1's finish times - owner LAN report, 2026-11-28.)
     mGpFinishers.clear();
+    ResetBattleResult(); // a previous battle's board is history once a race arms
     mRaceSeed = start.seed;
     // Tell every machine which GP race it is arming (kNoSlot for a plain race).
     start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
@@ -281,11 +313,236 @@ void NetSession::StartRace() {
     // v23: stamp the host's CC speed. Tenths, clamped; 0 means "unset" and the
     // consumer treats it as 150 (vanilla CC_150).
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
+    // v27: the host's Battle hit log setting rides on every Start; guests adopt
+    // it and never get a local toggle.
+    start.battleHitLog = BattleHitLog() ? 1 : 0;
+    mGameMode = mode;
     mState = SessionState::Racing;
     mStartSeq++;
     auto bytes = Pack(PacketType::Start, start);
     mTransport.Broadcast(bytes, -1);
-    SetStatus("Race started");
+    SetStatus(mode == GameMode::Battle ? "Battle started" : "Race started");
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "Start role=%d mode=%d track=%08X seed=%08X mask=%02X cpus=%d seq=%u",
+                 (int) mRole, (int) mode, mTrackHash, mRaceSeed, (unsigned) mask, (int) mCpuCount,
+                 (unsigned) mStartSeq);
+        NetBattleLog(line);
+    }
+}
+
+// ---- Battle (v25) ------------------------------------------------------------
+// Host-only intent: the lobby's mode selector writes here. Guests learn it from
+// Lobby snapshots and from the Start packet that arms the race.
+void NetSession::SetGameMode(GameMode mode) {
+    if (mRole != Role::Host) {
+        return;
+    }
+    if (mode == GameMode::Battle && mGpActive) {
+        return; // a Grand Prix cannot become a Battle mid-sequence
+    }
+    if (mGameMode != mode) {
+        mGameMode = mode;
+        // A mode flip makes any per-mode board history stale: switching back to
+        // Battle later must never resurrect a finished battle's result.
+        ResetBattleResult();
+        mBattleExitToLobby = false;
+        SendLobbySnapshot();
+    }
+}
+
+// Host only: arm a Battle on the selected arena. Refuses anything that is not
+// one of the four battle arenas (a stale Versus/GP pick left over from a mode
+// switch must never launch a battle on a course with no balloons/spawns).
+void NetSession::StartBattle() {
+    if (mRole != Role::Host || mState != SessionState::Lobby || mGpActive) {
+        return;
+    }
+    if (!IsBattleArenaHash(mTrackHash)) {
+        SPDLOG_WARN("[NetBattle] StartBattle refused: track hash {} is not a battle arena", mTrackHash);
+        SetStatus("Pick a battle arena first");
+        return;
+    }
+    // A Battle stamps the arena's own selected hash and always uses the host's
+    // CPU pick; the mode is written by ArmRaceHost so the lobby snapshot, the
+    // Start and the replay to mid-race joiners all agree on it.
+    ArmRaceHost(GameMode::Battle);
+}
+
+// Host seam: the host owns every kart's balloon count, so it alone declares the
+// last kart standing. Stores the result locally, then broadcasts one BattleOver.
+void NetSession::HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount) {
+    if (mRole != Role::Host || mGameMode != GameMode::Battle || mState != SessionState::Racing) {
+        return;
+    }
+    BattleOverPayload p{};
+    p.winnerSlot = winnerSlot;
+    p.elimCount = elimCount <= kMaxPlayers ? elimCount : (uint8_t) kMaxPlayers;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.elimSlots[i] = i < p.elimCount ? elimSlots[i] : kNoSlot;
+    }
+    ApplyBattleOver(p);
+    if (!mSoloTest) {
+        mTransport.Broadcast(Pack(PacketType::BattleOver, p), -1);
+    }
+    SetStatus("Battle over");
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "HostFinishBattle winnerSlot=%d elimCount=%d elim0=%d elim1=%d",
+                 (int) p.winnerSlot, (int) p.elimCount, (int) p.elimSlots[0], (int) p.elimSlots[1]);
+        NetBattleLog(line);
+    }
+}
+
+void NetSession::ApplyBattleOver(const BattleOverPayload& p) {
+    mBattleResultValid = true;
+    mBattleWinnerSlot = p.winnerSlot;
+    mBattleElimCount = p.elimCount <= kMaxPlayers ? p.elimCount : (uint8_t) kMaxPlayers;
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        mBattleElimOrder[i] = i < mBattleElimCount ? p.elimSlots[i] : kNoSlot;
+    }
+    // Bugfix round 5: the exit is HELD for the timed win ceremony (wait ->
+    // big "X WINS" -> wait -> menu). BattleWinBannerActive()/the seam read
+    // this clock, so both machines (own host BattleOver, peer's relayed one)
+    // show the same staged sequence.
+    mBattleWinMs = NowMs();
+    mBattleExitToLobby = true; // race_logic.c seam drops back to the live lobby
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "BattleOver applied role=%d winnerSlot=%d elimCount=%d",
+                 (int) mRole, (int) mBattleWinnerSlot, (int) mBattleElimCount);
+        NetBattleLog(line);
+    }
+}
+
+void NetSession::ResetBattleResult() {
+    mBattleResultValid = false;
+    mBattleWinnerSlot = kNoSlot;
+    mBattleElimCount = 0;
+    memset(mBattleElimOrder, 0, sizeof(mBattleElimOrder));
+    // v26 Battle hit feed: a fresh race starts with zero hit counters on every
+    // machine. ResetBattleResult is the common fresh-race seam (ArmRaceHost,
+    // HandleStart, Leave, mode flip), so all machines agree from tick 0.
+    memset(mBattleHits, 0, sizeof(mBattleHits));
+    mBattleHitTotal = 0;
+    // Bugfix round 2 (2026-12-19): stale ItemEvents survived race boundaries
+    // (cleared only in Leave), so a late Equip/Use from the previous match was
+    // replayed on the fresh race and spawned orbiting triple shells on a kart
+    // at match start. Drop the queued events on every fresh-race seam.
+    mItemEvents.clear();
+    // Bugfix round 5: a fresh race retires the previous win ceremony too.
+    mBattleWinMs = 0;
+}
+
+bool NetSession::BattleWinBannerActive() const {
+    if (!mBattleResultValid || mBattleWinMs == 0) {
+        return false;
+    }
+    const uint64_t now = NowMs();
+    const uint64_t elapsed = now >= mBattleWinMs ? now - mBattleWinMs : 0;
+    return BattleWinBannerWindow(elapsed);
+}
+
+void NetSession::AddBattleHit(uint8_t attackerSlot) {
+    if (attackerSlot >= kMaxPlayers) {
+        return;
+    }
+    if (mBattleHits[attackerSlot] < 255) {
+        mBattleHits[attackerSlot]++;
+    }
+    if (mBattleHitTotal < 255) {
+        mBattleHitTotal++;
+    }
+}
+
+// v27: the Battle hit log is a HOST (server) setting. Offline it is the local
+// CVar; online the host toggles it and sends the value in Lobby + Start snaps,
+// guests adopt it on receipt and never get a local toggle.
+bool NetSession::BattleHitLog() const {
+    return CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
+}
+
+void NetSession::SetBattleHitLog(bool on) {
+    if (mRole == Role::Client) {
+        return; // a guest cannot flip a server setting; the host stamps it
+    }
+    CVarSetInteger("gMultiplayer.BattleHitFeed", on ? 1 : 0);
+    CVarSave();
+    if (mRole == Role::Host) {
+        SendLobbySnapshot(); // publish the host's choice to every guest
+    }
+}
+
+void NetSession::HandleBattleOver(const BattleOverPayload& p) {
+    if (mGameMode != GameMode::Battle) {
+        return; // a stale packet after a fresh race reset is ignored
+    }
+    ApplyBattleOver(p);
+    SetStatus("Battle over");
+}
+
+bool NetSession::ConsumeBattleExitToLobby() {
+    if (!mBattleExitToLobby) {
+        return false;
+    }
+    // Bugfix round 5: hold the flip until the win ceremony has played out -
+    // wait, big "X WINS", wait - then drop to the menu/lobby.
+    if (mBattleWinMs != 0) {
+        const uint64_t now = NowMs();
+        const uint64_t elapsed = now >= mBattleWinMs ? now - mBattleWinMs : 0;
+        if (!BattleWinExitWindow(elapsed)) {
+            return false;
+        }
+    }
+    mBattleExitToLobby = false;
+    mState = SessionState::Lobby;
+    return true;
+}
+
+// Ghost-bomb reset propagation. The owner machine emits when its ghost bomb
+// reset (func_8008FC1C); the host relays and every peer clears the puppet.
+void NetSession::BroadcastBattleGhost(uint8_t slot) {
+    if (mRole == Role::Offline || mState != SessionState::Racing) {
+        return;
+    }
+    if (mSoloTest) {
+        mBattleGhostQueue.push_back(slot); // local observation for solo tests
+        return;
+    }
+    BattleGhostPayload p{};
+    if (mRole == Role::Host) {
+        p.slot = slot;
+        mBattleGhostQueue.push_back(slot); // host observes its own ghost pins too
+        mTransport.Broadcast(Pack(PacketType::BattleGhost, p), -1);
+    } else {
+        p.slot = mLocalSlot; // a guest may only speak for its own kart
+        SendPacket(mHostPeer, PacketType::BattleGhost, p);
+    }
+}
+
+void NetSession::HandleBattleGhost(const BattleGhostPayload& p, int peer) {
+    if (mRole == Role::Host) {
+        const int8_t senderSlot = SlotOfPeer(peer);
+        if (senderSlot < 0) {
+            return; // unknown peer: drop
+        }
+        BattleGhostPayload relay{};
+        relay.slot = (uint8_t) senderSlot;
+        auto bytes = Pack(PacketType::BattleGhost, relay);
+        mTransport.Broadcast(bytes, -1);
+        mBattleGhostQueue.push_back(relay.slot);
+    } else {
+        mBattleGhostQueue.push_back(p.slot);
+    }
+}
+
+bool NetSession::ConsumeBattleGhost(uint8_t& outSlot) {
+    if (mBattleGhostQueue.empty()) {
+        return false;
+    }
+    outSlot = mBattleGhostQueue.front();
+    mBattleGhostQueue.pop_front();
+    return true;
 }
 
 // v10: a client that connects while a race runs becomes a SPECTATOR. It gets a
@@ -360,7 +617,7 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     SendGpSnapshot(peer);
 
     StartPayload start{}; // replay of the frozen race parameters
-    start.gameMode = 0;
+    start.gameMode = (uint8_t) mGameMode;
     start.trackId = mTrackHash;
     start.seed = mRaceSeed;
     start.cpuCount = mCpuCount;
@@ -375,6 +632,8 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     // v23: stamp the CC speed too, so a mid-race joiner races at the same speed
     // as everyone else instead of whatever its local config happens to say.
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
+    // v27: carry the host's Battle hit log setting to the joiner as well.
+    start.battleHitLog = BattleHitLog() ? 1 : 0;
     SendPacket(peer, PacketType::Start, start);
     SendPacket(peer, PacketType::Handoff, handoff);
     SendLobbySnapshot(); // names/characters for the roster (and name tags)
@@ -582,9 +841,16 @@ void NetSession::BroadcastItemEvent(const EventPayload& ev) {
     // filler karts, whose events legitimately carry someone else's slot.
     // Hit and Stow name the *reported owner* rather than the sender (the
     // victim emits for the puppet whose replica it touched), so their slot
-    // must survive the relay untouched.
+    // must survive the relay untouched. BattleHit (v26) names the ATTACKER's
+    // slot on purpose: the victim's owner machine is the only emitter for that
+    // hit, so rewriting it to the victim's slot would corrupt the cause pair.
+    // Consume (bugfix 2026-12-19) names the OWNER of the destroyed free item
+    // for the same reason: the victim's machine detects the hit on its replica
+    // and reports it, so rewriting it to the victim's slot made the owner's
+    // machine look for the wrong kart and its real shell stayed on the field.
     if (mRole != Role::Host && ev.type != (uint8_t) ItemEvent::Hit &&
-        ev.type != (uint8_t) ItemEvent::Stow) {
+        ev.type != (uint8_t) ItemEvent::Stow && ev.type != (uint8_t) ItemEvent::BattleHit &&
+        ev.type != (uint8_t) ItemEvent::Consume) {
         relay.slot = mLocalSlot;
     }
     if (mRole == Role::Host) {
@@ -805,6 +1071,20 @@ void NetSession::HandleEvent(NetEvent& ev) {
                                 p.character, p.timeCs, (int) mGpFinishers.size());
                     break;
                 }
+                case PacketType::BattleOver: {
+                    BattleOverPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleBattleOver(p);
+                    }
+                    break;
+                }
+                case PacketType::BattleGhost: {
+                    BattleGhostPayload p{};
+                    if (UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleBattleGhost(p, ev.peer);
+                    }
+                    break;
+                }
                 case PacketType::Bye: {
                     ByePayload p{};
                     if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
@@ -886,6 +1166,19 @@ void NetSession::HandleWelcome(const WelcomePayload& p) {
 void NetSession::HandleLobby(const LobbyPayload& p) {
     mTrackHash = p.trackId; // clients learn the host's track pick
     mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
+    // v27: the Battle hit log is the host's setting - adopt it verbatim.
+    CVarSetInteger("gMultiplayer.BattleHitFeed", p.battleHitLog != 0 ? 1 : 0);
+    CVarSave();
+    if (p.gameMode <= (uint8_t) GameMode::Battle) {
+        // Adopt the host's lobby intention. A mode flip retires a finished
+        // battle's board, mirroring the host's SetGameMode reset so a toggle
+        // Battle -> Versus -> Battle cannot resurrect a stale result.
+        if ((GameMode) p.gameMode != mGameMode) {
+            ResetBattleResult();
+            mBattleExitToLobby = false;
+        }
+        mGameMode = (GameMode) p.gameMode;
+    }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         mSlots[i].used = p.slots[i].used != 0;
         mSlots[i].ready = p.slots[i].ready;
@@ -920,6 +1213,17 @@ void NetSession::HandleStart(const StartPayload& p) {
     }
     mRaceSeed = p.seed;
     mTrackHash = p.trackId;
+    // v25: adopt the host's race mode. GrandPrix(0) is the legacy "normal
+    // Versus race"; Battle(1) selects the net Battle. Clamp junk to the safe
+    // value so a malformed packet can never leave the lobby in a fake Battle.
+    mGameMode = (p.gameMode == (uint8_t) GameMode::Battle) ? GameMode::Battle : GameMode::GrandPrix;
+    if (NetBattleDebugEnabled()) {
+        char line[160];
+        snprintf(line, sizeof(line), "HandleStart mode=%d track=%08X seed=%08X mask=%02X cpus=%d seq=%u",
+                 (int) mGameMode, mTrackHash, mRaceSeed, (unsigned) p.startMask, (int) p.cpuCount,
+                 (unsigned) (mStartSeq + 1));
+        NetBattleLog(line);
+    }
     mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
     mStartMask = p.startMask; // v9: every machine must spawn the frozen grid
     // Phase 2: adopt the host's mode declaration for THIS race. The local cvar is
@@ -936,6 +1240,10 @@ void NetSession::HandleStart(const StartPayload& p) {
         if (cc > 1000.0f) { cc = 1000.0f; }
         mCcSpeed = cc;
     }
+    // v27: adopt the host's Battle hit log setting for this race (server setting,
+    // no client-side toggle).
+    CVarSetInteger("gMultiplayer.BattleHitFeed", p.battleHitLog != 0 ? 1 : 0);
+    CVarSave();
     // Adopt the host's race index rather than counting locally: this is the one
     // packet that arms every race on every machine, so it is the only place the
     // number can be kept true for clients and for mid-session joiners alike.
@@ -957,6 +1265,12 @@ void NetSession::HandleStart(const StartPayload& p) {
     if (!mAwaitHandoff) {
         mGpFinishers.clear();
     }
+    // v25 net Battle: a fresh Start closes the previous battle's result board
+    // (the host does the same in ArmRaceHost). A mid-race joiner's Start is the
+    // same arming packet, so clearing here is safe: a joiner never sees the
+    // finished battle's board anyway (it only joins a LIVE battle).
+    ResetBattleResult();
+    mBattleExitToLobby = false;
     mSentRealState = false;
     mSpectating = false; // a spectator that received Start committed via Takeover
     mState = SessionState::Racing;
@@ -1294,6 +1608,7 @@ void NetSession::ReturnToLobby() {
     }
     mState = SessionState::Lobby;
     mGpExitToLobby = false;
+    mBattleExitToLobby = false;
     mAwaitHandoff = false;
     // Roster truth resumes immediately: the heartbeat (250 ms) would otherwise
     // leave a freshly unstuck session looking empty for a quarter second.
@@ -1408,6 +1723,36 @@ void NetSession::HandleState(const StatePayload& p) {
 
 void NetSession::HandleEventPacket(const EventPayload& p) {
     if (mRole == Role::Host) {
+        if (p.type == (uint8_t) ItemEvent::Consume) {
+            // Bugfix 2026-12-19: Consume names the item's OWNER slot, which can
+            // be an unclaimed CPU-filler kart (mSlots[slot].used == false), so
+            // the used-bit test below would drop exactly those reports and the
+            // filler's real shell/banana would linger. Range-check and relay.
+            if (p.slot >= kMaxPlayers || p.targetSlot >= kMaxPlayers) {
+                return; // malformed, drop
+            }
+            auto bytes = Pack(PacketType::Event, p);
+            mTransport.Broadcast(bytes, -1);
+            mItemEvents.push_back({ p }); // host observes its own game too
+            return;
+        }
+        if (p.type == (uint8_t) ItemEvent::BattleHit) {
+            // v26 Battle hit feed: attacker/victim can be a CPU filler kart
+            // occupying an unclaimed grid slot (mSlots[slot].used == false), so
+            // the used-bit test below would drop exactly those hits. Range-check
+            // both slot bytes and relay unchanged; the victim's owner machine is
+            // the only emitter by construction.
+            if (p.slot >= kMaxPlayers || p.targetSlot >= kMaxPlayers) {
+                return; // malformed pair, drop (self-hits p.slot == p.targetSlot ARE valid)
+            }
+            if (mGameMode != GameMode::Battle) {
+                return; // hit feed is Battle-only (v26); stale packets ignored
+            }
+            auto bytes = Pack(PacketType::Event, p);
+            mTransport.Broadcast(bytes, -1);
+            mItemEvents.push_back({ p }); // host observes its own game too
+            return;
+        }
         // host-side validation: only slots that actually exist may act
         if (p.slot >= kMaxPlayers || !mSlots[p.slot].used) {
             return; // unknown slot, drop
@@ -1500,9 +1845,12 @@ void NetSession::SendLobbySnapshot() {
     }
     LobbyPayload p{};
     p.numSlots = kMaxPlayers;
-    p.gameMode = 0;
+    p.gameMode = (uint8_t) mGameMode; // host's lobby intention (Versus/GP vs Battle)
     p.trackId = mTrackHash;
     p.cpuCount = mCpuCount;
+    // v27: the Battle hit log is the HOST's setting - publish it so guests
+    // reflect the host's choice without any local toggle.
+    p.battleHitLog = BattleHitLog() ? 1 : 0;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         p.slots[i].slot = i;
         p.slots[i].used = mSlots[i].used ? 1 : 0;

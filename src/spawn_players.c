@@ -28,6 +28,7 @@
 #include "effects.h"
 #include "decode.h"
 #include "port/Game.h"
+#include "racing/race_logic.h" // NetplaySessionActive, NetBattleDebug bridges
 
 f32 D_80165210[8];
 f32 D_80165230[8];
@@ -116,8 +117,12 @@ void spawn_player(Player* player, s8 playerIndex, f32 startingRow, f32 startingC
     // v23: host-authoritative CC speed. During a net race this returns the host's
     // value on every machine; offline it falls back to the local gCustomCC pair,
     // exactly as before. -1.0f means "use the vanilla tables" (skip the override).
+    // v25 net Battle: Battle uses the vanilla CC_BATTLE tables (gTopSpeedBattle,
+    // CC_BATTLE block above). The host's CC-speed override lerps CC_50..CC_150
+    // tables, which would flatten that class; skip it whenever the engine mode is
+    // Battle so every machine stays on the same vanilla battle physics.
     {
-        const f32 ccSpeed = NetCcSpeedOverride();
+        const f32 ccSpeed = (gModeSelection == BATTLE) ? -1.0f : NetCcSpeedOverride();
         if (ccSpeed >= 0.0f) {
 #define calc_a(x, y, x2, y2) (y2 - y) / (x2 - x)
 #define calc_b(x, y, b) y - (b * x)
@@ -731,6 +736,77 @@ void spawn_players_netplay_one_player(f32* arg0, f32* arg1, f32 arg2) {
     func_80039AE4();
 }
 
+// v25 net Battle spawns. Four opposite pairs per arena, frozen row order so
+// every machine derives the same kart->position table from the roster alone
+// (grid index -> lobby-slot row via the existing NetplayRowForGridIndex map).
+// Pair 1 is the vanilla 2P opposite pair (row 0 <-> row 1), pair 2 the vanilla
+// 4P cardinal pair, pairs 3-4 fill the remaining diagonal directions at ~0.7x
+// the arena's vanilla spawn radius so they stay inside the known safe box.
+static const f32 kBattleSpawnX[4][8] = {
+    { 0.0f, 0.0f, 200.0f, -200.0f, 140.0f, -140.0f, 140.0f, -140.0f },   // Block Fort
+    { 0.0f, 0.0f, 400.0f, -400.0f, 283.0f, -283.0f, 283.0f, -283.0f },   // Skyscraper
+    { 0.0f, 0.0f, 160.0f, -160.0f, 113.0f, -113.0f, 113.0f, -113.0f },   // Double Deck
+    { 0.0f, 0.0f, 575.0f, -575.0f, 407.0f, -407.0f, 407.0f, -407.0f },   // Big Donut
+};
+static const f32 kBattleSpawnZ[4][8] = {
+    { 200.0f, -200.0f, 0.0f, 0.0f, 140.0f, -140.0f, -140.0f, 140.0f },   // Block Fort
+    { 400.0f, -400.0f, 0.0f, 0.0f, 283.0f, -283.0f, -283.0f, 283.0f },   // Skyscraper
+    { 160.0f, -160.0f, 0.0f, 0.0f, 113.0f, -113.0f, -113.0f, 113.0f },   // Double Deck
+    { 575.0f, -575.0f, 0.0f, 0.0f, 407.0f, -407.0f, -407.0f, 407.0f },   // Big Donut
+};
+// Vanilla spawn-search heights (spawn_player arg4) per arena: 5, 0x1E0, 0x37, 0xC8.
+static const f32 kBattleSpawnHeight[4] = { 5.0f, 480.0f, 55.0f, 200.0f };
+
+// Per-arena spawn yaw. Block Fort / Skyscraper / Double Deck use the vanilla
+// 2P/4P convention: each kart faces the arena origin, so every opposite pair
+// looks at each other. angY = 0x8000 - atan2s(x, z) reproduces the vanilla
+// cardinal yaws exactly (32768, 0, -16384, 16384).
+// Big Donut is a RING course: vanilla spawns every kart tangential (CCW) so it
+// stays on the ring instead of facing the hollow middle, angY = 0x8000 +
+// atan2s(z, x). Opposite pairs are opposite POSITIONS; the diagonal ring seats
+// inherit the same tangent, matching the vanilla (0xC000/0x4000/0/0x8000) set.
+static s16 BattleYawForSpawn(s32 arena, f32 x, f32 z) {
+    if (arena == 3) {
+        return (s16) (0x8000 + atan2s(z, x)); // Big Donut: tangential ring seat
+    }
+    return (s16) (0x8000 - atan2s(x, z));     // face the origin (vanilla pairs)
+}
+
+void spawn_players_netplay_battle(void) {
+    s32 arena = IsBlockFort() ? 0 : IsSkyscraper() ? 1 : IsDoubleDeck() ? 2 : IsBigDonut() ? 3 : -1;
+    if (arena < 0) {
+        arena = 0; // defensive: host validation already guarantees a battle arena
+    }
+    for (s32 i = 0; i < 8; i++) {
+        s32 type = PLAYER_EXISTS | PLAYER_START_SEQUENCE | (i == 0 ? PLAYER_HUMAN : PLAYER_CPU);
+        if (NetplaySkipGridIndex(i)) {
+            gPlayers[i].type = PLAYER_INACTIVE;
+            continue;
+        }
+        const s32 row = NetplayRowForGridIndex(i);
+        const s32 tile = row >= 0 ? row : i;
+        const f32 x = kBattleSpawnX[arena][tile & 7];
+        const f32 z = kBattleSpawnZ[arena][tile & 7];
+        const s16 yaw = BattleYawForSpawn(arena, x, z);
+        D_80165210[tile & 7] = x;
+        D_80165230[tile & 7] = z;
+        spawn_player(&gPlayers[i], (s8) i, x, z, kBattleSpawnHeight[arena], (f32) yaw, gCharacterSelections[i], type);
+        if (NetBattleDebugEnabled()) {
+            char line[192];
+            snprintf(line, sizeof(line), "spawn battle pid=%d row=%d arena=%d pos=(%.0f,%.0f) yaw=%d type=%04X",
+                     (int) i, (int) tile, (int) arena, x, z, (int) yaw, (unsigned) gPlayers[i].type);
+            NetBattleLog(line);
+        }
+    }
+    D_80164A28 = 0;
+    func_80039AE4();
+    if (NetBattleDebugEnabled()) {
+        char line[128];
+        snprintf(line, sizeof(line), "spawn battle field arena=%d players=%d", (int) arena, 8);
+        NetBattleLog(line);
+    }
+}
+
 void spawn_players_versus_two_player(f32* arg0, f32* arg1, f32 arg2) {
     spawn_player(gPlayerThree, 2, arg0[1], arg1[1], arg2, 32768.0f, gCharacterSelections[0],
                  PLAYER_START_SEQUENCE | PLAYER_CPU);
@@ -924,6 +1000,15 @@ void spawn_and_set_player_spawns(void) {
     s16 sp5C;
     s16 sp5A = 0;
     s32 temp;
+
+    // v25 net Battle: the stock battle dispatcher only fills the splitscreen
+    // 2P/4P branches (no SCREEN_MODE_1P case), so a solo-screen net Battle would
+    // leave every kart unplaced. Intercept before the arena chain and place the
+    // 8-row opposite-pair layout instead. Offline battle paths below untouched.
+    if (gModeSelection == BATTLE && NetplaySessionActive()) {
+        spawn_players_netplay_battle();
+        return;
+    }
 
     if ((!IsPodiumCeremony()) && (gModeSelection != BATTLE)) {
         sp5E = (f32) gTrackPaths[0][0].x;

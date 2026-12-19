@@ -2429,6 +2429,9 @@ void func_8004E6C4(s32 playerId) {
 }
 
 void draw_simplified_lap_count(s32 playerId) {
+    if (gModeSelection == BATTLE) {
+        return; // Bugfix round 4: Battle is last-kart-standing, not a lap race
+    }
     draw_hud_2d_texture_32x8((s32) playerHUD[playerId].lapX, playerHUD[playerId].lapY + 3,
                              (u8*) common_texture_hud_lap);
     draw_hud_2d_texture_32x16(playerHUD[playerId].lapX + 0x1C, (s32) playerHUD[playerId].lapY,
@@ -2714,7 +2717,14 @@ void func_8004F3E4(s32 arg0) {
             }
             break;
         case BATTLE:
-            for (idx = 0; idx < gPlayerCountSelection1; idx++) {
+            // v25 net Battle: gPlayerCountSelection1 is pinned to 1 on every
+            // netplay machine, so the stock loop would only ever scan kart 0.
+            // Scan the full 8-row field while a net session is live (skip
+            // inactive rows and ghost bombs, exactly like vanilla skips bombs).
+            for (idx = 0; idx < (NetplaySessionActive() ? NUM_PLAYERS : gPlayerCountSelection1); idx++) {
+                if (NetplaySessionActive() && !((gPlayerOne + idx)->type & PLAYER_EXISTS)) {
+                    continue;
+                }
                 if (!((gPlayerOne + idx)->type & PLAYER_UNKNOWN_0x40)) {
                     draw_minimap_character(arg0, idx, (gPlayerOne + idx)->characterId);
                 }
@@ -2854,6 +2864,9 @@ void render_hud_timer(s32 playerId) {
 }
 
 void draw_lap_count(s16 lapX, s16 lapY, s8 lap) {
+    if (gModeSelection == BATTLE) {
+        return; // Bugfix round 4: no lap counter in Battle (1/3 is race-only)
+    }
     gSPDisplayList(gDisplayListHead++, D_0D008108);
     gSPDisplayList(gDisplayListHead++, D_0D007EF8);
     gDPSetAlphaCompare(gDisplayListHead++, G_AC_THRESHOLD);

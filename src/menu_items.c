@@ -726,6 +726,32 @@ static s32 NetPauseResumeOnly(void) {
     return NetplaySessionActive() != 0;
 }
 
+// v25 net Battle: shared resume-only banner for every per-mode pause renderer
+// (Versus and Battle). The banner is role-aware: the HOST is told to go to
+// Enhancements - Multiplayer, a GUEST is told the host is pausing and to stand
+// by (a guest cannot change the session anyway).
+static void RenderNetPauseResumeBanner(MenuItem* arg0, Unk_D_800E70A0* layout, s32 baseState) {
+    text_rainbow_effect(arg0->state - baseState, 0, TEXT_YELLOW);
+    print_text_mode_1(layout->column - 2, layout->row, gTextPauseButton[0], 0, 0.75f, 0.75f);
+    set_text_color(TEXT_RED);
+    if (NetIsHostRole()) {
+        print_text1_center_mode_1(160, layout->row + 30, "NETPLAY: ONLY CONTINUE IS ALLOWED", 0, 0.6f, 0.6f);
+        print_text1_center_mode_1(160, layout->row + 42, "PRESS ESCAPE, THEN GO TO", 0, 0.6f, 0.6f);
+        print_text1_center_mode_1(160, layout->row + 54, "ENHANCEMENTS - MULTIPLAYER", 0, 0.6f, 0.6f);
+    } else {
+        char hostBanner[48];
+        char hostName[16];
+        NetGetHostName(hostName, (int) sizeof(hostName));
+        if (hostName[0] != 0) {
+            snprintf(hostBanner, sizeof(hostBanner), "%s IS PAUSING,", hostName);
+        } else {
+            snprintf(hostBanner, sizeof(hostBanner), "THE HOST IS PAUSING,");
+        }
+        print_text1_center_mode_1(160, layout->row + 36, hostBanner, 0, 0.6f, 0.6f);
+        print_text1_center_mode_1(160, layout->row + 48, "PLEASE STAND BY", 0, 0.6f, 0.6f);
+    }
+}
+
 RGBA16 D_800E7AC8[] = {
     { 0x00, 0x00, 0x00, 0x00 },
     { 0xff, 0xff, 0xff, 0xff },
@@ -8318,29 +8344,8 @@ void render_pause_menu_versus(MenuItem* arg0) {
 
     temp_s3 = &D_800E8540[(gScreenModeSelection * 4) + (gIsGamePaused - 1)];
     if (NetPauseResumeOnly()) {
-        // Netplay: only "CONTINUE GAME" is offered; the rest would break the
-        // session. The banner is role-aware: the HOST is told to go to
-        // Enhancements - Multiplayer, a GUEST is told the host is pausing and to
-        // stand by (a guest cannot change the session anyway).
-        text_rainbow_effect(arg0->state - 0x15, 0, TEXT_YELLOW);
-        print_text_mode_1(temp_s3->column - 2, temp_s3->row, gTextPauseButton[0], 0, 0.75f, 0.75f);
-        set_text_color(TEXT_RED);
-        if (NetIsHostRole()) {
-            print_text1_center_mode_1(160, temp_s3->row + 30, "NETPLAY: ONLY CONTINUE IS ALLOWED", 0, 0.6f, 0.6f);
-            print_text1_center_mode_1(160, temp_s3->row + 42, "PRESS ESCAPE, THEN GO TO", 0, 0.6f, 0.6f);
-            print_text1_center_mode_1(160, temp_s3->row + 54, "ENHANCEMENTS - MULTIPLAYER", 0, 0.6f, 0.6f);
-        } else {
-            char hostBanner[48];
-            char hostName[16];
-            NetGetHostName(hostName, (int) sizeof(hostName));
-            if (hostName[0] != 0) {
-                snprintf(hostBanner, sizeof(hostBanner), "%s IS PAUSING,", hostName);
-            } else {
-                snprintf(hostBanner, sizeof(hostBanner), "THE HOST IS PAUSING,");
-            }
-            print_text1_center_mode_1(160, temp_s3->row + 36, hostBanner, 0, 0.6f, 0.6f);
-            print_text1_center_mode_1(160, temp_s3->row + 48, "PLEASE STAND BY", 0, 0.6f, 0.6f);
-        }
+        // Netplay: only "CONTINUE GAME" is offered; the rest would break the session.
+        RenderNetPauseResumeBanner(arg0, temp_s3, D_800F0B50[gModeSelection]);
     } else {
         for (var_s0 = 0; var_s0 < 4; var_s0++) {
             if (var_s0 > 0) {
@@ -8461,14 +8466,24 @@ void render_pause_battle(MenuItem* arg0) {
     }
 
     temp_s3 = &D_800E8600[(gScreenModeSelection * 4) + (gIsGamePaused - 1)];
-    for (var_a1 = 0; var_a1 < 4; var_a1++) {
-        if (var_a1 > 0) {
-            var_s1 = var_a1 + 1;
-        } else {
-            var_s1 = var_a1;
+    if (NetPauseResumeOnly()) {
+        // v25 net Battle: keep the same netplay pause restriction as Versus -
+        // the Battle renderer was mode-specific and never got the resume-only
+        // branch, so COURSE CHANGE / DRIVER CHANGE / QUIT stayed on screen in a
+        // net battle even though the shared cursor/confirm gates already refuse
+        // them.
+        RenderNetPauseResumeBanner(arg0, temp_s3, D_800F0B50[gModeSelection]);
+    } else {
+        for (var_a1 = 0; var_a1 < 4; var_a1++) {
+            if (var_a1 > 0) {
+                var_s1 = var_a1 + 1;
+            } else {
+                var_s1 = var_a1;
+            }
+            text_rainbow_effect(arg0->state - 41, var_a1, TEXT_YELLOW);
+            print_text_mode_1(temp_s3->column - 2, temp_s3->row + 13 * var_a1, gTextPauseButton[var_s1], 0, 0.75f,
+                              0.75f);
         }
-        text_rainbow_effect(arg0->state - 41, var_a1, TEXT_YELLOW);
-        print_text_mode_1(temp_s3->column - 2, temp_s3->row + 13 * var_a1, gTextPauseButton[var_s1], 0, 0.75f, 0.75f);
     }
 }
 

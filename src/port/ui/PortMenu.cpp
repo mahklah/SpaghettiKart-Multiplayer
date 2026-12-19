@@ -528,6 +528,12 @@ void PortMenu::AddDevTools() {
         .Options(CheckboxOptions().Tooltip(
             "Logs what audio reaches the mixer and from which kart (HOST/CLIENT/CPU/PUPPET): engine voice start, "
             "doppler pitch, range volume/freq/pan, skid state changes and one-shot sounds."));
+    AddWidget(path, "Netplay Battle Debug", WIDGET_CVAR_CHECKBOX)
+        .CVar("gNetBattleDebug")
+        .Options(CheckboxOptions().Tooltip(
+            "Logs one [NetBattle] line per battle event: mode/start stamp, spawn layout, balloon pops and peer "
+            "balloon mirrors, ghost-bomb fade/reset transitions, ghost collision pairs, the host's last-alive win "
+            "and the return-to-lobby seam. Off by default; no formatting cost when off."));
     AddWidget(path, "Debug Mode", WIDGET_CVAR_CHECKBOX)
         .CVar("gEnableDebugMode")
         .Callback([](WidgetInfo& info) {

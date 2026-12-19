@@ -219,6 +219,10 @@ void func_8006A280(Player*, s8, s16, s8);
 void init_balloon(Player*, f32, f32, s8, s8, s16);
 void func_8006A7C0(Player*, f32, f32, s8, s8);
 void render_battle_balloon(Player*, s8, s16, s8);
+// v25 net Battle: silently copy a peer kart's balloon state from its snapshot
+// (count + packed 3x2-bit status). No sound, no elimination trigger - the owner
+// machine already ran those; this only mirrors the visual state.
+void NetApplyRemoteBalloonState(s32 playerIndex, s32 balloons, u16 packedStatus);
 
 void init_all_player_balloons(Player*, s8);
 void clear_all_player_balloons(Player*, s8);

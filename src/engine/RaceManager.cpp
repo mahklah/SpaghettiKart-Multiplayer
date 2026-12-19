@@ -181,7 +181,11 @@ void RaceManager::SetItemTables() {
             }
             break;
         case BATTLE:
+            // v25 net Battle: CPU filler karts fight in the same battle too, so
+            // they need the battle table as well (was human-only, leaving fillers
+            // on a null table -> ITEM_NONE and no items).
             humanTableName = "mk:battle";
+            cpuTableName = "mk:battle";
             break;
     }
     if (humanTableName.has_value()) {

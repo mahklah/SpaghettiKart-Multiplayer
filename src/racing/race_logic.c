@@ -37,6 +37,13 @@ extern u16 D_802BA048;
 extern s32 D_8018D2AC;
 extern s32 D_802B91E0;
 
+// v27 Battle bump partner: the OTHER kart of the last kart-vs-kart contact this
+// tick, per playerId (-1 = none). Cleared at the top of func_802909F0, set in
+// func_802903D8's bump branch, read by func_8002B9CC when the hard-speed
+// spinout fires (the balloon-pop path) so the hit feed can log "X hit Y with a
+// bump".
+s32 gBattleBumpPartnerPid[NUM_PLAYERS];
+
 u16 D_802BA030;
 u16 D_802BA032;
 
@@ -89,12 +96,15 @@ void func_8028E028(void) {
 void update_player_battle_status(void) {
     Player* player;
     s32 playerIndex;
-    s16 playersAlive[4];
-    s16 playersDead[4];
+    s16 playersAlive[8];
+    s16 playersDead[8];
     s16 aliveCounter = 0;
     s16 deadCounter = 0;
+    // v25 net Battle: the netplay field is an 8-row grid (gPlayerCountSelection1
+    // is pinned to 1 there), so the stock 4-kart scan would never see rows 4..7.
+    const s32 scanCount = (gModeSelection == BATTLE && NetplaySessionActive()) ? NUM_PLAYERS : 4;
 
-    for (playerIndex = 0; playerIndex < 4; playerIndex++) {
+    for (playerIndex = 0; playerIndex < scanCount; playerIndex++) {
         player = &gPlayers[playerIndex];
         if (!(player->type & PLAYER_EXISTS)) {
             continue;
@@ -113,12 +123,21 @@ void update_player_battle_status(void) {
             aliveCounter++;
         }
     }
+    // v25 net Battle: only the host (or offline) declares the match over. A
+    // client still marks karts eliminated above from its mirrored balloon
+    // counts for the visuals, but the win state is the host's to set - it
+    // broadcasts BattleOver and both machines leave the scene via the seam.
+    const bool mayDeclareWinner = !NetplaySessionActive() || NetIsHostRole();
     if (aliveCounter == 1) {
-        gPlayerWinningIndex = (s32) playersAlive[0];
-        func_8028E028();
+        if (mayDeclareWinner) {
+            gPlayerWinningIndex = (s32) playersAlive[0];
+            func_8028E028();
+        }
     } else if (aliveCounter == 0) {
-        gPlayerWinningIndex = (s32) playersDead[0];
-        func_8028E028();
+        if (mayDeclareWinner) {
+            gPlayerWinningIndex = (s32) playersDead[0];
+            func_8028E028();
+        }
     }
 }
 
@@ -221,7 +240,13 @@ void func_8028E438(void) {
                 gScreenOneCtx->screenStartX = temp_v0->screenStartX;
                 gScreenOneCtx->screenStartY = temp_v0->screenStartY;
                 if (gModeSelection == BATTLE) {
-                    func_80092604();
+                    // Bugfix round 5: net Battle runs its own timed win ceremony
+                    // (wait -> big "X WINS" -> wait -> menu). Skip the vanilla
+                    // BATTLE RANKING item so it never paints over it; offline
+                    // Battle keeps the stock ranking menu.
+                    if (!NetplaySessionActive()) {
+                        func_80092604();
+                    }
                 } else if (gModeSelection == VERSUS) {
                     func_80092604();
                     func_80019DF4();
@@ -923,6 +948,21 @@ void func_8028FCBC(void) {
         gRaceState = RACE_EXIT;
         return;
     }
+    // v25 net Battle finale: the host declared the last kart standing and
+    // broadcast BattleOver; both machines consume the one-shot flag here and
+    // run the standard quit-to-menu transition back to the start menu, where
+    // the still-connected lobby sits and the overlay shows the battle board.
+    // Sits above the switch (a net race never reaches RACE_FINISHED) and after
+    // the GP seam so a GP can never take the battle branch (a GP cannot start
+    // a battle and vice versa). The session flips back to Lobby on consumption.
+    if (NetBattleShouldExitToLobby()) {
+        gIsInQuitToMenuTransition = 1;
+        gQuitToMenuTransitionCounter = 5;
+        gGotoMode = MAIN_MENU_FROM_QUIT;
+        gTourComplete = false;
+        gRaceState = RACE_EXIT;
+        return;
+    }
     switch (gRaceState) {
         case RACE_INIT:
             if (!gDemoMode) {
@@ -1226,6 +1266,16 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
 
     if (playerOne->type & PLAYER_UNKNOWN_0x40) {
         if (playerTwo->type & PLAYER_UNKNOWN_0x40) {
+            // v25 net Battle audit: a ghost-bomb pair. Each machine resolves
+            // ONLY its own kart's reset (func_8008FC1C -> BattleGhost event);
+            // the victim rule does not apply to a bomb-vs-bomb touch.
+            if (NetBattleDebugEnabled()) {
+                char line[192];
+                snprintf(line, sizeof(line), "ghost contact pair %d+%d bomb+bomb local=%d/%d action=reset-both",
+                         (int) (playerOne - gPlayers), (int) (playerTwo - gPlayers), (int) oneLocal,
+                         (int) twoLocal);
+                NetBattleLog(line);
+            }
             if (oneLocal) {
                 func_8008FC1C(playerOne);
             }
@@ -1235,8 +1285,32 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
             func_800C9060((playerTwo - gPlayerOne), 0x19008001U);
             return;
         } else {
+            // v25 net Battle audit: bomb vs live kart. The live kart's OWNER
+            // machine raises VERTICAL_TUMBLE_TRIGGER (which pops its balloon on
+            // that machine, where the count is authoritative); the bomb's owner
+            // machine resets the bomb and announces it via BattleGhost.
+            if (NetBattleDebugEnabled()) {
+                char line[192];
+                snprintf(line, sizeof(line), "ghost contact pair %d+%d bomb+live local=%d/%d action=tumble+reset",
+                         (int) (playerOne - gPlayers), (int) (playerTwo - gPlayers), (int) oneLocal,
+                         (int) twoLocal);
+                NetBattleLog(line);
+            }
             if (twoLocal) {
+                // v26 Battle hit feed: rising-edge only so one overlap contact
+                // cannot spam the banner/counters every tick it lingers.
+                if (!(playerTwo->triggers & VERTICAL_TUMBLE_TRIGGER)) {
+                    NetReportBattleHit((s32) (playerOne - gPlayers), (s32) (playerTwo - gPlayers),
+                                       NET_BATTLE_HIT_GHOST_BOMB);
+                }
                 playerTwo->triggers |= VERTICAL_TUMBLE_TRIGGER;
+            } else if (oneLocal) {
+                // Bugfix 2026-12-19: the victim is a puppet on THIS machine; its
+                // owner can miss this overlap (buffered puppet bomb pose), so
+                // the bomb's owner announces the detonation here and the
+                // victim's owner raises the tumble on receipt (ApplyRemoteItems).
+                NetReportBattleHit((s32) (playerOne - gPlayers), (s32) (playerTwo - gPlayers),
+                                   NET_BATTLE_HIT_GHOST_BOMB);
             }
             if (oneLocal) {
                 func_8008FC1C(playerOne);
@@ -1244,8 +1318,25 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
             func_800C9060((playerTwo - gPlayerOne), 0x19008001U);
         }
     } else if (playerTwo->type & PLAYER_UNKNOWN_0x40) {
+        // Mirror of the bomb-one branch for the other operand order.
+        if (NetBattleDebugEnabled()) {
+            char line[192];
+            snprintf(line, sizeof(line), "ghost contact pair %d+%d live+bomb local=%d/%d action=tumble+reset",
+                     (int) (playerOne - gPlayers), (int) (playerTwo - gPlayers), (int) oneLocal, (int) twoLocal);
+            NetBattleLog(line);
+        }
         if (oneLocal) {
+            if (!(playerOne->triggers & VERTICAL_TUMBLE_TRIGGER)) {
+                NetReportBattleHit((s32) (playerTwo - gPlayers), (s32) (playerOne - gPlayers),
+                                   NET_BATTLE_HIT_GHOST_BOMB);
+            }
             playerOne->triggers |= VERTICAL_TUMBLE_TRIGGER;
+        } else if (twoLocal) {
+            // Bugfix 2026-12-19 parity with the bomb+live branch above: this
+            // machine owns the bomb but not the live victim -> announce the
+            // detonation for the victim's owner.
+            NetReportBattleHit((s32) (playerTwo - gPlayers), (s32) (playerOne - gPlayers),
+                               NET_BATTLE_HIT_GHOST_BOMB);
         }
         if (twoLocal) {
             func_8008FC1C(playerTwo);
@@ -1260,18 +1351,28 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
     // same contact on its own half a frame later.
     if (playerOne->effects & 0x200) {
         if (!(playerTwo->effects & 0x200) && twoLocal) {
+            // v26 Battle hit feed: rising edge only, so a star kart bumping
+            // the same kart for several ticks announces/counts one hit.
+            if (!(playerTwo->triggers & HIT_BY_STAR_TRIGGER)) {
+                NetReportBattleHit((s32) (playerOne - gPlayers), (s32) (playerTwo - gPlayers), NET_BATTLE_HIT_STAR);
+            }
             playerTwo->triggers |= HIT_BY_STAR_TRIGGER;
         }
     } else if (playerTwo->effects & 0x200) {
         if (oneLocal) {
+            if (!(playerOne->triggers & HIT_BY_STAR_TRIGGER)) {
+                NetReportBattleHit((s32) (playerTwo - gPlayers), (s32) (playerOne - gPlayers), NET_BATTLE_HIT_STAR);
+            }
             playerOne->triggers |= HIT_BY_STAR_TRIGGER;
         }
     } else {
         if (oneLocal) {
             playerOne->effects |= 0x8000;
+            gBattleBumpPartnerPid[playerOne - gPlayers] = (s32) (playerTwo - gPlayers);
         }
         if (twoLocal) {
             playerTwo->effects |= 0x8000;
+            gBattleBumpPartnerPid[playerTwo - gPlayers] = (s32) (playerOne - gPlayers);
         }
     }
     temp_f0_2 = sqrtf((sp54[0] * sp54[0]) + (sp54[1] * sp54[1]) + (sp54[2] * sp54[2]));
@@ -1340,6 +1441,11 @@ void func_802909F0(void) {
     s32 i;
     s32 k;
 
+    // Fresh tick for the Battle bump-partner record (also stale-proof: a tick
+    // with no kart contact reads -1 and never fires a phantom bump hit).
+    for (i = 0; i < NUM_PLAYERS; i++) {
+        gBattleBumpPartnerPid[i] = -1;
+    }
     for (i = 0; i < 7; i++) {
         ply = &gPlayers[i];
 

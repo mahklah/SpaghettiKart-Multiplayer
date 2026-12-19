@@ -281,6 +281,26 @@ static void TestRoundTrips() {
     assert(st2.ccSpeedTenths == 0);
     assert(kProtocolVersion >= 23);
 
+    // v27: Battle hit log is a HOST (server) setting. The byte rides on both
+    // StartPayload and LobbyPayload; guests adopt it, no client toggle.
+    assert(kProtocolVersion >= 27);
+    StartPayload st27{};
+    st27.battleHitLog = 1;
+    auto st27b = Pack(PacketType::Start, st27);
+    StartPayload st272{};
+    assert(ParseHeader(st27b.data(), st27b.size(), fh));
+    assert(UnpackPayload(st27b.data() + kHeaderSize, fh.len, st272));
+    assert(st272.battleHitLog == 1);
+    assert(st2.battleHitLog == 0); // old-style zero payload stays off
+    LobbyPayload l27{};
+    l27.numSlots = kMaxPlayers;
+    l27.battleHitLog = 1;
+    auto l27b = Pack(PacketType::Lobby, l27);
+    LobbyPayload l272{};
+    assert(ParseHeader(l27b.data(), l27b.size(), fh));
+    assert(UnpackPayload(l27b.data() + kHeaderSize, fh.len, l272));
+    assert(l272.battleHitLog == 1 && l272.numSlots == kMaxPlayers);
+
     // Edge accumulation (client-server item fix): the sim runs at 60 Hz while Input
     // ships at ~30, and item use is edge-only, so a press that lives entirely
     // between two sends must still reach the host. Pins the three properties the
@@ -451,6 +471,25 @@ static void TestFeedDiff() {
     // Reset for the next session drops both queue and shadow.
     NetFeed::Instance().ResetShadow();
     assert(NetFeed::Instance().Lines().empty());
+    // Bugfix round 4: two events in the same frame must BOTH be kept, with
+    // the newer one appended BELOW the older still-active line (never
+    // overwritten). A rapid burst fills to the raised 8-line cap before the
+    // oldest live line is evicted.
+    NetFeed::Instance().Announce("A hit B with a bump");
+    NetFeed::Instance().Announce("B hit A with a bump");
+    assert(NetFeed::Instance().Lines().size() == 2);
+    assert(NetFeed::Instance().Lines().front().text == "A hit B with a bump");
+    assert(NetFeed::Instance().Lines().back().text == "B hit A with a bump");
+    assert(NetFeed::Instance().Lines().front().bornMs == NetFeed::Instance().Lines().back().bornMs);
+    for (int i = 0; i < 6; i++) {
+        NetFeed::Instance().Announce("burst");
+    }
+    assert(NetFeed::Instance().Lines().size() == 8); // reached cap, no eviction yet
+    assert(NetFeed::Instance().Lines().front().text == "A hit B with a bump");
+    NetFeed::Instance().Announce("one more");
+    assert(NetFeed::Instance().Lines().size() == 8); // cap holds
+    assert(NetFeed::Instance().Lines().front().text == "B hit A with a bump"); // oldest evicted
+    NetFeed::Instance().ResetShadow();
     printf("feed diff ok\n");
 }
 
@@ -1075,6 +1114,168 @@ static void TestBye() {
     printf("bye ok\n");
 }
 
+// v25 netplay Battle: the balloon/ghost state fields ride StatePayload, the
+// match end rides BattleOver, ghost resets ride BattleGhost, and the Handoff
+// seeds a joiner's balloon count. The pure helpers mirror vanilla's balloon pop
+// and last-man-standing logic so the replication core is testable without game
+// headers.
+static void TestBattleProtocol() {
+    // 1. StatePayload v25 battle fields round-trip, including the -1 negative
+    //    balloon count (eliminated) which is the case most likely to be mangled
+    //    by an unsigned read.
+    StatePayload s{};
+    s.slot = 2;
+    s.balloons = -1;       // eliminated: no balloons left
+    s.balloonStatus = 0x1A; // slot0 gone, slot1 present, slot2 departing
+    s.battleAlpha = 96;
+    auto bytes = Pack(PacketType::State, s);
+    FrameHeader fh{};
+    assert(ParseHeader(bytes.data(), bytes.size(), fh));
+    assert(fh.type == PacketType::State);
+    StatePayload s2{};
+    assert(UnpackPayload(bytes.data() + kHeaderSize, fh.len, s2));
+    assert(s2.balloons == -1);
+    assert(s2.balloonStatus == 0x1A);
+    assert(s2.battleAlpha == 96);
+    // A zero-filled old-style StatePayload must round-trip zeros too, so an
+    // unrelated Versus packet cannot fabricate a phantom balloon count.
+    StatePayload s3{};
+    s3.balloons = 2; // all three up on a fresh spawn
+    auto b3 = Pack(PacketType::State, s3);
+    StatePayload s32{};
+    assert(ParseHeader(b3.data(), b3.size(), fh));
+    assert(UnpackPayload(b3.data() + kHeaderSize, fh.len, s32));
+    assert(s32.balloons == 2);
+    assert(s32.balloonStatus == 0 && s32.battleAlpha == 0);
+
+    // 2. BattleOverPayload: winner slot, elimination count and elimination order.
+    BattleOverPayload bo{};
+    bo.winnerSlot = 5;
+    bo.elimCount = 3;
+    bo.elimSlots[0] = 1;
+    bo.elimSlots[1] = 4;
+    bo.elimSlots[2] = 0;
+    auto bb = Pack(PacketType::BattleOver, bo);
+    FrameHeader fh3{};
+    assert(ParseHeader(bb.data(), bb.size(), fh3));
+    assert(fh3.type == PacketType::BattleOver);
+    BattleOverPayload bo2{};
+    assert(UnpackPayload(bb.data() + kHeaderSize, fh3.len, bo2));
+    assert(bo2.winnerSlot == 5 && bo2.elimCount == 3);
+    assert(bo2.elimSlots[0] == 1 && bo2.elimSlots[1] == 4 && bo2.elimSlots[2] == 0);
+    assert(bo2.elimSlots[7] == 0); // untouched tail stays zero
+
+    // 3. BattleGhostPayload: single slot byte remaps the ghost that just reset.
+    BattleGhostPayload bg{};
+    bg.slot = 7;
+    auto gb = Pack(PacketType::BattleGhost, bg);
+    assert(ParseHeader(gb.data(), gb.size(), fh3));
+    assert(fh3.type == PacketType::BattleGhost && fh3.len == 1);
+    BattleGhostPayload bg2{};
+    assert(UnpackPayload(gb.data() + kHeaderSize, fh3.len, bg2));
+    assert(bg2.slot == 7);
+    BattleGhostPayload bg3{};
+    assert(!UnpackPayload(gb.data() + kHeaderSize, 0, bg3));
+
+    // 4. HandoffPayload v25 balloon seed: a joiner taking over a kart with two
+    //    balloons left must start with two, not three fresh ones.
+    HandoffPayload h{};
+    h.slot = 1;
+    h.character = 3;
+    h.balloons = 1; // two balloons popped already
+    auto hb = Pack(PacketType::Handoff, h);
+    HandoffPayload h2{};
+    assert(ParseHeader(hb.data(), hb.size(), fh));
+    assert(fh.type == PacketType::Handoff);
+    assert(UnpackPayload(hb.data() + kHeaderSize, fh.len, h2));
+    assert(h2.balloons == 1 && h2.slot == 1 && h2.character == 3);
+
+    // 5. Pure helpers mirror vanilla's balloon pop index and last-man-standing.
+    //    BattlePopIndex: 2 live -> pop marks index 2 departing.
+    assert(BattlePopIndex(2, 1) == 2);
+    assert(BattlePopIndex(1, 0) == 1);
+    assert(BattlePopIndex(0, -1) == 0); // last balloon -> eliminated
+    assert(BattlePopIndex(2, 2) == -1); // no decrement, no pop
+    assert(BattlePopIndex(-1, -1) == -1); // already out
+    // BattleWinner: all alive -> no winner; one alive -> that kart; all dead ->
+    // first eliminated kart (vanilla's fallback when everyone wipes at once).
+    int8_t balloons[kMaxPlayers] = { 2, 1, -1, 0, 1, -1, 0, 2 };
+    bool present[kMaxPlayers] = { true, true, true, true, true, true, true, true };
+    assert(BattleWinner(balloons, present) == -1); // six alive
+    int8_t one[kMaxPlayers] = { -1, -1, -1, 1, -1, -1, -1, -1 };
+    bool allPresent[kMaxPlayers] = { true, true, true, true, true, true, true, true };
+    assert(BattleWinner(one, allPresent) == 3); // kart 3 last standing
+    int8_t none[kMaxPlayers] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    assert(BattleWinner(none, allPresent) == 0); // first dead wins on total wipe
+    // present=false karts must not count as alive or dead; only kart 6 exists.
+    bool onlySix[kMaxPlayers] = { false, false, false, false, false, false, true, false };
+    assert(BattleWinner(none, onlySix) == 6);
+
+    // 6. Wire version gate: v25 is at least 25 and the new packet ids do not
+    //    collide with existing reserved ids.
+    assert(kProtocolVersion >= 25);
+    assert((uint8_t) PacketType::BattleOver == 20);
+    assert((uint8_t) PacketType::BattleGhost == 21);
+    // 6b. v26 Battle hit feed: ItemEvent::BattleHit reuses the Event stream.
+    //     slot = attacker, targetSlot = victim, itemId = cause, extra = origin
+    //     tag; the EventPayload round-trip must preserve all four.
+    assert(kProtocolVersion >= 26);
+    assert((uint8_t) ItemEvent::BattleHit == 9);
+    assert((uint8_t) ItemEvent::KartBump == 8); // no collision with the bump id
+    assert(kBattleHitStar == 10 && kBattleHitGhostBomb == 12);
+    assert(kBattleHitBump == 13); // v27 hard kart-bump spinout hit cause
+    {
+        EventPayload hit{};
+        hit.type = (uint8_t) ItemEvent::BattleHit;
+        hit.slot = 3;       // attacker slot
+        hit.targetSlot = 6; // victim slot
+        hit.itemId = (uint8_t) NetItem::RedShell; // cause
+        hit.extra = 6;      // emitter localSlot (echo-origin tag)
+        auto hbytes = Pack(PacketType::Event, hit);
+        FrameHeader fhH{};
+        assert(ParseHeader(hbytes.data(), hbytes.size(), fhH));
+        assert(fhH.type == PacketType::Event);
+        EventPayload hit2{};
+        assert(UnpackPayload(hbytes.data() + kHeaderSize, fhH.len, hit2));
+        assert(hit2.type == (uint8_t) ItemEvent::BattleHit);
+        assert(hit2.slot == 3 && hit2.targetSlot == 6);
+        assert(hit2.itemId == (uint8_t) NetItem::RedShell && hit2.extra == 6);
+        // Star and ghost-bomb causes must ride the same field untouched too.
+        EventPayload hit3{};
+        hit3.type = (uint8_t) ItemEvent::BattleHit;
+        hit3.slot = 0;
+        hit3.targetSlot = 7;
+        hit3.itemId = kBattleHitGhostBomb;
+        hit3.extra = 7;
+        auto h3b = Pack(PacketType::Event, hit3);
+        FrameHeader fhH3{};
+        assert(ParseHeader(h3b.data(), h3b.size(), fhH3));
+        EventPayload hit3r{};
+        assert(UnpackPayload(h3b.data() + kHeaderSize, fhH3.len, hit3r));
+        assert(hit3r.itemId == kBattleHitGhostBomb && hit3r.slot == 0 && hit3r.targetSlot == 7);
+    }
+    // 7. Host arena validation: the four battle arenas pass, race tracks and the
+    //    podium ceremony never do (a stale Versus pick cannot start a Battle).
+    assert(IsBattleArenaHash(Fnv1a("mk:block_fort")));
+    assert(IsBattleArenaHash(Fnv1a("mk:skyscraper")));
+    assert(IsBattleArenaHash(Fnv1a("mk:double_deck")));
+    assert(IsBattleArenaHash(Fnv1a("mk:big_donut")));
+    assert(!IsBattleArenaHash(Fnv1a("mk:luigi_raceway")));
+    assert(!IsBattleArenaHash(Fnv1a("mk:podium_ceremony")));
+    assert(!IsBattleArenaHash(0));
+    // 8. v27 win ceremony phases: wait (no banner) -> big "X WINS" -> wait ->
+    //    exit. The pinned boundaries keep both machines staged identically.
+    assert(!BattleWinBannerWindow(0));
+    assert(!BattleWinBannerWindow(kBattleWinLeadMs - 1));
+    assert(BattleWinBannerWindow(kBattleWinLeadMs));
+    assert(BattleWinBannerWindow(kBattleWinLeadMs + kBattleWinShowMs - 1));
+    assert(!BattleWinBannerWindow(kBattleWinLeadMs + kBattleWinShowMs));
+    assert(!BattleWinExitWindow(kBattleWinLeadMs + kBattleWinShowMs + kBattleWinTailMs - 1));
+    assert(BattleWinExitWindow(kBattleWinLeadMs + kBattleWinShowMs + kBattleWinTailMs));
+    assert(!BattleWinBannerWindow(kBattleWinLeadMs + kBattleWinShowMs + kBattleWinTailMs));
+    printf("battle protocol ok\n");
+}
+
 // FIXED net race pacing (2026-12-16): a live net race pins every machine to the
 // same logic rate regardless of local fps/vsync/refresh-rate settings. The logic
 // rate is (fps x ticks per frame); primary (60x1) and fallback (30x2) both equal
@@ -1101,6 +1302,7 @@ int main() {
     TestTruncationGuard();
     TestKartBump();
     TestBye();
+    TestBattleProtocol();
     TestFixedPaceInvariant();
     TestPuppetPredict();
     TestFollowSteadyStateLag();

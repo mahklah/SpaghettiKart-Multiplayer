@@ -1323,6 +1323,13 @@ void func_8002B9CC(Player* player, s8 arg1, UNUSED s32 arg2) {
             player->kartPropulsionStrength /= 4;
             player->currentSpeed /= 4;
             if (!(player->effects & 0x80) && !(player->effects & 0x40)) {
+                // v27 Battle bump: hard-speed bump -> spinout (and a balloon pop in
+                // Battle). Announce it as "X hit Y with a bump"; the partner was
+                // recorded by the kart-vs-kart collision this tick.
+                if (gModeSelection == BATTLE && arg1 >= 0 && arg1 < NUM_PLAYERS &&
+                    gBattleBumpPartnerPid[arg1] >= 0 && gBattleBumpPartnerPid[arg1] != arg1) {
+                    NetReportBattleHit(gBattleBumpPartnerPid[arg1], (s32) arg1, NET_BATTLE_HIT_BUMP);
+                }
                 func_8008C73C(player, arg1);
             }
         }
@@ -1334,6 +1341,10 @@ void func_8002B9CC(Player* player, s8 arg1, UNUSED s32 arg2) {
             player->kartPropulsionStrength /= 4;
             player->currentSpeed /= 4;
             if (!(player->effects & 0x80) && !(player->effects & 0x40)) {
+                if (gModeSelection == BATTLE && arg1 >= 0 && arg1 < NUM_PLAYERS &&
+                    gBattleBumpPartnerPid[arg1] >= 0 && gBattleBumpPartnerPid[arg1] != arg1) {
+                    NetReportBattleHit(gBattleBumpPartnerPid[arg1], (s32) arg1, NET_BATTLE_HIT_BUMP);
+                }
                 func_8008C73C(player, arg1);
             }
         }
@@ -4421,6 +4432,13 @@ void handle_a_press_for_all_players_during_race(void) {
             switch (gModeSelection) {
                 case GRAND_PRIX:
                 case VERSUS: // netplay: 1P screen with VS grid; vanilla never pairs the two
+                // v25 net Battle: netplay runs BATTLE mode on a 1P screen, but
+                // vanilla battle only ever ran split-screen (menus.c forces 2P for
+                // Battle), so this 1P branch had no BATTLE case and the human's
+                // input never reached the kart. Share the netplay/VERSUS dispatch
+                // (incl. the per-pid ghost-aware loop below). Offline Battle never
+                // uses 1P, so offline behaviour is unchanged.
+                case BATTLE:
                     handle_a_press_for_player_during_race(gPlayerOne, gControllerOne, 0);
                     // Netplay client-server (host side): vanilla dispatches pad input to
                     // exactly ONE kart in this screen mode, and everything else on the

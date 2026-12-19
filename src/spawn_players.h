@@ -38,6 +38,11 @@ void spawn_and_set_player_spawns(void);
 void spawn_players_gp_one_player(f32*, f32*, f32);
 void spawn_players_versus_one_player(f32*, f32*, f32);
 void spawn_players_netplay_one_player(f32*, f32*, f32);
+// v25 net Battle: place the 8-grid-row field on the arena's opposite pairs
+// (row order frozen per arena; see spawn_players.c). Called from
+// spawn_and_set_player_spawns when gModeSelection == BATTLE and a net session
+// is live, since the stock arena dispatcher has no SCREEN_MODE_1P case.
+void spawn_players_netplay_battle(void);
 void spawn_players_gp_two_player(f32* arg0, f32* arg1, f32);
 void spawn_players_versus_two_player(f32*, f32*, f32);
 void spawn_players_2p_battle(f32*, f32*, f32);

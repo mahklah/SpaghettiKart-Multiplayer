@@ -58,6 +58,13 @@ void NetFeed::Prune() {
     }
 }
 
+void NetFeed::Announce(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    Push(text);
+}
+
 void NetFeed::Push(const std::string& text) {
     // A flapping peer must not flood the banner stack; oldest lines go first.
     if (mLines.size() >= kMaxLines) {

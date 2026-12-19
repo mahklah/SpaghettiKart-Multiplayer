@@ -13,6 +13,9 @@
 #include "port/Game.h" // gTrackRegistry
 #include "port/ui/PortMenu.h"
 
+extern "C" int NetBattleDebugEnabled(void);
+extern "C" void NetBattleLog(const char* line);
+
 namespace GameUI {
 extern std::shared_ptr<PortMenu> mPortMenu;
 } // namespace GameUI
@@ -29,6 +32,8 @@ using SK::Net::kMaxNameLen;
 using SK::Net::NetSession;
 using SK::Net::Role;
 using SK::Net::SessionState;
+using SK::Net::GameMode;
+using SK::Net::IsBattleArenaHash;
 
 char sPlayerName[kMaxNameLen] = "Player";
 char sHostIp[64] = "127.0.0.1";
@@ -117,11 +122,47 @@ std::string TrackNameForHash(uint32_t hash) {
     return "<not installed>";
 }
 
+// First selectable registry track for the requested lobby mode. Used when the
+// host switches Versus <-> Battle and the old pick belongs to the other mode:
+// the arena/track sets are disjoint, so a mode switch must re-pick rather than
+// carry an invalid hash that StartBattle would refuse (task 4 decision).
+uint32_t FirstTrackHashForMode(bool battle) {
+    for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
+        if (!info || info->ResourceName == "mk:podium_ceremony") {
+            continue;
+        }
+        if (info->Battle == battle) {
+            return Fnv1a(info->ResourceName.c_str());
+        }
+    }
+    return 0;
+}
+
 void DrawSessionWidgets(WidgetInfo& info) {
     NetSession& net = NetSession::Instance();
     ImGuiIO& io = ImGui::GetIO();
     ImGui::PushItemWidth(250.0f * io.FontGlobalScale);
     LoadPersistentFields();
+
+    // v27 Battle hit log: a HOST (server) setting. The host toggles it; guests
+    // adopt it from the Lobby/Start stamps and their checkbox is read-only.
+    {
+        bool hitFeed = net.BattleHitLog();
+        const bool canEdit = net.GetRole() != Role::Client;
+        if (canEdit) {
+            ImGui::BeginDisabled(false);
+        } else {
+            ImGui::BeginDisabled(true);
+        }
+        if (ImGui::Checkbox("Show Battle hit log", &hitFeed)) {
+            net.SetBattleHitLog(hitFeed);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(canEdit ? "Battle only: top-right banners like 'Mario hit Luigi with a red shell' and per-kart hit counts (host setting)."
+                                      : "Battle hit log is set by the host.");
+        }
+    }
 
     if (net.GetRole() == Role::Offline) {
         // Stacked vertically: the menu column is too narrow for a one-row
@@ -262,6 +303,46 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 }
             }
 
+            // Mode selector (host only): Versus race (the legacy multi-mode track list)
+            // or Battle (the four arenas only). Arenas never show in the Versus/GP
+            // track picker and race tracks never show in the Battle picker; swapping
+            // modes re-picks a valid track so StartBattle cannot be armed with a race
+            // track (task 4).
+            if (net.GetRole() == Role::Host) {
+                ImGui::BeginDisabled(net.GpActive());
+                int modeIdx = net.IsBattleMode() ? 1 : 0;
+                if (ImGui::Combo("Mode", &modeIdx, "Versus race\0Battle\0")) {
+                    const GameMode nextMode = modeIdx == 1 ? GameMode::Battle : GameMode::GrandPrix;
+                    if (nextMode != net.GetGameMode()) {
+                        net.SetGameMode(nextMode);
+                        // Persist the lobby mode so a relaunch (e.g. a developer
+                        // repeatedly testing Battle across two rigs) starts in the
+                        // same mode instead of defaulting back to Versus. Read back
+                        // in NetSession::HostGame next to the CPU-count restore.
+                        CVarSetInteger("gMultiplayer.Mode",
+                                       nextMode == GameMode::Battle ? (int) GameMode::Battle : (int) GameMode::GrandPrix);
+                        CVarSave();
+                        if (NetBattleDebugEnabled()) {
+                            char line[128];
+                            snprintf(line, sizeof(line), "LobbyMode change resolved=%d track=%08X",
+                                     (int) nextMode, net.SelectedTrack());
+                            NetBattleLog(line);
+                        }
+                        // Swap the track pick to the new mode's category when the old
+                        // one is not allowed there. Saved CVar follows so a relaunch
+                        // remembers a coherent pick.
+                        const bool wantBattle = nextMode == GameMode::Battle;
+                        if (net.SelectedTrack() != 0 && (IsBattleArenaHash(net.SelectedTrack()) != wantBattle)) {
+                            const uint32_t fresh = FirstTrackHashForMode(wantBattle);
+                            net.SetSelectedTrack(fresh);
+                            CVarSetInteger("gMultiplayer.Track", (long long) fresh);
+                            CVarSave();
+                        }
+                    }
+                }
+                ImGui::EndDisabled();
+            }
+
             // Host picks the track; everyone sees the current choice.
             if (net.GetRole() == Role::Host) {
                 // Restore the remembered pick once per hosted session, but only
@@ -276,16 +357,30 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     sTrackRestored = true;
                     if (net.SelectedTrack() == 0) {
                         const uint32_t savedTrack = (uint32_t) CVarGetInteger("gMultiplayer.Track", 0);
-                        if (savedTrack != 0) {
+                        if (savedTrack != 0 && IsBattleArenaHash(savedTrack) == net.IsBattleMode()) {
                             net.SetSelectedTrack(savedTrack);
+                        } else {
+                            // The remembered pick belongs to the other mode (or none):
+                            // pick a valid default for the current mode so Start never
+                            // sits on a category the mode forbids.
+                            const uint32_t fresh = FirstTrackHashForMode(net.IsBattleMode());
+                            if (fresh != 0) {
+                                net.SetSelectedTrack(fresh);
+                            }
                         }
                     }
                 }
                 std::string current =
                     net.SelectedTrack() != 0 ? TrackNameForHash(net.SelectedTrack()) : "<current track>";
-                if (ImGui::BeginCombo("Track", current.c_str())) {
+                if (ImGui::BeginCombo(net.IsBattleMode() ? "Battle arena" : "Track", current.c_str())) {
                     for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
                         if (!info || info->ResourceName == "mk:podium_ceremony") {
+                            continue;
+                        }
+                        // Mode gating: battle arenas only in Battle, race tracks only
+                        // outside Battle. This is what makes arenas non-selectable in
+                        // Versus/Grand Prix and race courses non-selectable in Battle.
+                        if (info->Battle != net.IsBattleMode()) {
                             continue;
                         }
                         bool selected = Fnv1a(info->ResourceName.c_str()) == net.SelectedTrack();
@@ -293,6 +388,12 @@ void DrawSessionWidgets(WidgetInfo& info) {
                             net.SetSelectedTrack(Fnv1a(info->ResourceName.c_str()));
                             CVarSetInteger("gMultiplayer.Track", (long long) Fnv1a(info->ResourceName.c_str()));
                             CVarSave();
+                            if (NetBattleDebugEnabled()) {
+                                char line[128];
+                                snprintf(line, sizeof(line), "LobbyTrack pick battle=%d track=%08X name=%s",
+                                         net.IsBattleMode() ? 1 : 0, net.SelectedTrack(), info->Name.c_str());
+                                NetBattleLog(line);
+                            }
                         }
                     }
                     ImGui::EndCombo();
@@ -392,8 +493,10 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     ImGui::EndCombo();
                 }
             } else {
+                ImGui::Text("Mode: %s", net.IsBattleMode() ? "Battle" : "Versus race");
                 if (net.SelectedTrack() != 0) {
-                    ImGui::Text("Track: %s", TrackNameForHash(net.SelectedTrack()).c_str());
+                    ImGui::Text(net.IsBattleMode() ? "Battle arena: %s" : "Track: %s",
+                                TrackNameForHash(net.SelectedTrack()).c_str());
                 }
                 ImGui::Text("CPU opponents: %d", net.CpuCount());
                 ImGui::Text("CC speed: %d CC", (int) net.CcSpeed());
@@ -439,6 +542,11 @@ void DrawSessionWidgets(WidgetInfo& info) {
                             if (!info || info->ResourceName == "mk:podium_ceremony") {
                                 continue;
                             }
+                            // Battle arenas are NOT Grand Prix tracks: they stay out
+                            // of the GP map list entirely (task 4 owner rule).
+                            if (info->Battle) {
+                                continue;
+                            }
                             const uint32_t hash = Fnv1a(info->ResourceName.c_str());
                             if (ImGui::Selectable(info->Name.c_str())) {
                                 sGpTracks.push_back(hash);
@@ -467,17 +575,33 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     CVarSetInteger("gMultiplayer.GpRevealPoints", reveal ? 1 : 0);
                     CVarSave();
                 }
-                ImGui::BeginDisabled(sGpTracks.empty());
-                if (ImGui::Button("Start Grand Prix")) {
-                    net.StartGrandPrix(sGpTracks);
-                }
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                if (ImGui::Button("Start race")) {
-                    net.StartRace();
+                if (net.IsBattleMode()) {
+                    // Battle arm button replaces the Grand Prix / Versus pair: an
+                    // arena pick is required (StartBattle itself re-validates the hash).
+                    ImGui::BeginDisabled(net.GpActive() || !IsBattleArenaHash(net.SelectedTrack()));
+                    if (ImGui::Button("Start Battle")) {
+                        net.StartBattle();
+                    }
+                    ImGui::EndDisabled();
+                } else {
+                    ImGui::BeginDisabled(sGpTracks.empty());
+                    if (ImGui::Button("Start Grand Prix")) {
+                        net.StartGrandPrix(sGpTracks);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Start race")) {
+                        net.StartRace();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("battle arenas are hidden here");
                 }
             } else if (net.GpActive()) {
                 ImGui::Text("Grand Prix: %d races", (int) net.GpNumRaces());
+            }
+            if (net.GetRole() != Role::Host && net.GpActive() == false && net.IsBattleMode() &&
+                net.GetState() == SessionState::Lobby) {
+                ImGui::Text("Battle armed - waiting for host");
             }
         } else if (net.GetState() == SessionState::Racing) {
             ImGui::TextUnformatted("Race in progress...");

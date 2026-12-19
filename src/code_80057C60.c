@@ -5911,6 +5911,41 @@ void func_8006B9CC(Player* player, s8 arg1) {
     }
 }
 
+// v25 net Battle: silently copy a peer kart's balloon state from its snapshot.
+// The owner machine already ran the pop sound + elimination trigger; a puppet
+// only needs the departing-status bits so its balloons visibly pop in the same
+// order. No sound, no func_8008FD4C.
+void NetApplyRemoteBalloonState(s32 playerIndex, s32 balloons, u16 packedStatus) {
+    if (playerIndex < 0 || playerIndex >= NUM_PLAYERS) {
+        return;
+    }
+    if (balloons < -1) {
+        balloons = -1;
+    }
+    if (balloons > 3) {
+        balloons = 3;
+    }
+    if ((s32) gPlayerBalloonCount[playerIndex] != balloons) {
+        if (NetBattleDebugEnabled()) {
+            char line[128];
+            snprintf(line, sizeof(line), "balloon mirror pid=%d %d->%d", (int) playerIndex,
+                     (int) gPlayerBalloonCount[playerIndex], (int) balloons);
+            NetBattleLog(line);
+        }
+        gPlayerBalloonCount[playerIndex] = (s16) balloons;
+    }
+    // Packed low byte per slot: 0 gone, 1 present, 2 departing. Only copy the
+    // low two bits so a stale status field cannot invent a departing balloon
+    // the owner never marked.
+    for (int k = 0; k < 3; k++) {
+        u16 s = (u16) ((packedStatus >> (2 * k)) & 3u);
+        if (s > BALLOON_STATUS_DEPARTING) {
+            s = BALLOON_STATUS_PRESENT;
+        }
+        gPlayerBalloonStatus[playerIndex][k] = s;
+    }
+}
+
 void func_8006BA94(Player* player, s8 playerIndex, s8 arg2) {
     if (gPlayerBalloonStatus[playerIndex][0] != BALLOON_STATUS_GONE) {
         render_battle_balloon(player, playerIndex, 0, arg2);
@@ -6589,6 +6624,30 @@ void func_8006E058(void) {
                     if (gPlayerCountSelection1 == 4) {
                         func_8006E420(gPlayerFour, 3, 0);
                         break;
+                    }
+
+                    // v25 net Battle: a netplay 1P field carries 8 kart rows, and
+                    // func_8006E420 is what drives the balloon sway (func_8006B9CC)
+                    // and the balloon draw (func_8006BA94) for each kart. The stock
+                    // block above only covers the split-screen player count, so a
+                    // net battle would animate/draw balloons for P1/P2 only. Run
+                    // the full existing field here (func_8006E420 itself skips
+                    // PLAYER_INACTIVE rows).
+                    if (gModeSelection == BATTLE && NetplaySessionActive()) {
+                        // Netplay pins gPlayerCountSelection1 = 1, so the stock calls
+                        // above only reached P1/P2; the 1P/2P boundary means P3..P8
+                        // (pid 2..7) are the rows still uncovered.
+                        for (s32 pid = 2; pid < NUM_PLAYERS; pid++) {
+                            func_8006E420(&gPlayers[pid], (s8) pid, 0);
+                        }
+                        static bool sBattleLoopLogged = false;
+                        if (!sBattleLoopLogged && NetBattleDebugEnabled()) {
+                            sBattleLoopLogged = true;
+                            char line[128];
+                            snprintf(line, sizeof(line), "balloon loop netField=8 mode=%d screen=%d",
+                                     (int) gModeSelection, (int) gActiveScreenMode);
+                            NetBattleLog(line);
+                        }
                     }
 
                     break;

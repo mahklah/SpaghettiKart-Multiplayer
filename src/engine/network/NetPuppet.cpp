@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 
 #include "NetProtocol.h"
+#include "engine/network/NetFeed.h" // v26 Battle hit feed: banner stack reuse
 #include "engine/TrackBrowser.h"
 #include "engine/World.h"
 #include "engine/actors/Text.h"
@@ -171,6 +172,29 @@ extern "C" void NetSyncRanks(void) {
     SK::Net::NetPuppet::Instance().SyncRanks(net);
 }
 
+// v25 net Battle: a ghost bomb just reset (func_8008FC1C tagged someone and
+// vanished). Only the kart's OWNER machine speaks for it; peers clear their
+// puppet on the relayed BattleGhost event (DrainBattleGhost).
+extern "C" void NetBattleGhostReset(s32 playerId) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline || net.GetState() != SK::Net::SessionState::Racing) {
+        return;
+    }
+    if (playerId < 0 || playerId >= NUM_PLAYERS || !NetLocalDrivesPlayer(playerId)) {
+        return; // not ours to announce
+    }
+    // Inlined from SlotForPlayerId (that helper is defined below this point).
+    const uint8_t localSlot = net.LocalSlot();
+    const uint8_t slot = (uint8_t) (playerId == 0 ? localSlot : (playerId <= (int) localSlot ? playerId - 1 : playerId));
+    net.BroadcastBattleGhost(slot);
+    if (NetBattleDebugEnabled()) {
+        char line[128];
+        snprintf(line, sizeof(line), "ghost reset pid=%d slot=%d role=%d", (int) playerId, (int) slot,
+                 (int) net.GetRole());
+        NetBattleLog(line);
+    }
+}
+
 // Grid index -> starting-grid row, called from spawn_players.c while the race
 // scene builds. The row is the lobby slot that drives this grid position, so
 // every machine spawns every kart on the same tile (see OnRaceStart for the
@@ -278,6 +302,223 @@ extern "C" void NetBroadcastThunder(s32 playerId) {
 // whether the dying actor is a replica of a puppet's item (see NetPuppet.h).
 extern "C" void NetReportItemHit(struct Actor* actor) {
     SK::Net::NetPuppet::Instance().ReportItemHit(actor);
+}
+
+// v26 Battle hit feed helpers. cause byte -> wording ("a red shell") and slot ->
+// display name (roster name for a human slot, "CPU <character>" for an AI
+// filler slot riding an unclaimed grid row).
+static const char* BattleHitCauseWord(uint8_t cause) {
+    switch (cause) {
+        case (uint8_t) SK::Net::NetItem::Banana:
+            return "a banana";
+        case (uint8_t) SK::Net::NetItem::BananaBunch:
+            return "a banana bunch";
+        case (uint8_t) SK::Net::NetItem::GreenShell:
+            return "a green shell";
+        case (uint8_t) SK::Net::NetItem::TripleGreenShell:
+            return "a triple green shell";
+        case (uint8_t) SK::Net::NetItem::RedShell:
+            return "a red shell";
+        case (uint8_t) SK::Net::NetItem::TripleRedShell:
+            return "a triple red shell";
+        case (uint8_t) SK::Net::NetItem::BlueSpinyShell:
+            return "a blue spiny shell";
+        case (uint8_t) SK::Net::NetItem::FakeItemBox:
+            return "a fake item box";
+        case SK::Net::kBattleHitStar:
+            return "a star";
+        case SK::Net::kBattleHitGhostBomb:
+            return "a ghost bomb";
+        case SK::Net::kBattleHitBump:
+            return "a bump";
+        default:
+            return "an item";
+    }
+}
+
+static std::string BattleSlotDisplayName(SK::Net::NetSession& net, uint8_t slot) {
+    if (slot >= SK::Net::kMaxPlayers) {
+        return "?";
+    }
+    const SK::Net::NetSlot& s = net.Slot(slot);
+    if (s.used) {
+        return s.name[0] != 0 ? s.name : "Player";
+    }
+    // Unclaimed slot: an AI filler kart. Its character id lives on the playerId
+    // the slot maps to (same rule CollectRows uses).
+    const int pid = SK::Net::NetPuppet::SlotToPlayerId(slot, net.LocalSlot());
+    if (pid >= 0 && pid < NUM_PLAYERS) {
+        const int ch = gPlayers[pid].characterId;
+        if (ch >= 0 && ch < (int) SK::Net::kNumCharacters) {
+            return std::string("CPU ") + SK::Net::kCharacterNames[ch];
+        }
+    }
+    return "CPU";
+}
+
+// One landed hit: bump the session's hit counters (per-kart + match total) and,
+// when the local Battle hit log toggle is on, push the banner line. Shared by
+// the emitter's local report and the peers' relayed apply.
+static void ApplyBattleHit(SK::Net::NetSession& net, uint8_t attackerSlot, uint8_t victimSlot, uint8_t cause) {
+    if (attackerSlot >= SK::Net::kMaxPlayers || victimSlot >= SK::Net::kMaxPlayers) {
+        return;
+    }
+    net.AddBattleHit(attackerSlot);
+    if (CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0) {
+        // Bugfix round 3: self-hits are shown too, phrased "X hit themselves
+        // with <cause>"; every other hit keeps the "X hit Y with <cause>" line.
+        const std::string attackerName = BattleSlotDisplayName(net, attackerSlot);
+        const std::string text = attackerSlot == victimSlot
+                                     ? attackerName + " hit themselves with " + BattleHitCauseWord(cause)
+                                     : attackerName + " hit " + BattleSlotDisplayName(net, victimSlot) + " with " +
+                                           BattleHitCauseWord(cause);
+        SK::Net::NetFeed::Instance().Announce(text);
+    }
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "battle hit attackerSlot=%d victimSlot=%d cause=%d role=%d",
+                 (int) attackerSlot, (int) victimSlot, (int) cause, (int) net.GetRole());
+        NetBattleLog(line);
+    }
+}
+
+// BattleHit duplicate-detection window (Bugfix round 2, 2026-12-19): a hit can
+// be SEEN by only one machine (puppet overlap on the attacker's side vs the
+// victim owner's own collision) - e.g. a ghost bomb contact or a shell replica
+// that reaches the puppet a frame late. Either detector may emit the hit; this
+// per-cause unordered-pair window (separate from KartBump's) swallows the far
+// machine's detection of the same contact so the hit counts/banner once and
+// the victim trigger is raised once. Reset on race start (OnRaceStart).
+// ponytail: pure time window like KartBump, a pair grinding together re-fires
+// after 30 ticks.
+static int32_t sHitFiredTick[16][8][8];
+static bool sHitInit = false;
+
+static bool HitPairOpen(uint8_t cause, uint8_t a, uint8_t b) {
+    if (cause >= 16) {
+        cause = 0;
+    }
+    if (!sHitInit) {
+        for (int c = 0; c < 16; c++) {
+            for (int a2 = 0; a2 < 8; a2++) {
+                for (int b2 = 0; b2 < 8; b2++) {
+                    sHitFiredTick[c][a2][b2] = SK::Net::kKeyAbsent;
+                }
+            }
+        }
+        sHitInit = true;
+    }
+    if (a >= 8 || b >= 8) {
+        return false;
+    }
+    // Bugfix round 4: the window is ORDERED (attacker, victim), not unordered.
+    // The same hit emitted by either machine always carries the same ordered
+    // pair (semantic attacker/victim, not detector order), so it still dedupes;
+    // but a mutual hard bump where BOTH karts spin out emits (B,A) on one
+    // machine and (A,B) on the other - two real hits that an unordered table
+    // collapsed into one. Self-hits (a == b) use the diagonal cell naturally.
+    // Expiry mirrors KartBumpWindowOpen (wrap -> expired).
+    const int32_t last = sHitFiredTick[cause][a][b];
+    if (last == SK::Net::kKeyAbsent) {
+        return true;
+    }
+    const int32_t since = gTickCounter - last;
+    return since >= SK::Net::kBumpWindowTicks || since < 0;
+}
+
+static void HitPairMark(uint8_t cause, uint8_t a, uint8_t b) {
+    if (cause >= 16) {
+        cause = 0;
+    }
+    if (a < 8 && b < 8) {
+        sHitFiredTick[cause][a][b] = gTickCounter;
+    }
+}
+
+// Which vanilla trigger the victim's owner machine must raise when it receives a
+// BattleHit it could not observe itself (Bugfix round 2). 0 = no trigger (unknown
+// cause). Mapping mirrors actors.c/race_logic.c: green = LOW_TUMBLE, red/blue =
+// HIGH_TUMBLE, banana = HIT_BANANA, fake box / ghost bomb = VERTICAL_TUMBLE,
+// star = HIT_BY_STAR.
+static s32 BattleHitTrigger(uint8_t cause) {
+    switch (cause) {
+        case (uint8_t) SK::Net::NetItem::GreenShell:
+        case (uint8_t) SK::Net::NetItem::TripleGreenShell:
+            return LOW_TUMBLE_TRIGGER;
+        case (uint8_t) SK::Net::NetItem::RedShell:
+        case (uint8_t) SK::Net::NetItem::TripleRedShell:
+        case (uint8_t) SK::Net::NetItem::BlueSpinyShell:
+            return HIGH_TUMBLE_TRIGGER;
+        case (uint8_t) SK::Net::NetItem::Banana:
+        case (uint8_t) SK::Net::NetItem::BananaBunch:
+            return HIT_BANANA_TRIGGER;
+        case (uint8_t) SK::Net::NetItem::FakeItemBox:
+        case SK::Net::kBattleHitGhostBomb:
+            return VERTICAL_TUMBLE_TRIGGER;
+        case SK::Net::kBattleHitStar:
+            return HIT_BY_STAR_TRIGGER;
+        case SK::Net::kBattleHitBump:
+            return 0; // victim owner spins out locally; no remote trigger needed
+        default:
+            return 0;
+    }
+}
+
+// v26 Battle hit feed / Battle damage relay: one landed hit so every peer
+// shows the banner and bumps its hit counters, and the victim's OWNER machine
+// raises the vanilla trigger (BattleHitTrigger) on receipt when it could not
+// observe the hit itself. attackerPid/victimPid are playerIds; cause is a NetItem
+// id or kBattleHitStar/kBattleHitGhostBomb. Battle netplay only (offline/Versus/
+// GP untouched). The emitter applies locally, then relays one BattleHit event
+// with its localSlot as the echo-origin tag so it ignores its own relayed echo.
+// Either detector may emit (the victim's own collision, or the attacker's
+// PruneItemsInsidePuppets / ghost-bomb overlap on a puppet); the shared
+// HitPairOpen window dedupes simultaneous detections per cause.
+extern "C" void NetReportBattleHit(s32 attackerPid, s32 victimPid, s32 cause) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline || net.GetState() != SK::Net::SessionState::Racing) {
+        return;
+    }
+    if (gModeSelection != BATTLE || !net.IsBattleMode()) {
+        return; // v26 hit feed is Battle-only; Versus/GP untouched
+    }
+    if (attackerPid < 0 || attackerPid >= NUM_PLAYERS || victimPid < 0 || victimPid >= NUM_PLAYERS) {
+        return;
+    }
+    // Bugfix round 4: a Star/Boo kart takes no damage (vanilla masks the
+    // TRIGGERS in apply_triggers while either effect bit is set), so no
+    // balloon is lost - no hit shows in the feed/counters. The victim's
+    // mirrored effects bits on a puppet make this decision valid on the
+    // attacker's machine too.
+    if (gPlayers[victimPid].effects & (STAR_EFFECT | BOO_EFFECT)) {
+        return;
+    }
+    const uint8_t localSlot = net.LocalSlot();
+    const uint8_t attackerSlot =
+        (uint8_t) (attackerPid == 0 ? localSlot : (attackerPid <= (s32) localSlot ? attackerPid - 1 : attackerPid));
+    const uint8_t victimSlot =
+        (uint8_t) (victimPid == 0 ? localSlot : (victimPid <= (s32) localSlot ? victimPid - 1 : victimPid));
+    if (attackerSlot >= SK::Net::kMaxPlayers || victimSlot >= SK::Net::kMaxPlayers) {
+        return;
+    }
+    // Bugfix round 3: attackerPid == victimPid is a SELF-hit (own banana/fake
+    // box/shell); it is allowed through so the feed can show "X hit themselves".
+    // Bugfix round 2: any detector may emit now - the victim's owner when its
+    // own collision resolved, or the attacker's machine when its puppet prune
+    // saw the overlap first. The shared per-cause window keeps it to one hit.
+    const uint8_t itemCause = (uint8_t) cause;
+    if (!HitPairOpen(itemCause, attackerSlot, victimSlot)) {
+        return;
+    }
+    HitPairMark(itemCause, attackerSlot, victimSlot);
+    ApplyBattleHit(net, attackerSlot, victimSlot, itemCause);
+    SK::Net::EventPayload ev{};
+    ev.type = (uint8_t) SK::Net::ItemEvent::BattleHit;
+    ev.slot = attackerSlot;
+    ev.targetSlot = victimSlot;
+    ev.itemId = itemCause;
+    ev.extra = (int32_t) localSlot; // echo-origin tag: emitter ignores its echo
+    net.BroadcastItemEvent(ev);
 }
 
 // func_8007B040 (update_objects.c) Boo hook: the local window scan found no
@@ -592,6 +833,21 @@ extern "C" void NetAudioLog(const char* line) {
     SPDLOG_WARN("[AudioDbg] {}", line);
 }
 
+// Netplay Battle diagnostic bridge. Zero-cost when the cvar is off: callers
+// guard their formatting with NetBattleDebugEnabled() first, so a disabled
+// battle never builds a string or reformats args. WARN level matches the
+// KartBump/NetDiag precedent (the runtime logger sits at warn in release).
+extern "C" int NetBattleDebugEnabled(void) {
+    return CVarGetInteger("gNetBattleDebug", 0) != 0 ? 1 : 0;
+}
+
+extern "C" void NetBattleLog(const char* line) {
+    if (line == NULL || line[0] == '\0') {
+        return;
+    }
+    SPDLOG_WARN("[NetBattle] {}", line);
+}
+
 extern "C" void NetLogKartContact(s32 idOne, s32 idTwo, f32 dist, f32 contactDist, f32 penetration, f32 relSpeed,
                                   s32 oneLocal, s32 twoLocal) {
     if (CVarGetInteger("gNetPuppetDebug", 0) == 0) {
@@ -736,6 +992,35 @@ StatePayload SnapshotKart(Player* pl) {
     // owner's throttle exactly like a CPU kart's.
     if (pl->kartProps & THROTTLE) {
         p.flags2 |= 2u;
+    }
+    // v25 battle: mirror the owner's balloon/ghost state. pid comes from the
+    // Player array pointer (gPlayers is the base every call site uses).
+    {
+        const s32 pid = (s32) (pl - gPlayers);
+        if (pid >= 0 && pid < NUM_PLAYERS) {
+            p.balloons = (int8_t) gPlayerBalloonCount[pid];
+            uint8_t packed = 0;
+            for (int k = 0; k < 3; k++) {
+                packed |= (uint8_t) ((gPlayerBalloonStatus[pid][k] & 3u) << (2 * k));
+            }
+            p.balloonStatus = packed;
+            p.battleAlpha = (uint8_t) (pl->alpha < 0 ? 0 : (pl->alpha > 255 ? 255 : pl->alpha));
+            if (pl->type & PLAYER_UNKNOWN_0x40) {
+                p.flags2 |= 4u; // ghost-bomb active
+            }
+            if (pl->triggers & LOSE_BATTLE_EFFECT) {
+                p.flags2 |= 8u; // fade-out (last balloon popped)
+            }
+            if (pl->triggers & BECOME_BOMB_EFFECT) {
+                p.flags2 |= 16u; // fade-in of the ghost bomb
+            }
+            if (pl->kartProps & BECOME_INVISIBLE) {
+                p.flags2 |= 32u; // particle pool cleared (fade phases)
+            }
+            if (pl->type & PLAYER_CINEMATIC_MODE) {
+                p.flags2 |= 64u; // eliminated
+            }
+        }
     }
     // The item window is the inventory between pickup and use (a held actor is
     // only spawned when the button is pressed), so this byte - not the actor
@@ -1180,6 +1465,7 @@ void NetPuppet::Tick() {
     }
     if (mRacing) {
         UpdatePuppets(net);
+        DrainBattleGhost(net); // v25 Battle: peer ghost-bomb resets -> clear puppet state
         ApplyPendingHandoff(net); // mid-race join: our own kart takes over a CPU's spot
         // (No self-kart reconciliation: see the Phase 2b note in the plan. The
         // client's own kart is authoritative for its own screen and is NEVER
@@ -1198,7 +1484,38 @@ void NetPuppet::Tick() {
             PruneItemsInsidePuppets(); // consume free items a puppet drives over
         }
         TickGrandPrix(net);
+        TickBattle(net);
         Diag();
+    }
+}
+
+// v25 net Battle: drain relayed BattleGhost events. A peer's ghost bomb reset
+// (func_8008FC1C): clear its puppet state so the bomb sprite/alpha vanish and
+// the kart stays gone on this screen too.
+void NetPuppet::DrainBattleGhost(NetSession& net) {
+    uint8_t slot = kNoSlot;
+    while (net.ConsumeBattleGhost(slot)) {
+        if (slot >= kMaxPlayers) {
+            continue;
+        }
+        const int8_t pid = PlayerIdForSlot(slot, net.LocalSlot());
+        if (pid < 0 || pid >= NUM_PLAYERS || !NetIsPuppetPlayer(pid)) {
+            continue; // our own kart: the local reset path already handled it
+        }
+        Player* pl = &gPlayers[pid];
+        // Mirror func_8008FC1C exactly: the owner overwrites the kart's type to
+        // PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU (no PLAYER_EXISTS),
+        // which makes the kart vanish from every loop/render pass on its own
+        // machine. Do the same here so the puppet disappears on this screen too.
+        pl->type = PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU;
+        pl->alpha = ALPHA_MIN;
+        pl->triggers &= ~(LOSE_BATTLE_EFFECT | BECOME_BOMB_EFFECT);
+        CM_DisplayBattleBombKart(pid, 0);
+        if (NetBattleDebugEnabled()) {
+            char line[128];
+            snprintf(line, sizeof(line), "ghost reset recv slot=%d pid=%d -> cleared", (int) slot, (int) pid);
+            NetBattleLog(line);
+        }
     }
 }
 
@@ -1208,6 +1525,28 @@ void NetPuppet::Tick() {
 extern "C" int NetGpShouldExitToLobby(void) {
     auto& net = SK::Net::NetSession::Instance();
     return net.GetRole() != SK::Net::Role::Offline && net.ConsumeGpExitToLobby() ? 1 : 0;
+}
+
+// v25 net Battle finale seam (race_logic.c func_8028FCBC top): true once when a
+// BattleOver result landed on this machine and the race scene should drop back
+// to the start menu. Consumes the session's one-shot flag and flips mState to
+// Lobby so the still-connected roster resumes; the result survives in the
+// session until the next Start resets it.
+extern "C" int NetBattleShouldExitToLobby(void) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline) {
+        return 0;
+    }
+    if (!net.ConsumeBattleExitToLobby()) {
+        return 0;
+    }
+    if (NetBattleDebugEnabled()) {
+        char line[160];
+        snprintf(line, sizeof(line), "battle exit seam role=%d winnerSlot=%d elimCount=%d",
+                 (int) net.GetRole(), (int) net.BattleWinnerSlot(), (int) net.BattleElimCount());
+        NetBattleLog(line);
+    }
+    return 1;
 }
 
 // race_logic.c seam, called on the same frame as the quit-to-ceremony
@@ -1477,6 +1816,71 @@ void NetPuppet::TickGrandPrix(NetSession& net) {
     }
 }
 
+// v25 net Battle match end. The host alone declares the winner: its engine
+// update_player_battle_status() (race_logic.c) sees every kart's balloon
+// count (its own karts locally, guest rows through the snapshot mirror),
+// sets gPlayerWinningIndex and calls func_8028E028 -> RACE_FINISHED when one
+// kart is left standing. Here the host detects that state, maps the winning
+// playerId to its lobby slot, and sends one BattleOver carrying the winner +
+// the elimination order it recorded as each kart hit -1. Clients never run
+// the win block (race_logic.c gates it on NetIsHostRole); their HandleBattleOver
+// flips the exit flag and the race_logic.c seam returns both screens to the
+// live lobby.
+void NetPuppet::TickBattle(NetSession& net) {
+    if (!mRacing || !net.IsBattleMode() || net.GetRole() == Role::Offline) {
+        return;
+    }
+    // Arm on a provably fresh field: the race is IN_PROGRESS and karts exist.
+    if (!mBattlePartsKnown && gRaceState == RACE_IN_PROGRESS) {
+        bool anyKart = false;
+        for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
+            if (gPlayers[pid].type & PLAYER_EXISTS) {
+                mBattlePart[pid] = true;
+                anyKart = true;
+            }
+        }
+        mBattlePartsKnown = anyKart;
+    }
+    if (!mBattlePartsKnown) {
+        return;
+    }
+    // Record elimination order: first time a present kart's balloon count goes
+    // negative. The engine's own PLAYER_CINEMATIC_MODE flip happens in
+    // update_player_battle_status for the same condition; keying on the count
+    // catches a guest kart the frame its mirror lands too.
+    for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
+        if (!mBattlePart[pid] || mBattleElimDone[pid]) {
+            continue;
+        }
+        if (gPlayerBalloonCount[pid] < 0) {
+            mBattleElimDone[pid] = true;
+            if (mBattleElimCount < kMaxPlayers) {
+                mBattleElimOrder[mBattleElimCount++] =
+                        SlotForPlayerId(pid, net.LocalSlot());
+            }
+            if (NetBattleDebugEnabled()) {
+                char line[160];
+                snprintf(line, sizeof(line), "battle elim pid=%d slot=%d order=%d alive_left=?",
+                         (int) pid, (int) mBattleElimOrder[mBattleElimCount - 1], (int) mBattleElimCount);
+                NetBattleLog(line);
+            }
+        }
+    }
+    if (net.GetRole() != Role::Host || mBattleDone) {
+        return; // clients only mirror; host is the only winner authority
+    }
+    if (gRaceState != RACE_FINISHED) {
+        return; // match still running
+    }
+    const s32 winnerPid = gPlayerWinningIndex;
+    if (winnerPid < 0 || winnerPid >= NUM_PLAYERS) {
+        return;
+    }
+    const uint8_t winnerSlot = SlotForPlayerId(winnerPid, net.LocalSlot());
+    net.HostFinishBattle(winnerSlot, mBattleElimOrder, mBattleElimCount);
+    mBattleDone = true;
+}
+
 void NetPuppet::SyncRanks(NetSession& net) {
     const bool host = net.GetRole() == Role::Host;
     const uint8_t localSlot = net.LocalSlot();
@@ -1630,6 +2034,7 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     // bump windows: a pair table and a tick counter from the previous race would
     // otherwise silence the first real contact of this one.
     sBumpInit = false;
+    sHitInit = false;
     sPuppetMask = 0;
     mPendingHandoff = false;
     // Drop any edges banked while this machine was in menus or on the previous
@@ -1646,6 +2051,13 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     // run and its karts have been spawned on the grid.
     mFinishSeen = 0;
     mRaceArmed = false;
+    // v25 net Battle: fresh field, fresh battle-end tracking.
+    mBattlePartsKnown = false;
+    mBattleDone = false;
+    mBattleElimCount = 0;
+    memset(mBattlePart, 0, sizeof(mBattlePart));
+    memset(mBattleElimDone, 0, sizeof(mBattleElimDone));
+    memset(mBattleElimOrder, 0, sizeof(mBattleElimOrder));
     net.SetResultProvider([this](ResultPayload& out) { ProvideRaceResult(out); });
     // A mid-race joiner receives Welcome+Start+Handoff in one batch: grab the
     // briefing now so the character table below and the spawn both place us as
@@ -1786,8 +2198,15 @@ void NetPuppet::OnRaceStart(NetSession& net) {
         if (!(pl->type & PLAYER_EXISTS)) {
             return h; // no filler kart on that row: nothing to hand over
         }
+        // v25 net Battle: an eliminated kart (0 balloons) or a ghost bomb must
+        // never be handed over - the spectator would take over a dead kart.
+        if (net.IsBattleMode() &&
+            (gPlayerBalloonCount[pid] < 0 || (pl->type & (PLAYER_UNKNOWN_0x40 | PLAYER_CINEMATIC_MODE)) != 0)) {
+            return h;
+        }
         h.slot = wantSlot;
         h.character = (uint8_t) pl->characterId;
+        h.balloons = (int8_t) gPlayerBalloonCount[pid]; // v25 Battle: balloon seed
         h.lap = (uint8_t) (pl->lapCount < 0 ? 0 : pl->lapCount);
         h.windowItem = (uint8_t) (pl->currentItemCopy & 0xFF);
         h.pathIndex = (uint8_t) gPathIndexByPlayerId[pid];
@@ -1833,6 +2252,12 @@ void NetPuppet::OnRaceStart(NetSession& net) {
         Player* pl = &gPlayers[pid];
         if (!(pl->type & PLAYER_EXISTS)) {
             return false; // free row, but no kart standing on it
+        }
+        // v25 net Battle: dead karts (no balloons left) and ghost bombs are not
+        // takeable; the spectator list must not offer them.
+        if (net.IsBattleMode() &&
+            (gPlayerBalloonCount[pid] < 0 || (pl->type & (PLAYER_UNKNOWN_0x40 | PLAYER_CINEMATIC_MODE)) != 0)) {
+            return false;
         }
         outChar = (uint8_t) pl->characterId;
         return true;
@@ -1918,10 +2343,25 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     //    live race instead crashes update_path_index on stale path counts.
     //  - any menu state: plain gamestate switch, like the engine's debug
     //    scene jump in menu_items.c; race_logic_loop never runs there.
-    gModeSelection = VERSUS;
+    // v25 net Battle: the host's gameMode (adopted on Start/HandleLobby) picks
+    // the engine mode the scene builds under. Battle gets gModeSelection = BATTLE
+    // so vanilla supplies balloons, pop rules, the mk:battle item table and the
+    // ghost-bomb lifecycle; Versus and Grand Prix stay VERSUS.
+    // gPlaceItemBoxes is already 1 from the menu path but pin it so a prior
+    // Time Trial (which zeroes it) can never leave a Battle arena item-box-less.
+    const bool battleMode = net.IsBattleMode();
+    gModeSelection = battleMode ? BATTLE : VERSUS;
     gCCSelection = CC_150;
     gScreenModeSelection = SCREEN_MODE_1P;
     gPlayerCount = gPlayerCountSelection1 = 1;
+    gPlaceItemBoxes = 1;
+    if (NetBattleDebugEnabled()) {
+        char line[160];
+        snprintf(line, sizeof(line), "OnRaceStart battle=%d engineMode=%d screen=%d cc=%d startSeq=%u",
+                 battleMode ? 1 : 0, (int) gModeSelection, (int) gScreenModeSelection, (int) gCCSelection,
+                 (unsigned) net.StartSeq());
+        NetBattleLog(line);
+    }
     gCurrentCourseId = (s16) TrackBrowser_GetTrackIndex();
     gFadeModeSelection = 1;
     // Kill the attract demo: RACE_STAGING calls start_race() every frame while
@@ -2018,6 +2458,7 @@ void NetPuppet::ApplyPendingHandoff(NetSession& net) {
         mHandoff.lap = s.lap;
         mHandoff.pathIndex = s.pathIndex;
         mHandoff.windowItem = s.windowItem; // the host may have rolled a new item
+        mHandoff.balloons = s.balloons;     // v25 Battle: balloon count follows the kart
     }
 
     // Place on the RISING EDGE of the engine's gate: the frame the scene
@@ -2058,6 +2499,23 @@ void NetPuppet::ApplyPendingHandoff(NetSession& net) {
         // dragging lapCount down toward a fresh 0.
         gLapCountByPlayerId[0] = (s32) mHandoff.lap;
         gPreviousPlayerZ[0] = pl->pos[2];
+        // v25 net Battle: the taken-over kart's balloons teleport with it. The
+        // joiner's fresh kart spawned with 3 balloons; reseat the count and the
+        // present/gone balloon statuses so this machine's battle state matches
+        // the kart it took over (only live karts with balloons >= 0 are handed
+        // over - see the handoff provider). Departing statuses stay local; the
+        // exact packed status follows on the owner's own snapshots once it emits.
+        if (net.IsBattleMode()) {
+            gPlayerBalloonCount[0] = (s16) mHandoff.balloons;
+            for (int k = 0; k < 3; k++) {
+                gPlayerBalloonStatus[0][k] = (k <= (int) mHandoff.balloons) ? BALLOON_STATUS_PRESENT : BALLOON_STATUS_GONE;
+            }
+            if (NetBattleDebugEnabled()) {
+                char line[128];
+                snprintf(line, sizeof(line), "handoff battle seed balloons=%d", (int) mHandoff.balloons);
+                NetBattleLog(line);
+            }
+        }
         mHandoffPlaced = true;
     }
 
@@ -2408,12 +2866,53 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             // the alpha ramps in, holds, and ramps out here too. Clear the
             // particle pool like trigger_boo's human branch does, so no drift
             // smoke lingers on the fading kart.
-            if ((rs.snap.flags2 & 1u) && !(mPrevFlags2[slot] & 1u)) {
+            const uint8_t prevF2 = mPrevFlags2[slot];
+            if ((rs.snap.flags2 & 1u) && !(prevF2 & 1u)) {
                 gPlayerBooEffectStartTime[pid] = (s32) gCourseTimer;
                 for (s32 p = 0; p < 10; p++) {
                     pl->particlePool0[p].isAlive = 0;
                     pl->particlePool0[p].unk_01E = 0;
                     pl->particlePool0[p].type = 0;
+                }
+            }
+            // v25 net Battle: mirror the owner-authored battle state for this
+            // puppet. Balloons + packed departing statuses and the fade alpha are
+            // copied verbatim. Ghost flags are applied as STATE (type bits +
+            // bomb display), NOT triggers - the owner already ran the fade
+            // machine and the elimination trigger, and re-running them on a
+            // puppet would fight the mirrored alpha. Log only on transitions.
+            if (net.IsBattleMode()) {
+                u16 packed = 0;
+                for (int k = 0; k < 3; k++) {
+                    packed |= (u16) ((rs.snap.balloonStatus >> (2 * k)) & 3u) << (2 * k);
+                }
+                NetApplyRemoteBalloonState(pid, (s32) rs.snap.balloons, packed);
+                pl->alpha = (s16) rs.snap.battleAlpha;
+                const bool ghost = (rs.snap.flags2 & 4u) != 0;
+                const bool elim = (rs.snap.flags2 & 64u) != 0;
+                const bool invis = (rs.snap.flags2 & 32u) != 0;
+                if (ghost) {
+                    pl->type |= PLAYER_UNKNOWN_0x40;
+                } else {
+                    pl->type &= ~PLAYER_UNKNOWN_0x40;
+                }
+                if (elim) {
+                    pl->type |= PLAYER_CINEMATIC_MODE;
+                } else {
+                    pl->type &= ~PLAYER_CINEMATIC_MODE;
+                }
+                if (invis) {
+                    pl->kartProps |= BECOME_INVISIBLE;
+                } else {
+                    pl->kartProps &= ~BECOME_INVISIBLE;
+                }
+                CM_DisplayBattleBombKart(pid, ghost ? (s32) rs.snap.battleAlpha : 0);
+                if (NetBattleDebugEnabled() && (prevF2 & (4u | 64u)) != (rs.snap.flags2 & (4u | 64u))) {
+                    char line[160];
+                    snprintf(line, sizeof(line), "puppet battle flags pid=%d slot=%d ghost=%d elim=%d alpha=%d balloons=%d",
+                             (int) pid, (int) slot, ghost ? 1 : 0, elim ? 1 : 0, (int) rs.snap.battleAlpha,
+                             (int) rs.snap.balloons);
+                    NetBattleLog(line);
                 }
             }
             mPrevFlags2[slot] = rs.snap.flags2;
@@ -2875,7 +3374,18 @@ static void PruneItemsInsidePuppets() {
             // Star: vanilla still consumes the item but wipes the queued
             // tumble trigger; do the same for the puppet (its STAR_EFFECT bit
             // arrives via the snapshot mirror).
-            if (!(pl->effects & STAR_EFFECT)) {
+            // Bugfix round 2: in Battle netplay the victim's owner machine may
+            // not see this overlap (its replica was killed by Consume before its
+            // own collision tick) -> the local effect call below never reached
+            // the victim's REAL kart, and popping the puppet's balloon here got
+            // mirrored back. Emit the hit (the victim owner raises its trigger
+            // on receipt) and let the owner's snapshot mirror the tumble back.
+            // Star and Boo stay immune exactly like the vanilla collision path.
+            if (gModeSelection == BATTLE) {
+                if (!(pl->effects & (STAR_EFFECT | BOO_EFFECT))) {
+                    NetReportBattleHit(OwnerPid(actor), (s32) pid, (s32) NetItemForActor(actor->type));
+                }
+            } else if (!(pl->effects & STAR_EFFECT)) {
                 if (actor->type == ACTOR_GREEN_SHELL) {
                     if (!(pl->effects & 0x400)) {
                         func_8008C528(pl, (s8) pid); // low tumble / spinout
@@ -3502,6 +4012,48 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
     while (net.ConsumeItemEvent(item)) {
         const EventPayload& ev = item.ev;
         const int8_t pid = PlayerIdForSlot(ev.slot, net.LocalSlot());
+        if (ev.type == (uint8_t) ItemEvent::BattleHit) {
+            // v26 Battle hit feed. The relayed echo of our own emit carries our
+            // localSlot in `extra`; skip it so one hit counts/shows once. The
+            // relay already fixed attacker/victim slots, players included.
+            if (ev.extra == (int32_t) net.LocalSlot()) {
+                continue;
+            }
+            if (net.IsBattleMode()) {
+                // Bugfix round 2: the ATTACKER's machine may have detected the
+                // combat contact on its puppet replica first (PruneItemsInsidePuppets)
+                // and consumed the shell before the victim's own collision could
+                // resolve -> victim kan no trigger. Dedupe against that machine's
+                // own detection with the shared per-cause window and raise the
+                // vanilla trigger on OUR local victim kart on receipt so it
+                // tumbles and pops a balloon.
+                if (!HitPairOpen(ev.itemId, ev.slot, ev.targetSlot)) {
+                    continue; // duplicate detection of the same contact
+                }
+                HitPairMark(ev.itemId, ev.slot, ev.targetSlot);
+                const s32 hitTrigger = BattleHitTrigger(ev.itemId);
+                const int8_t victimPid = PlayerIdForSlot(ev.targetSlot, net.LocalSlot());
+                // Bugfix round 4: the emitter's stale puppet view may have
+                // missed a Star/Boo that just started on OUR real victim -
+                // immune means no balloon loss, so drop the hit here too.
+                if (victimPid >= 0 && victimPid < NUM_PLAYERS && NetLocalDrivesPlayer(victimPid) &&
+                    (gPlayers[victimPid].effects & (STAR_EFFECT | BOO_EFFECT))) {
+                    continue;
+                }
+                if (hitTrigger != 0 && victimPid >= 0 && victimPid < NUM_PLAYERS &&
+                    NetLocalDrivesPlayer(victimPid) && !(gPlayers[victimPid].triggers & hitTrigger)) {
+                    gPlayers[victimPid].triggers |= hitTrigger;
+                    if (NetBattleDebugEnabled()) {
+                        char line[160];
+                        snprintf(line, sizeof(line), "battle hit recv -> trigger pid=%d slot=%d cause=%d trig=%d",
+                                 (int) victimPid, (int) ev.targetSlot, (int) ev.itemId, (int) hitTrigger);
+                        NetBattleLog(line);
+                    }
+                }
+                ApplyBattleHit(net, ev.slot, ev.targetSlot, ev.itemId);
+            }
+            continue;
+        }
         if (ev.type == (uint8_t) ItemEvent::KartBump) {
             // A peer confirmed a contact this machine may not have even seen (its
             // pose for the far kart was a few frames off). Raise the bump on every
@@ -3710,6 +4262,12 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
 
 void NetPuppet::Reset() {
     mRacing = false;
+    mBattlePartsKnown = false;
+    mBattleDone = false;
+    mBattleElimCount = 0;
+    memset(mBattlePart, 0, sizeof(mBattlePart));
+    memset(mBattleElimDone, 0, sizeof(mBattleElimDone));
+    memset(mBattleElimOrder, 0, sizeof(mBattleElimOrder));
     mCeremonyActive = false;
     mCeremonyFrames = 0;
     mCeremonySeen = false;

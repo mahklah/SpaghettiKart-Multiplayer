@@ -83,6 +83,53 @@ public:
     // the resource name, the same id SelectedTrack() uses.
     void StartGrandPrix(const std::vector<uint32_t>& trackHashes);
 
+    // ---- Battle (v25) ----
+    // The current race mode. GrandPrix is the legacy "normal Versus race" value
+    // (0) every existing Start stamps; Battle (1) selects the net Battle on one of
+    // the four arenas. SetGameMode is the host's lobby intention, adopted by
+    // guests through Lobby snapshots and carried on every Start (including the
+    // mid-race Takeover replay) so every machine builds the same mode.
+    GameMode GetGameMode() const { return mGameMode; }
+    bool IsBattleMode() const { return mGameMode == GameMode::Battle; }
+    void SetGameMode(GameMode mode); // host only, lobby intention
+    // Host only: arm a Battle on the currently selected arena. Lobby state only;
+    // refuses while a Grand Prix is active and refuses when the selected track is
+    // not one of the four battle arenas. Broadcasts Start(gameMode = Battle).
+    void StartBattle();
+    // Host seam: the host owns every kart's balloon count, so it alone names the
+    // last kart standing and broadcasts the elimination order in one BattleOver.
+    void HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount);
+    // Result visible on both machines once BattleOver/HandleBattleOver landed.
+    bool BattleResultValid() const { return mBattleResultValid; }
+    uint8_t BattleWinnerSlot() const { return mBattleWinnerSlot; }
+    uint8_t BattleElimCount() const { return mBattleElimCount; }
+    uint8_t BattleElimSlot(uint8_t index) const {
+        return index < mBattleElimCount && index < kMaxPlayers ? mBattleElimOrder[index] : kNoSlot;
+    }
+    // v26 Battle hit feed: per-kart hits LANDED, keyed by lobby slot, plus the
+    // match-wide total. Reset on a fresh Battle arm/Start and Leave; counted on
+    // every machine from the relayed BattleHit event (and the local emit).
+    void AddBattleHit(uint8_t attackerSlot);
+    uint8_t BattleHitCount(uint8_t slot) const { return slot < kMaxPlayers ? mBattleHits[slot] : 0; }
+    uint8_t BattleHitTotal() const { return mBattleHitTotal; }
+    // v27: the Battle hit log is a HOST (server) setting: the host toggles it
+    // and stamps the value on Lobby + Start snaps (guests adopt it on receipt,
+    // no client toggle). Local CVar holds the last adopted value.
+    bool BattleHitLog() const;
+    void SetBattleHitLog(bool on); // host/offline: persists + rebroadcasts Lobby
+    // race_logic.c seam: true once when the Battle result has been decided and
+    // this machine's race scene should drop back to the live lobby. Mirrors
+    // ConsumeGpExitToLobby (one-shot flag; flips mState to Lobby). Bugfix round
+    // 5: the flip is HELD for the timed win ceremony (wait -> big "X WINS" ->
+    // wait -> menu); BattleWinBannerActive() says when the banner is on screen.
+    bool ConsumeBattleExitToLobby();
+    bool BattleWinBannerActive() const;
+    // Ghost-bomb reset propagation: a kart that became a ghost bomb tagged someone
+    // and vanished (func_8008FC1C). The owner emits; the host relays; every peer
+    // clears the matching puppet's ghost state via ConsumeBattleGhost.
+    void BroadcastBattleGhost(uint8_t slot);
+    bool ConsumeBattleGhost(uint8_t& outSlot);
+
     // ---- Grand Prix (v13) ----
     bool GpActive() const { return mGpActive; }
     uint8_t GpRaceIndex() const { return mGpRace; }
@@ -375,6 +422,14 @@ private:
     void HandleGpOver(const GpOverPayload& p);
     void HandleGpClose(const GpClosePayload& p);
     void HandleGpFinish(const GpFinishPayload& p);
+    void HandleBattleOver(const BattleOverPayload& p);
+    void HandleBattleGhost(const BattleGhostPayload& p, int peer);
+    // Host: common Start-payload builder shared by StartRace and StartBattle
+    // (grid freeze, seed, CPU clamp, CC speed/client-server stamps, StartSeq).
+    void ArmRaceHost(GameMode mode);
+    // Store a BattleOver result on either machine and arm the exit seam.
+    void ApplyBattleOver(const BattleOverPayload& p);
+    void ResetBattleResult();
     // Host: replay the GP picture (snapshot + live closing timer + finish log of
     // the current race) to ONE peer that joined a running session. Called from
     // AdmitSpectator and from HandleHello during a GP intermission.
@@ -405,6 +460,7 @@ private:
 
     NetSlot mSlots[kMaxPlayers];
     uint8_t mLocalSlot = kNoSlot;
+    GameMode mGameMode = GameMode::GrandPrix;
     int mHostPeer = 0; // client: the single peer id is 0
     uint32_t mRaceSeed = 0;
     uint32_t mTrackHash = 0;
@@ -443,6 +499,21 @@ private:
     std::function<StatePayload()> mGhostProvider; // solo test, filled by NetPuppet
     std::function<uint8_t(uint8_t slot)> mRankProvider; // host, filled by NetPuppet
     uint8_t mStampedRank[kMaxPlayers];                  // last rank seen per slot
+
+    // Battle bookkeeping (v25). Balloons/fade/ghost flags ride the State
+    // snapshots; only the match end is host-arbitrated and mirrored through one
+    // BattleOver packet (same shape as the GP Result/GpOver pair). The result
+    // outlives the race scene so the overlay can show it in the lobby, until the
+    // next Start wipes it.
+    bool mBattleExitToLobby = false;
+    uint64_t mBattleWinMs = 0; // NowMs when BattleOver landed (win-ceremony clock)
+    bool mBattleResultValid = false;
+    uint8_t mBattleWinnerSlot = kNoSlot;
+    uint8_t mBattleElimCount = 0;
+    uint8_t mBattleElimOrder[kMaxPlayers] = {};
+    uint8_t mBattleHits[kMaxPlayers] = {};
+    uint8_t mBattleHitTotal = 0;
+    std::deque<uint8_t> mBattleGhostQueue;
 
     // Grand Prix bookkeeping. Host owns mGpTracks/mGpRace/mGpPoints and mirrors
     // them to clients through GpStart + one Result per race, so both sides can

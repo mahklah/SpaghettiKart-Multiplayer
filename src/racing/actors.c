@@ -1976,6 +1976,12 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
                 break;
             }
             player->triggers |= HIT_BANANA_TRIGGER;
+            // v26 Battle hit feed: a banana/bunch landed on this (owner-local) kart.
+            NetReportBattleHit((s32) temp_v1, (s32) temp_lo,
+                               (((struct BananaActor*) actor)->state == FIRST_BANANA_BUNCH_BANANA ||
+                                ((struct BananaActor*) actor)->state == BANANA_BUNCH_BANANA)
+                                   ? ITEM_BANANA_BUNCH
+                                   : ITEM_BANANA);
             owner = &gPlayers[temp_v1];
             if (owner->type & PLAYER_HUMAN) {
                 if (actor->flags & 0xF) {
@@ -2010,6 +2016,7 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
             if ((owner->type & PLAYER_HUMAN) && (temp_lo != temp_v1)) {
                 func_800C90F4(temp_v1, (owner->characterId * 0x10) + SOUND_ARG_LOAD(0x29, 0x00, 0x80, 0x06));
             }
+            NetReportBattleHit((s32) temp_v1, (s32) temp_lo, ITEM_GREEN_SHELL);
             destroy_destructable_actor(actor);
             break;
         case ACTOR_BLUE_SPINY_SHELL:
@@ -2024,6 +2031,7 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
             if (!(player->effects & BOO_EFFECT)) {
                 player->triggers |= HIGH_TUMBLE_TRIGGER;
                 func_800C98B8(player->pos, player->velocity, SOUND_ARG_LOAD(0x19, 0x01, 0x80, 0x10));
+                NetReportBattleHit((s32) temp_v1, (s32) temp_lo, ITEM_BLUE_SPINY_SHELL);
             }
             owner = &gPlayers[temp_v1];
             if ((owner->type & PLAYER_HUMAN) && (temp_lo != temp_v1)) {
@@ -2049,6 +2057,7 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
             if (!(player->effects & BOO_EFFECT)) {
                 player->triggers |= HIGH_TUMBLE_TRIGGER;
                 func_800C98B8(player->pos, player->velocity, SOUND_ARG_LOAD(0x19, 0x01, 0x80, 0x10));
+                NetReportBattleHit((s32) temp_v1, (s32) temp_lo, ITEM_RED_SHELL);
             }
             owner = &gPlayers[temp_v1];
             if ((owner->type & PLAYER_HUMAN) && (temp_lo != temp_v1)) {
@@ -2108,6 +2117,7 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
                 break;
             }
             player->triggers |= VERTICAL_TUMBLE_TRIGGER;
+            NetReportBattleHit((s32) temp_v1, (s32) temp_lo, ITEM_FAKE_ITEM_BOX);
             owner = &gPlayers[temp_v1];
             if (owner->type & PLAYER_HUMAN) {
                 if (actor->flags & 0xF) {

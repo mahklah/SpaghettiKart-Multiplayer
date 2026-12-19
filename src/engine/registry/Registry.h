@@ -14,6 +14,10 @@ struct TrackInfo {
     std::string DebugName;
     std::string Length;
     const char* MinimapTexture;
+    // Battle arena marker (v25): only block fort, skyscraper, double deck and big
+    // donut carry it. The lobby track picker lists battle arenas only while the
+    // Battle mode is selected, and the Grand Prix map list never lists them.
+    bool Battle = false;
     // std::string PreviewTexture;
 };
 

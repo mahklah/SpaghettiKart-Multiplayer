@@ -33,6 +33,7 @@ private:
 
     void OnRaceStart(NetSession& net);
     void UpdatePuppets(NetSession& net);
+    void DrainBattleGhost(NetSession& net); // v25 Ghost reset events
     void SyncPause(NetSession& net); // host mirrors its own pause state, guests follow
     // Temporary diagnostic for the v11/v12 rank pipeline: logs this machine's
     // engine ranks next to the host's stamped ranks every 2 s. mStampMask marks
@@ -46,6 +47,17 @@ private:
     // exit back to the session lobby.
     void ProvideRaceResult(ResultPayload& out);
     void TickGrandPrix(NetSession& net);
+    // v25 net Battle: host-only match-end authority. Tracks the participant
+    // set + elimination order from gPlayerBalloonCount and, once the engine
+    // sets RACE_FINISHED (update_player_battle_status on the host), sends one
+    // BattleOver with the winner slot and elimination order. Latched per race.
+    void TickBattle(NetSession& net);
+    bool mBattlePartsKnown = false;
+    bool mBattleDone = false;
+    bool mBattlePart[kMaxPlayers] = {};
+    bool mBattleElimDone[kMaxPlayers] = {};
+    uint8_t mBattleElimOrder[kMaxPlayers] = {};
+    uint8_t mBattleElimCount = 0;
     uint32_t mStartSeqSeen = 0; // Start counter value the current race was entered on
     uint32_t mFinishSeen = 0;   // bit per playerId already logged as finished
     // True only once THIS machine's race has actually gone green. The session's

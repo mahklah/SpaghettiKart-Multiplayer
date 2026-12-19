@@ -53,6 +53,7 @@ extern "C" {
 #include "src/enhancements/collision_viewer.h"
 #include "code_800029B0.h"
 #include "code_80057C60.h"
+#include "racing/race_logic.h" // NetplaySessionActive + NetBattleDebug bridges
 // #include "engine/wasm.h"
 }
 
@@ -246,7 +247,9 @@ void CM_BombKartsWaypoint(s32 cameraId) {
 
 void CM_DisplayBattleBombKart(s32 playerId, s32 primAlpha) {
 
-    if ((playerId < 0) || (playerId > 4)) {
+    // v25 net Battle: the mPlayerBombKart table is now 8 entries, so every
+    // grid row's ghost bomb has its own slot. Offline callers only pass 0..3.
+    if ((playerId < 0) || (playerId >= 8)) {
         return;
     }
 
@@ -260,7 +263,20 @@ void CM_DisplayBattleBombKart(s32 playerId, s32 primAlpha) {
 }
 
 void CM_DrawBattleBombKarts(s32 cameraId) {
-    for (size_t i = 0; i < gPlayerCount; i++) {
+    // v25 net Battle: netplay pins gPlayerCount to 1 (only the local human),
+    // so the stock gPlayerCount loop would only ever draw kart 0's bomb. In a
+    // net session walk the full 8-row field instead; offline stays byte-identical.
+    const size_t count = NetplaySessionActive() ? (size_t) 8 : (size_t) gPlayerCount;
+    if (NetplaySessionActive() && gModeSelection == BATTLE) {
+        static bool sLogged = false;
+        if (!sLogged && NetBattleDebugEnabled()) {
+            sLogged = true;
+            char line[128];
+            snprintf(line, sizeof(line), "bomb draw netField=%d gPlayerCount=%d", 8, (int) gPlayerCount);
+            NetBattleLog(line);
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
         GetWorld()->mPlayerBombKart[i].Draw(i, cameraId);
     }
 }

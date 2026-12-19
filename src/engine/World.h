@@ -128,7 +128,10 @@ public:
     std::unordered_map<s32, OLakitu*> Lakitus;
 
     /** Objects **/
-    PlayerBombKart mPlayerBombKart[4]; // Used in battle mode
+    // v25 net Battle: 8 entries (one per grid row) so a full netplay battle
+    // field can draw a ghost bomb per eliminated kart. Offline vanilla only
+    // ever writes [0..3]; CleanWorld resets all 8.
+    PlayerBombKart mPlayerBombKart[8]; // Used in battle mode
 
     TrainCrossing* AddCrossing(Vec3f position, u32 waypointMin, u32 waypointMax, f32 approachRadius, f32 exitRadius);
     std::vector<std::shared_ptr<TrainCrossing>> Crossings;
