@@ -1014,17 +1014,19 @@ void DrawBattleWinBanner(NetSession& net) {
         return;
     }
     const uint8_t winnerSlot = net.BattleWinnerSlot();
-    const NetSlot& s = net.Slot(winnerSlot < kMaxPlayers ? winnerSlot : 0);
-    const char* winnerName = "?";
+    char winnerName[64] = "?";
     if (winnerSlot < kMaxPlayers) {
+        const NetSlot& s = net.Slot(winnerSlot);
         if (s.used && s.name[0] != 0) {
-            winnerName = s.name; // the human player's name ("Playname")
+            snprintf(winnerName, sizeof(winnerName), "%s", s.name); // human player name
         } else {
-            const uint8_t ch = s.character;
-            winnerName = kCharacterNames[ch < kNumCharacters ? ch : 0];
+            // Unclaimed CPU slots have no roster name/character. Use the actual
+            // captured result character instead of the slot's default (Mario).
+            const uint8_t ch = BattleResultCharacter(net, winnerSlot);
+            snprintf(winnerName, sizeof(winnerName), "CPU (%s)", kCharacterNames[ch < kNumCharacters ? ch : 0]);
         }
     }
-    char text[64];
+    char text[96];
     snprintf(text, sizeof(text), "%s WINS", winnerName);
     ImFont* font = ImGui::GetFont();
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * WindowScale();

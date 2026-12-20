@@ -2725,6 +2725,13 @@ void func_8004F3E4(s32 arg0) {
                 if (NetplaySessionActive() && !((gPlayerOne + idx)->type & PLAYER_EXISTS)) {
                     continue;
                 }
+                // Bug 38: other netplay players' detonated ghosts stay off the
+                // minimap. Active karts and the local player's own marker remain.
+                if (NetplaySessionActive() && idx != 0 &&
+                    ((gPlayerOne + idx)->type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+                    !((gPlayerOne + idx)->type & PLAYER_UNKNOWN_0x40) && gPlayerBalloonCount[idx] < 0) {
+                    continue;
+                }
                 if (!((gPlayerOne + idx)->type & PLAYER_UNKNOWN_0x40)) {
                     draw_minimap_character(arg0, idx, (gPlayerOne + idx)->characterId);
                 }
