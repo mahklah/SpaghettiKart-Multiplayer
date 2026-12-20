@@ -10,6 +10,10 @@
 #include <libultraship/libultraship.h>
 #include <fast/Fast3dGui.h>
 #include <ship/Context.h>
+#include <ship/controller/controldeck/ControlDeck.h>
+#include <ship/controller/controldevice/controller/Controller.h>
+#include <ship/controller/controldevice/controller/ControllerButton.h>
+#include <ship/window/gui/IconsFontAwesome4.h>
 
 #include "engine/network/NetFeed.h"
 #include "engine/network/NetPuppet.h"
@@ -83,6 +87,67 @@ float LineH(ImFont* font, float fs) {
     return ImGui::GetTextLineHeight();
 }
 
+// Show the physical inputs assigned to a logical button in the player's config.
+// Prefer keyboard and gamepad mappings; other input types are not useful here.
+std::string MappedButtonLabel(CONTROLLERBUTTONS_T bitmask, const char* fallback) {
+    auto deck = Ship::Context::GetRawInstance()->GetControlDeck();
+    if (deck == nullptr) {
+        return fallback;
+    }
+    auto controller = deck->GetControllerByPort(0);
+    if (controller == nullptr) {
+        return fallback;
+    }
+    auto button = controller->GetButton(bitmask);
+    if (button == nullptr) {
+        return fallback;
+    }
+
+    auto mappings = button->GetAllButtonMappings();
+    std::vector<std::string> ids;
+    for (const auto& [id, mapping] : mappings) {
+        ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+
+    std::vector<std::string> names;
+    for (const auto deviceType : {Ship::PhysicalDeviceType::Keyboard, Ship::PhysicalDeviceType::SDLGamepad}) {
+        for (const auto& id : ids) {
+            const auto& mapping = mappings[id];
+            if (mapping == nullptr || mapping->GetPhysicalDeviceType() != deviceType) {
+                continue;
+            }
+            std::string name = mapping->GetPhysicalInputName();
+            // SDL's Start mapping is a toolbar icon; use the readable logical name.
+            if (bitmask == BTN_START && name.find(ICON_FA_BARS) != std::string::npos) {
+                name = "Start";
+            }
+            if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(name);
+            }
+        }
+    }
+
+    std::string label;
+    for (const auto& name : names) {
+        if (!label.empty()) {
+            label += "/";
+        }
+        label += name;
+    }
+    return label.empty() ? fallback : label;
+}
+
+std::string ScoreScreenCloseLabel() {
+    return "Close (Start: " + MappedButtonLabel(BTN_START, "Start") +
+           " | B: " + MappedButtonLabel(BTN_B, "B") + ")";
+}
+
+bool ScoreScreenClosePressed() {
+    // START or B, using the player's existing logical controller mapping.
+    return (gControllerOne->buttonPressed & (BTN_START | BTN_B)) != 0;
+}
+
 // One line at the panel's scaled size, at the window cursor (the caller
 // advances the cursor itself with a Dummy of LineH size).
 void DrawScaledText(ImDrawList* dl, ImFont* font, float fs, const char* s, const ImVec4& color) {
@@ -117,6 +182,8 @@ const char* MapNameForHash(uint32_t hash, uint8_t race, char* fallback, size_t f
 }
 
 uint64_t SteadyMs(); // defined below with the other layout helpers
+float ChampionshipWidth(NetSession& net, const uint8_t (&order)[kNumCharacters], uint8_t n, ImFont* font, float fs);
+void DrawChampionshipRows(NetSession& net, const uint8_t (&order)[kNumCharacters], uint8_t n, ImFont* font, float fs);
 
 static bool sBattleResultMenuOpened = false;
 
@@ -230,26 +297,6 @@ void DrawGrandPrixFinale(NetSession& net) {
         return;
     }
 
-    // Owner request: a LONG PRESS of any button hides the board (hint below the
-    // table). A tap can never do it, so the mashing that ends a race - which
-    // ate two earlier builds' boards on the host - cannot dismiss the summary.
-    // Held buttons, not pressed edges; ~1.2 s.
-    static uint32_t sHoldFrames = 0;
-    static constexpr uint32_t kHoldFramesToDismiss = 72;
-    uint16_t anyHeld = 0;
-    for (int i = 0; i < NUM_PLAYERS; i++) {
-        anyHeld |= gControllers[i].button;
-    }
-    if (anyHeld != 0 || ImGui::IsMouseDown(0)) {
-        if (++sHoldFrames >= kHoldFramesToDismiss) {
-            sDismissed = true;
-            sHoldFrames = 0;
-            return;
-        }
-    } else {
-        sHoldFrames = 0;
-    }
-
     // Change-only diagnostic, emitted whenever a concluded GP exists so a
     // reject reason stays visible (host LAN: "board never appears").
     struct FinaleGates {
@@ -345,7 +392,7 @@ void DrawGrandPrixFinale(NetSession& net) {
     }
 
     snprintf(lines[count], sizeof(lines[0]),
-             "HOLD any button to hide - Settings > Multiplayer: new Grand Prix, or Leave");
+             "Click Close or press Start or B - Settings > Multiplayer: new Grand Prix, or Leave");
     widest = std::max(widest, TextW(font, fs, lines[count]));
     count++;
 
@@ -362,6 +409,23 @@ void DrawGrandPrixFinale(NetSession& net) {
                       ImGui::GetColorU32(ImVec4(0.03f, 0.03f, 0.05f, 0.92f)), 10.0f * scale);
     fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.55f)),
                 10.0f * scale, 0, 1.5f * scale);
+
+    const std::string closeLabel = ScoreScreenCloseLabel();
+    const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel.c_str()), fs * 0.65f);
+    const ImVec2 dismissPos(top.x + blockW - px - dismissSize.x, top.y + py);
+    const bool closePressed = ScoreScreenClosePressed() || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        ImGui::IsMouseHoveringRect(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                                      dismissPos.y + dismissSize.y + 4.0f * scale)));
+    fg->AddRectFilled(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                         dismissPos.y + dismissSize.y + 4.0f * scale),
+                      ImGui::GetColorU32(ImVec4(0.2f, 0.2f, 0.24f, 1.0f)), 3.0f * scale);
+    fg->AddText(font, fs * 0.65f, dismissPos, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)),
+                closeLabel.c_str());
+    if (closePressed) {
+        sDismissed = true;
+        return;
+    }
+
     float y = top.y + py;
     for (int i = 0; i < count; i++) {
         ImU32 col;
@@ -407,8 +471,11 @@ struct BattleResultRow {
     uint8_t hits = 0;
     int8_t balloonsRemaining = -1;
     uint32_t aliveCentiseconds = 0;
+    uint32_t points = 0;
     bool winner = false;
     char name[kMaxNameLen] = "";
+    char totalTime[16] = "";
+    char lapTimes[3][16] = {};
 };
 
 uint8_t BattleStartMask(NetSession& net) {
@@ -473,23 +540,60 @@ uint8_t BattleResultCharacter(NetSession& net, uint8_t slot) {
 }
 
 int BattleResultRows(NetSession& net, BattleResultRow (&rows)[kMaxPlayers]) {
-    const uint8_t startMask = BattleStartMask(net);
-    uint8_t participants = startMask;
-    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
-        uint8_t freeBefore = 0;
-        for (uint8_t earlier = 0; earlier < slot; earlier++) {
-            freeBefore += (startMask & (uint8_t) (1u << earlier)) == 0;
+    if (net.GpHolding()) {
+        // Host and clients render the same archived result, including late-join
+        // replays. Never index playerHUD here: it only has four entries and
+        // remote/puppet karts are not represented there.
+        const ResultPayload* result = net.GpCurrentResult();
+        if (result == nullptr) {
+            return 0;
         }
-        if (slot == net.LocalSlot() || freeBefore < net.CpuCount()) {
-            participants |= (uint8_t) (1u << slot);
+        int count = 0;
+        for (uint8_t place = 0; place < kMaxPlayers; place++) {
+            const uint8_t character = result->charOrder[place];
+            if (character >= kNumCharacters) {
+                continue;
+            }
+            BattleResultRow& row = rows[count++];
+            row.slot = kNoSlot;
+            row.character = character;
+            row.rank = place + 1;
+            row.winner = place == 0;
+            row.points = net.GpPointsForPlace(place);
+            if (result->hasBattleStats) {
+                row.hits = result->hitsByChar[character];
+                row.balloonsRemaining = result->balloonsByChar[character];
+                row.aliveCentiseconds = result->aliveCentisecondsByChar[character];
+            } else {
+                if (result->totalTimeCs[character] != 0) {
+                    GpFormatTime(result->totalTimeCs[character], row.totalTime, sizeof(row.totalTime));
+                }
+                for (uint8_t lap = 0; lap < 3; lap++) {
+                    if (result->lapTimeCs[character][lap] != 0) {
+                        GpFormatTime(result->lapTimeCs[character][lap], row.lapTimes[lap],
+                                     sizeof(row.lapTimes[lap]));
+                    }
+                }
+            }
+            const char* driver = DriverForChar(net, character);
+            if (driver != nullptr) {
+                snprintf(row.name, sizeof(row.name), "%s", driver);
+            } else {
+                snprintf(row.name, sizeof(row.name), "CPU %s", kCharacterNames[character]);
+            }
         }
+        return count;
     }
-
+    const uint8_t participants = net.BattleParticipantMask();
     BattleOverPayload result{};
     result.winnerSlot = net.BattleWinnerSlot();
     result.elimCount = net.BattleElimCount();
     for (uint8_t i = 0; i < result.elimCount; i++) {
         result.elimSlots[i] = net.BattleElimSlot(i);
+    }
+    result.orderCount = net.BattleOrderCount();
+    for (uint8_t i = 0; i < result.orderCount; i++) {
+        result.orderSlots[i] = net.BattleOrderSlot(i);
     }
     uint8_t order[kMaxPlayers];
     const uint8_t count = BattleResultOrder(result, participants, order);
@@ -550,11 +654,19 @@ ImTextureID BattleResultFace(const BattleResultRow& row) {
 
 void DrawBattleBoard(NetSession& net) {
     static bool sDismissed = false;
-    static uint32_t sHoldFrames = 0;
     static bool sLoggedOnce = false;
-    if (net.GetRole() == Role::Offline || !net.BattleResultValid() || !net.IsBattleMode()) {
+    static uint32_t sGpRace = kNoSlot;
+    const bool gpIntermission = net.GpHolding();
+    if (!gpIntermission) {
+        sGpRace = kNoSlot;
+    } else if (sGpRace != net.GpRaceIndex()) {
+        sGpRace = net.GpRaceIndex();
         sDismissed = false;
-        sHoldFrames = 0;
+        sLoggedOnce = false;
+    }
+    if (net.GetRole() == Role::Offline || (!net.BattleResultValid() && !gpIntermission) ||
+        (!net.IsBattleMode() && !gpIntermission)) {
+        sDismissed = false;
         sLoggedOnce = false;
         return;
     }
@@ -562,9 +674,14 @@ void DrawBattleBoard(NetSession& net) {
     // "Playername WINS" ceremony. Show the portrait standings in the following
     // hold, including while the race scene is still active, then keep the board
     // available in the lobby until dismissed or the next Battle starts.
-    const uint64_t resultMs = net.BattleResultMs();
+    const uint64_t resultMs = gpIntermission ? net.GpResultMs() : net.BattleResultMs();
     const uint64_t elapsedMs = resultMs != 0 && SteadyMs() >= resultMs ? SteadyMs() - resultMs : 0;
-    if (elapsedMs < kBattleWinLeadMs + kBattleWinShowMs || sDismissed) {
+    if (gpIntermission) {
+        // Dismissal is reset only when a different GP race starts above.
+        if (elapsedMs >= 10000 || sDismissed) {
+            return;
+        }
+    } else if (elapsedMs < kBattleWinLeadMs + kBattleWinShowMs || sDismissed) {
         return;
     }
 
@@ -588,14 +705,16 @@ void DrawBattleBoard(NetSession& net) {
     const float fs = ImGui::GetFontSize() * win * 0.85f;
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
     const float lineH = LineH(font, fs);
-    const int columns = std::min(rowCount, kBattleResultColumns);
+    // Small grids get two wider columns so the stacked statistics can use a
+    // larger font. Larger grids stay within two rows.
+    const int columns = std::min(rowCount, rowCount <= 4 ? 2 : kBattleResultColumns);
     const int gridRows = (rowCount + columns - 1) / columns;
     const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
     const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
     const float marginX = std::max(12.0f * scale, vs.x * 0.04f);
     const float marginY = std::max(12.0f * scale, vs.y * 0.04f);
     const float blockW = std::max(1.0f, std::min(vs.x - 2.0f * marginX, 1100.0f));
-    const float blockH = std::max(1.0f, std::min(vs.y - 2.0f * marginY, 650.0f));
+    const float blockH = std::max(1.0f, vs.y - 2.0f * marginY);
     const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.5f);
     const float px = 16.0f * scale;
     const float py = 12.0f * scale;
@@ -605,7 +724,22 @@ void DrawBattleBoard(NetSession& net) {
     const float availableH = std::max(1.0f, blockH - 2.0f * py - headerH - (gridRows - 1) * cardGap);
     const float cardW = availableW / columns;
     const float cardH = availableH / gridRows;
-    const float textReserve = lineH * 2.0f + 20.0f * scale;
+    const int statLines = gpIntermission ? (net.IsBattleMode() ? 4 : 5) : 3;
+    float statsFs = fs;
+    const float statsWidthCap = std::max(1.0f, cardW - 8.0f * scale);
+    const float longestStat = std::max(TextW(font, statsFs, "Total 123:45.67"),
+                                       TextW(font, statsFs, "Alive 123:45"));
+    if (longestStat > statsWidthCap) {
+        statsFs *= statsWidthCap / longestStat;
+    }
+    const float minFace = std::min(cardW, 64.0f * scale);
+    const float availableStatsH = std::max(1.0f, cardH - minFace - lineH - 20.0f * scale);
+    const float naturalStatsH = statLines * LineH(font, statsFs);
+    if (naturalStatsH > availableStatsH) {
+        statsFs *= availableStatsH / naturalStatsH;
+    }
+    const float statsLineH = LineH(font, statsFs);
+    const float textReserve = lineH + statsLineH * statLines + 20.0f * scale;
     const float faceSize = std::min(cardW, std::max(1.0f, cardH - textReserve));
 
     ImDrawList* fg = ImGui::GetForegroundDrawList();
@@ -614,23 +748,23 @@ void DrawBattleBoard(NetSession& net) {
     fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.65f)),
                 10.0f * scale, 0, 1.5f * scale);
     fg->AddText(font, fs, ImVec2(top.x + px, top.y + py), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)),
-                "BATTLE RANKING");
-    const char* closeLabel = "Close (Start + B)";
-    const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel), fs * 0.65f);
-    const ImVec2 dismissPos(top.x + blockW - px - dismissSize.x, top.y + py);
-    const bool controllerShortcut = (gControllerOne->button & (BTN_START | BTN_B)) == (BTN_START | BTN_B) &&
-                                    (gControllerOne->buttonPressed & (BTN_START | BTN_B)) != 0;
-    const CONTROLLERBUTTONS_T closeButtons = controllerShortcut ? (BTN_START | BTN_B) : 0;
-    const bool closePressed = closeButtons != 0 || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-        ImGui::IsMouseHoveringRect(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
-                                                      dismissPos.y + dismissSize.y + 4.0f * scale)));
-    fg->AddRectFilled(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
-                                         dismissPos.y + dismissSize.y + 4.0f * scale),
-                      ImGui::GetColorU32(ImVec4(0.2f, 0.2f, 0.24f, 1.0f)), 3.0f * scale);
-    fg->AddText(font, fs * 0.65f, dismissPos, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), closeLabel);
-    if (closePressed) {
-        sDismissed = true;
-        return;
+                gpIntermission ? "TRACK RESULTS" : "BATTLE RANKING");
+    {
+        const std::string closeLabel = ScoreScreenCloseLabel();
+        const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel.c_str()), fs * 0.65f);
+        const ImVec2 dismissPos(top.x + blockW - px - dismissSize.x, top.y + py);
+        const bool closePressed = ScoreScreenClosePressed() || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+            ImGui::IsMouseHoveringRect(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                                          dismissPos.y + dismissSize.y + 4.0f * scale)));
+        fg->AddRectFilled(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                             dismissPos.y + dismissSize.y + 4.0f * scale),
+                          ImGui::GetColorU32(ImVec4(0.2f, 0.2f, 0.24f, 1.0f)), 3.0f * scale);
+        fg->AddText(font, fs * 0.65f, dismissPos, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)),
+                    closeLabel.c_str());
+        if (closePressed) {
+            sDismissed = true;
+            return;
+        }
     }
 
     const float gridX = top.x + px;
@@ -655,12 +789,44 @@ void DrawBattleBoard(NetSession& net) {
                     ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), rank);
         fg->AddText(font, fs * 0.75f, ImVec2(cardPos.x, cardPos.y + faceSize + 4.0f * scale),
                     ImGui::GetColorU32(CharacterColor(row.character)), row.name);
-        const uint32_t aliveSeconds = row.aliveCentiseconds / 100;
-        char stats[64];
-        snprintf(stats, sizeof(stats), "%d balloons  %u hits  %u:%02u alive", (int) row.balloonsRemaining,
-                 (unsigned) row.hits, (unsigned) (aliveSeconds / 60), (unsigned) (aliveSeconds % 60));
-        fg->AddText(font, fs * 0.65f, ImVec2(cardPos.x, cardPos.y + faceSize + lineH + 8.0f * scale),
-                    ImGui::GetColorU32(ImVec4(0.85f, 0.85f, 0.88f, 1.0f)), stats);
+        float statsY = cardPos.y + faceSize + lineH + 4.0f * scale;
+        const ImU32 statsColor = ImGui::GetColorU32(ImVec4(0.90f, 0.90f, 0.94f, 1.0f));
+        auto drawStat = [&](const char* text) {
+            fg->AddText(font, statsFs, ImVec2(cardPos.x, statsY), statsColor, text);
+            statsY += statsLineH;
+        };
+        char stat[64];
+        if (gpIntermission && net.IsBattleMode()) {
+            const uint32_t aliveSeconds = row.aliveCentiseconds / 100;
+            snprintf(stat, sizeof(stat), "+%u pts", (unsigned) row.points);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "%u hits", (unsigned) row.hits);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "%d balloons", (int) row.balloonsRemaining);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "Alive %u:%02u", (unsigned) (aliveSeconds / 60),
+                     (unsigned) (aliveSeconds % 60));
+            drawStat(stat);
+        } else if (gpIntermission) {
+            snprintf(stat, sizeof(stat), "+%u pts", (unsigned) row.points);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "Total %s", row.totalTime[0] != 0 ? row.totalTime : "--:--.--");
+            drawStat(stat);
+            for (uint8_t lap = 0; lap < 3; lap++) {
+                snprintf(stat, sizeof(stat), "Lap %u %s", (unsigned) lap + 1,
+                         row.lapTimes[lap][0] != 0 ? row.lapTimes[lap] : "--:--.--");
+                drawStat(stat);
+            }
+        } else {
+            const uint32_t aliveSeconds = row.aliveCentiseconds / 100;
+            snprintf(stat, sizeof(stat), "%d balloons", (int) row.balloonsRemaining);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "%u hits", (unsigned) row.hits);
+            drawStat(stat);
+            snprintf(stat, sizeof(stat), "Alive %u:%02u", (unsigned) (aliveSeconds / 60),
+                     (unsigned) (aliveSeconds % 60));
+            drawStat(stat);
+        }
     }
 }
 
@@ -803,18 +969,22 @@ void DrawBattleLiveBox(NetSession& net, float win) {
             nameColW = std::max(nameColW, TextW(font, fs, rows[i].name));
         }
     }
-    const bool showBattleHits = CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
-    // Hits column only when the Battle hit log option is enabled.
-    const float hitsColW = showBattleHits ? std::max(TextW(font, fs, "Hits"), TextW(font, fs, "999")) : 0.0f;
+    const float hitsColW = std::max(TextW(font, fs, "Hits"), TextW(font, fs, "999"));
     char header[48];
     snprintf(header, sizeof(header), "BATTLE");
     const float headerW = TextW(font, fs, header);
 
-    const float contentW = badgeColW + colGap + charColW + colGap + nameColW +
-                           (showBattleHits ? colGap + hitsColW : 0.0f);
-    const float panelW = std::max(contentW, headerW + ImGui::GetStyle().WindowPadding.x * 2.0f) + 2.0f * pad;
+    const bool showChampionship = net.GpActive() && CVarGetInteger("gMultiplayer.GpRevealPoints", 1) != 0;
+    uint8_t champOrder[kNumCharacters];
+    const uint8_t champN = showChampionship ? net.GpStandings(champOrder) : 0;
+    const float championshipW = ChampionshipWidth(net, champOrder, champN, font, fs);
+    const float championshipH = champN ? (lineH + ImGui::GetStyle().ItemSpacing.y) * (champN + 1) : 0.0f;
+    const float contentW = badgeColW + colGap + charColW + colGap + nameColW + colGap + hitsColW;
+    const float panelW = std::max(std::max(contentW, championshipW),
+                                  headerW + ImGui::GetStyle().WindowPadding.x * 2.0f) + 2.0f * pad;
     const float panelH = (lineH + ImGui::GetStyle().ItemSpacing.y) * 2.0f + ImGui::GetStyle().ItemSpacing.y +
-                         6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) + 2.0f * pad;
+                         6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) +
+                         championshipH + 2.0f * pad;
 
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 16.0f * scale,
                                    ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale));
@@ -831,16 +1001,12 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         const float left = ImGui::GetCursorScreenPos().x;
         DrawScaledText(dl, font, fs, header, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         ImGui::Dummy(ImVec2(0.0f, lineH));
-        // Column captions (muted, like the rank list's "Players" line):
-        // "Balloons" always labels the balloon-count badge column; "Hits" only
-        // when the Battle hit log option is on.
+        // Column captions (muted, like the rank list's "Players" line).
         const float capY = ImGui::GetCursorScreenPos().y;
         dl->AddText(font, fs, ImVec2(left, capY),
                     ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Balloons");
-        if (showBattleHits) {
-            dl->AddText(font, fs, ImVec2(left + badgeColW + colGap + charColW + colGap + nameColW + colGap, capY),
-                        ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Hits");
-        }
+        dl->AddText(font, fs, ImVec2(left + badgeColW + colGap + charColW + colGap + nameColW + colGap, capY),
+                    ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Hits");
         ImGui::Dummy(ImVec2(0.0f, lineH));
         for (int i = 0; i < rowCount; i++) {
             const BattleRow& row = rows[i];
@@ -895,20 +1061,21 @@ void DrawBattleLiveBox(NetSession& net, float win) {
             const float textY = rowMin.y + (rowH - lineH) * 0.5f;
             dl->AddText(font, fs, ImVec2(charX, textY), charCol, kCharacterNames[row.character]);
             dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
-            // Column 4 (only when the hit log option is on): hits LANDED this
-            // match (v26 hit feed), muted gold when > 0, grey at 0.
-            if (showBattleHits) {
-                const float hitsX = nameX + nameColW + colGap;
-                char hitsText[8];
-                snprintf(hitsText, sizeof(hitsText), "%d", (int) row.hits);
-                dl->AddText(font, fs, ImVec2(hitsX, textY),
-                            ImGui::GetColorU32(row.hits > 0 ? ImVec4(1.0f, 0.85f, 0.35f, 1.0f)
-                                                            : ImVec4(0.55f, 0.56f, 0.60f, 1.0f)),
-                            hitsText);
-            }
+            // Column 4: hits LANDED this match (v26 hit feed), muted gold when
+            // > 0, grey at 0. The feed is always on.
+            const float hitsX = nameX + nameColW + colGap;
+            char hitsText[8];
+            snprintf(hitsText, sizeof(hitsText), "%d", (int) row.hits);
+            dl->AddText(font, fs, ImVec2(hitsX, textY),
+                        ImGui::GetColorU32(row.hits > 0 ? ImVec4(1.0f, 0.85f, 0.35f, 1.0f)
+                                                        : ImVec4(0.55f, 0.56f, 0.60f, 1.0f)),
+                        hitsText);
 
             // Advance the cursor a full row; all content was absolute-drawn.
             ImGui::Dummy(ImVec2(panelW - 2.0f * pad, rowH));
+        }
+        if (showChampionship) {
+            DrawChampionshipRows(net, champOrder, champN, font, fs);
         }
     }
     ImGui::End();
@@ -1010,20 +1177,32 @@ void DrawFinishRows(NetSession& net, ImFont* font, float fs) {
 // the foreground list so it sits over the race scene; the session's battle
 // clock drives the window, both machines stage the same sequence.
 void DrawBattleWinBanner(NetSession& net) {
-    if (!net.IsBattleMode() || !net.BattleWinBannerActive()) {
-        return;
-    }
-    const uint8_t winnerSlot = net.BattleWinnerSlot();
     char winnerName[64] = "?";
-    if (winnerSlot < kMaxPlayers) {
-        const NetSlot& s = net.Slot(winnerSlot);
-        if (s.used && s.name[0] != 0) {
-            snprintf(winnerName, sizeof(winnerName), "%s", s.name); // human player name
-        } else {
-            // Unclaimed CPU slots have no roster name/character. Use the actual
-            // captured result character instead of the slot's default (Mario).
-            const uint8_t ch = BattleResultCharacter(net, winnerSlot);
-            snprintf(winnerName, sizeof(winnerName), "CPU (%s)", kCharacterNames[ch < kNumCharacters ? ch : 0]);
+    if (net.GpHolding()) {
+        // The first archived character is the winner of the entry that just ended.
+        for (uint8_t character = 0; character < kNumCharacters; character++) {
+            if (net.GpRacePlaceOfChar(net.GpRaceIndex(), character) == 0) {
+                const char* driver = DriverForChar(net, character);
+                snprintf(winnerName, sizeof(winnerName), "%s",
+                         driver != nullptr ? driver : kCharacterNames[character]);
+                break;
+            }
+        }
+    } else {
+        if (!net.IsBattleMode() || !net.BattleWinBannerActive()) {
+            return;
+        }
+        const uint8_t winnerSlot = net.BattleWinnerSlot();
+        if (winnerSlot < kMaxPlayers) {
+            const NetSlot& s = net.Slot(winnerSlot);
+            if (s.used && s.name[0] != 0) {
+                snprintf(winnerName, sizeof(winnerName), "%s", s.name); // human player name
+            } else {
+                // Unclaimed CPU slots have no roster name/character. Use the actual
+                // captured result character instead of the slot's default (Mario).
+                const uint8_t ch = BattleResultCharacter(net, winnerSlot);
+                snprintf(winnerName, sizeof(winnerName), "CPU (%s)", kCharacterNames[ch < kNumCharacters ? ch : 0]);
+            }
         }
     }
     char text[96];
@@ -1049,11 +1228,10 @@ void DrawBattleWinBanner(NetSession& net) {
 // Big finish-line countdown, dead centre and larger than the rest of the HUD, so
 // a driver with their eyes on the track still sees how long is left to improve.
 // Drawn on the foreground list: it is session state, not part of the race scene.
-float DrawFinishCountdown(NetSession& net, float scale, float y) {
-    const uint32_t ms = net.GpCloseRemainingMs();
+float DrawMatchCountdown(const char* label, uint32_t ms, float scale, float y) {
     const int secs = (int) ((ms + 999) / 1000);
-    char text[48];
-    snprintf(text, sizeof(text), "FINISH LINE CLOSES IN %d", secs);
+    char text[64];
+    snprintf(text, sizeof(text), "%s %d", label, secs);
     ImFont* font = ImGui::GetFont();
     const float size = ImGui::GetFontSize() * 1.6f * WindowScale();
     const ImVec2 sz(TextW(font, size, text), LineH(font, size));
@@ -1066,6 +1244,10 @@ float DrawFinishCountdown(NetSession& net, float scale, float y) {
                       ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.55f)), 6.0f * scale);
     fg->AddText(nullptr, size, ImVec2(x, y), col, text);
     return sz.y + 12.0f * scale;
+}
+
+float DrawFinishCountdown(NetSession& net, float scale, float y) {
+    return DrawMatchCountdown("FINISH LINE CLOSES IN", net.GpCloseRemainingMs(), scale, y);
 }
 
 void CollectRows(NetSession& net, RankRow (&rows)[kMaxPlayers], int& outCount) {
@@ -1202,8 +1384,12 @@ void NetOverlayWindow::Draw() {
     // v25 net Battle: no race ranks exist in a Battle - the overlay shows the
     // balloon board instead of the rank list (rank suppression, task 12).
     if (net.IsBattleMode()) {
-        DrawBattleLiveBox(net, WindowScale());
-        // Keep the join/leave + hit banners working on top of the battle box.
+        const float scale = WindowScale();
+        DrawBattleLiveBox(net, scale);
+        if (net.BattleTimerActive() && net.BattleTimerRemainingMs() <= 60000) {
+            DrawMatchCountdown("BATTLE TIME LEFT", net.BattleTimerRemainingMs(), scale,
+                               ImGui::GetMainViewport()->WorkPos.y + 96.0f * scale);
+        }
         DrawFeedBanners();
         SyncVisibilityConsoleVariable();
         return;

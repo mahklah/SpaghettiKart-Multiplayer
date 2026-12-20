@@ -64,6 +64,8 @@ private:
     uint8_t mBattleElimCount = 0;
     uint32_t mStartSeqSeen = 0; // Start counter value the current race was entered on
     uint32_t mFinishSeen = 0;   // bit per playerId already logged as finished
+    uint32_t mLapCompletionCs[kMaxPlayers][3] = {};
+    int32_t mLastLapCount[kMaxPlayers] = {};
     // True only once THIS machine's race has actually gone green. The session's
     // Start counter bumps while the previous race's scene is still loaded (the GP
     // hot-swap arms the next race before the new track exists), so without this

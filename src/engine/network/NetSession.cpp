@@ -51,7 +51,7 @@ uint32_t LocalModsetHash() {
 // machine holding 30 fps the real interval is still ~33 ms regardless of this value.
 constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots and input
 constexpr uint64_t kLobbyIntervalMs = 250; // lobby heartbeat
-constexpr uint64_t kGpIntermissionMs = 6000; // pause on the results before the next GP race
+constexpr uint64_t kGpIntermissionMs = 10000; // per-track score screen before the next GP race
 
 // A rank is only meaningful for a live grid row; the provider is allowed to
 // report kNoRank and anything outside 0..7 is normalised to it.
@@ -113,17 +113,10 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
             SetCpuCount((uint8_t) savedCpus);
         }
     }
-    // Restore the last lobby mode the host picked in the Multiplayer window
-    // (gMultiplayer.Mode, written by its Mode combo): Battle survives a relaunch
-    // the same way the CPU count does. Seldom the saved hash is not an arena
-    // (e.g. the file was edited): StartBattle still re-validates, so a bogus
-    // pair simply lands back on the Grand Prix/Versus default path.
-    {
-        const int savedMode = CVarGetInteger("gMultiplayer.Mode", 0);
-        if (savedMode == (int) GameMode::Battle) {
-            SetGameMode(GameMode::Battle);
-        }
-    }
+    const int savedBattleSeconds = CVarGetInteger("gMultiplayer.BattleSeconds", kBattleDefaultSeconds);
+    SetBattleSeconds((uint16_t) (savedBattleSeconds >= 30 && savedBattleSeconds <= 600
+                                     ? savedBattleSeconds
+                                     : kBattleDefaultSeconds));
     SetStatus("Hosting");
     return true;
 }
@@ -261,7 +254,9 @@ bool NetSession::SetCharacter(uint8_t character) {
 }
 
 void NetSession::StartRace() {
-    ArmRaceHost(GameMode::GrandPrix);
+    // A Grand Prix entry chooses its rules from its map: race tracks use the
+    // normal Versus path; the four arenas use Battle.
+    ArmRaceHost(GameModeForTrack(mTrackHash));
 }
 
 // Shared host Start sender for both race kinds (v25). Freezes the grid mask,
@@ -286,9 +281,11 @@ void NetSession::ArmRaceHost(GameMode mode) {
     }
     StartPayload start{};
     start.gameMode = (uint8_t) mode; // 0 = Versus/GP race, 1 = Battle (v25)
+    start.battleSeconds = mBattleTimerDurationSeconds;
     start.trackId = mTrackHash;
     start.seed = (uint32_t) (NowMs() ^ 0x5EED);
     start.cpuCount = mCpuCount;
+    mRaceCpuCount = start.cpuCount;
     uint8_t mask = 0;
     for (uint8_t s = 0; s < kMaxPlayers; s++) {
         if (mSlots[s].used) {
@@ -304,6 +301,8 @@ void NetSession::ArmRaceHost(GameMode mode) {
     // still showing race 1's finish times - owner LAN report, 2026-11-28.)
     mGpFinishers.clear();
     ResetBattleResult(); // a previous battle's board is history once a race arms
+    mBattleTimerDurationSeconds = start.battleSeconds != 0 ? start.battleSeconds : kBattleDefaultSeconds;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
     mRaceSeed = start.seed;
     // Tell every machine which GP race it is arming (kNoSlot for a plain race).
     start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
@@ -313,9 +312,8 @@ void NetSession::ArmRaceHost(GameMode mode) {
     // v23: stamp the host's CC speed. Tenths, clamped; 0 means "unset" and the
     // consumer treats it as 150 (vanilla CC_150).
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
-    // v27: the host's Battle hit log setting rides on every Start; guests adopt
-    // it and never get a local toggle.
-    start.battleHitLog = BattleHitLog() ? 1 : 0;
+    // Retained for protocol compatibility; the hit feed is always enabled.
+    start.battleHitLog = 1;
     mGameMode = mode;
     mState = SessionState::Racing;
     mStartSeq++;
@@ -369,51 +367,177 @@ void NetSession::StartBattle() {
     ArmRaceHost(GameMode::Battle);
 }
 
+uint32_t NetSession::BattleTimerRemainingMs() const {
+    if (!mBattleTimerActive || mBattleTimerEndMs == 0) {
+        return 0;
+    }
+    const uint64_t now = NowMs();
+    return mBattleTimerEndMs > now ? (uint32_t) (mBattleTimerEndMs - now) : 0;
+}
+
+bool NetSession::BattleTimerExpired() const {
+    return mBattleTimerActive && mBattleTimerEndMs != 0 && NowMs() >= mBattleTimerEndMs;
+}
+
+void NetSession::SetBattleSeconds(uint16_t seconds) {
+    if (mRole == Role::Client) {
+        return;
+    }
+    if (seconds < 30) {
+        seconds = 30;
+    } else if (seconds > 600) {
+        seconds = 600;
+    }
+    mBattleTimerDurationSeconds = seconds;
+    mBattleTimerSeconds = seconds;
+    SendLobbySnapshot();
+}
+
+void NetSession::HostBeginBattleTimer() {
+    if (mRole != Role::Host || mGameMode != GameMode::Battle || mState != SessionState::Racing ||
+        mBattleTimerActive) {
+        return;
+    }
+    mBattleTimerActive = true;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
+    mBattleTimerEndMs = NowMs() + (uint64_t) mBattleTimerSeconds * 1000;
+    if (!mSoloTest) {
+        BattleTimerPayload payload{};
+        payload.active = 1;
+        payload.seconds = mBattleTimerSeconds;
+        mTransport.Broadcast(Pack(PacketType::BattleTimer, payload), -1);
+    }
+    SetStatus("Battle timer running");
+}
+
+void NetSession::HandleBattleTimer(const BattleTimerPayload& payload) {
+    // Start/GP snapshots own the configured duration. This packet mirrors only
+    // the remaining countdown; it must not overwrite that duration.
+    mBattleTimerSeconds = payload.seconds;
+    mBattleTimerActive = payload.active != 0;
+    mBattleTimerEndMs = mBattleTimerActive ? NowMs() + (uint64_t) mBattleTimerSeconds * 1000 : 0;
+}
+
 // Host seam: the host owns every kart's balloon count, so it alone declares the
-// last kart standing. Stores the result locally, then broadcasts one BattleOver.
-void NetSession::HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount,
-                                  const uint32_t aliveCentiseconds[kMaxPlayers],
-                                  const int8_t balloonsRemaining[kMaxPlayers]) {
+// final order. Stores the result locally, then broadcasts one BattleOver.
+void NetSession::HostFinishBattle(const BattleOverPayload& p) {
     if (mRole != Role::Host || mGameMode != GameMode::Battle || mState != SessionState::Racing) {
         return;
     }
-    BattleOverPayload p{};
-    p.winnerSlot = winnerSlot;
-    p.elimCount = elimCount <= kMaxPlayers ? elimCount : (uint8_t) kMaxPlayers;
+    BattleOverPayload result = p;
+    result.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
+    result.elimCount = result.elimCount <= kMaxPlayers ? result.elimCount : (uint8_t) kMaxPlayers;
+    result.orderCount = result.orderCount <= kMaxPlayers ? result.orderCount : (uint8_t) kMaxPlayers;
+    if (result.orderCount == 0) {
+        uint8_t participants = BattleParticipantMask();
+        result.orderCount = BattleResultOrder(result, participants, result.orderSlots);
+    }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
-        p.elimSlots[i] = i < p.elimCount ? elimSlots[i] : kNoSlot;
-        p.hitCounts[i] = mBattleHits[i];
-        p.balloonsRemaining[i] = balloonsRemaining[i];
-        p.aliveCentiseconds[i] = aliveCentiseconds[i];
+        result.hitCounts[i] = mBattleHits[i];
     }
-    ApplyBattleOver(p);
+    ApplyBattleOver(result);
     if (!mSoloTest) {
-        mTransport.Broadcast(Pack(PacketType::BattleOver, p), -1);
+        mTransport.Broadcast(Pack(PacketType::BattleOver, result), -1);
     }
-    SetStatus("Battle over");
+    if (mGpActive) {
+        // A Battle is another scored entry in the mixed GP. Use the same Result
+        // packet as a race entry so host and clients calculate identical totals.
+        ResultPayload gpResult{};
+        gpResult.gpRaceIndex = mGpRace;
+        for (uint8_t i = 0; i < kMaxPlayers; i++) {
+            gpResult.charOrder[i] = kNoSlot;
+        }
+        for (uint8_t i = 0; i < result.orderCount; i++) {
+            const uint8_t slot = result.orderSlots[i];
+            const int8_t character = slot < kMaxPlayers ? mBattleResultCharacters[slot] : -1;
+            gpResult.charOrder[i] = character >= 0 && character < (int8_t) kNumCharacters ? (uint8_t) character : kNoSlot;
+        }
+        // Do not award a malformed duplicate character twice in one entry.
+        bool awarded[kNumCharacters] = {};
+        for (uint8_t i = 0; i < kMaxPlayers; i++) {
+            const uint8_t character = gpResult.charOrder[i];
+            if (character >= kNumCharacters) {
+                continue;
+            }
+            if (awarded[character]) {
+                gpResult.charOrder[i] = kNoSlot;
+            } else {
+                awarded[character] = true;
+            }
+        }
+        gpResult.hasBattleStats = 1;
+        for (uint8_t i = 0; i < result.orderCount; i++) {
+            const uint8_t slot = result.orderSlots[i];
+            const uint8_t character = gpResult.charOrder[i];
+            if (slot >= kMaxPlayers || character >= kNumCharacters) {
+                continue;
+            }
+            gpResult.hitsByChar[character] = result.hitCounts[slot];
+            gpResult.balloonsByChar[character] = result.balloonsRemaining[slot];
+            gpResult.aliveCentisecondsByChar[character] = result.aliveCentiseconds[slot];
+        }
+        GpAwardCharOrder(gpResult);
+        mState = SessionState::GpIntermission;
+        mGpClosing = false;
+        mBattleTimerActive = false;
+        mBattleTimerEndMs = 0;
+        mGpNextRaceMs = NowMs() + kGpIntermissionMs;
+        if (!mSoloTest) {
+            mTransport.Broadcast(Pack(PacketType::Result, gpResult), -1);
+        }
+        SetStatus("Grand Prix entry done");
+    } else {
+        SetStatus("Battle over");
+    }
     if (NetBattleDebugEnabled()) {
         char line[192];
-        snprintf(line, sizeof(line), "HostFinishBattle winnerSlot=%d elimCount=%d elim0=%d elim1=%d",
-                 (int) p.winnerSlot, (int) p.elimCount, (int) p.elimSlots[0], (int) p.elimSlots[1]);
+        snprintf(line, sizeof(line), "HostFinishBattle winnerSlot=%d elimCount=%d order=%d gp=%d",
+                 (int) result.winnerSlot, (int) result.elimCount, (int) result.orderCount, (int) mGpActive);
         NetBattleLog(line);
     }
+}
+
+uint8_t NetSession::BattleParticipantMask() const {
+    uint8_t mask = mStartMask;
+    if (mask == 0) {
+        for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+            if (mSlots[slot].used) {
+                mask |= (uint8_t) (1u << slot);
+            }
+        }
+    }
+    // CPU fillers occupy free rows in ascending order from the frozen start
+    // mask. Do not use the live roster, which a mid-race join can change.
+    const uint8_t startMask = mask;
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        uint8_t freeBefore = 0;
+        for (uint8_t earlier = 0; earlier < slot; earlier++) {
+            freeBefore += (startMask & (uint8_t) (1u << earlier)) == 0;
+        }
+        if (freeBefore < mRaceCpuCount) {
+            mask |= (uint8_t) (1u << slot);
+        }
+    }
+    return mask;
 }
 
 void NetSession::ApplyBattleOver(const BattleOverPayload& p) {
     mBattleResultValid = true;
     mBattleWinnerSlot = p.winnerSlot;
     mBattleElimCount = p.elimCount <= kMaxPlayers ? p.elimCount : (uint8_t) kMaxPlayers;
+    mBattleOrderCount = p.orderCount <= kMaxPlayers ? p.orderCount : (uint8_t) kMaxPlayers;
+    mBattleTimerActive = false;
+    mBattleTimerEndMs = 0;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         mBattleElimOrder[i] = i < mBattleElimCount ? p.elimSlots[i] : kNoSlot;
+        mBattleOrderSlots[i] = i < mBattleOrderCount ? p.orderSlots[i] : kNoSlot;
         mBattleBalloonsRemaining[i] = p.balloonsRemaining[i];
         mBattleAliveCentiseconds[i] = p.aliveCentiseconds[i];
     }
-    // Bugfix round 5: the exit is HELD for the timed win ceremony (wait ->
-    // big "X WINS" -> wait -> menu). BattleWinBannerActive()/the seam read
-    // this clock, so both machines (own host BattleOver, peer's relayed one)
-    // show the same staged sequence.
-    mBattleWinMs = NowMs();
-    mBattleExitToLobby = true; // race_logic.c seam drops back to the live lobby
+    // A GP Battle advances through the shared intermission. Only a standalone
+    // Battle uses the standalone timed win ceremony and lobby exit.
+    mBattleWinMs = mGpActive ? 0 : NowMs();
+    mBattleExitToLobby = !mGpActive;
     if (NetBattleDebugEnabled()) {
         char line[192];
         snprintf(line, sizeof(line), "BattleOver applied role=%d winnerSlot=%d elimCount=%d",
@@ -426,7 +550,12 @@ void NetSession::ResetBattleResult() {
     mBattleResultValid = false;
     mBattleWinnerSlot = kNoSlot;
     mBattleElimCount = 0;
+    mBattleOrderCount = 0;
+    mBattleTimerActive = false;
+    mBattleTimerEndMs = 0;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
     memset(mBattleElimOrder, 0, sizeof(mBattleElimOrder));
+    memset(mBattleOrderSlots, 0, sizeof(mBattleOrderSlots));
     memset(mBattleAliveCentiseconds, 0, sizeof(mBattleAliveCentiseconds));
     memset(mBattleBalloonsRemaining, 0, sizeof(mBattleBalloonsRemaining));
     memset(mBattleResultCharacters, -1, sizeof(mBattleResultCharacters));
@@ -465,30 +594,14 @@ void NetSession::AddBattleHit(uint8_t attackerSlot) {
     }
 }
 
-// v27: the Battle hit log is a HOST (server) setting. Offline it is the local
-// CVar; online the host toggles it and sends the value in Lobby + Start snaps,
-// guests adopt it on receipt and never get a local toggle.
-bool NetSession::BattleHitLog() const {
-    return CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
-}
-
-void NetSession::SetBattleHitLog(bool on) {
-    if (mRole == Role::Client) {
-        return; // a guest cannot flip a server setting; the host stamps it
-    }
-    CVarSetInteger("gMultiplayer.BattleHitFeed", on ? 1 : 0);
-    CVarSave();
-    if (mRole == Role::Host) {
-        SendLobbySnapshot(); // publish the host's choice to every guest
-    }
-}
+// Retained only for protocol compatibility: the hit feed is always enabled.
 
 void NetSession::HandleBattleOver(const BattleOverPayload& p) {
-    if (mGameMode != GameMode::Battle) {
-        return; // a stale packet after a fresh race reset is ignored
+    if (mGameMode != GameMode::Battle || (mGpActive && p.gpRaceIndex != mGpRace)) {
+        return; // stale packet after a fresh entry or race reset
     }
     ApplyBattleOver(p);
-    SetStatus("Battle over");
+    SetStatus(mGpActive ? "Grand Prix entry done" : "Battle over");
 }
 
 void NetSession::EnterBattleResultHold() {
@@ -595,6 +708,7 @@ void NetSession::AdmitSpectator(int peer, const HelloPayload& p) {
     SendPacket(peer, PacketType::Welcome, welcome);
     SendLobbySnapshot(); // immediately, so the take-over list appears without waiting for a heartbeat
     SendGpSnapshot(peer); // GP state replay: see the function's comment
+    SendBattleTimerSnapshot(peer);
     SetStatus("Spectator watching the race");
 }
 
@@ -638,9 +752,10 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
 
     StartPayload start{}; // replay of the frozen race parameters
     start.gameMode = (uint8_t) mGameMode;
+    start.battleSeconds = mBattleTimerDurationSeconds;
     start.trackId = mTrackHash;
     start.seed = mRaceSeed;
-    start.cpuCount = mCpuCount;
+    start.cpuCount = mRaceCpuCount;
     start.startMask = mStartMask;
     start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
     // Phase 2: replay the mode too. A joiner arriving mid-race must adopt whatever
@@ -652,10 +767,16 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     // v23: stamp the CC speed too, so a mid-race joiner races at the same speed
     // as everyone else instead of whatever its local config happens to say.
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
-    // v27: carry the host's Battle hit log setting to the joiner as well.
-    start.battleHitLog = BattleHitLog() ? 1 : 0;
+    // Retained for protocol compatibility; the hit feed is always enabled.
+    start.battleHitLog = 1;
     SendPacket(peer, PacketType::Start, start);
     SendPacket(peer, PacketType::Handoff, handoff);
+    // Replayed Start resets the old result/timer state on the joiner. Restore
+    // the live remaining Battle time after that reset.
+    SendBattleTimerSnapshot(peer);
+    // Replayed Start resets the old result/timer state on the joiner. Restore
+    // the live remaining Battle time after that reset.
+    SendBattleTimerSnapshot(peer);
     SendLobbySnapshot(); // names/characters for the roster (and name tags)
     SetStatus("Player took over a kart mid-race");
 }
@@ -1098,6 +1219,13 @@ void NetSession::HandleEvent(NetEvent& ev) {
                     }
                     break;
                 }
+                case PacketType::BattleTimer: {
+                    BattleTimerPayload p{};
+                    if (mRole == Role::Client && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
+                        HandleBattleTimer(p);
+                    }
+                    break;
+                }
                 case PacketType::BattleGhost: {
                     BattleGhostPayload p{};
                     if (UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
@@ -1154,6 +1282,7 @@ void NetSession::HandleHello(int peer, const HelloPayload& p) {
     // it joined a Grand Prix too. No-op when mGpActive is false.
     if (welcome.slot != kNoSlot) {
         SendGpSnapshot(peer);
+        SendBattleTimerSnapshot(peer);
     }
 }
 
@@ -1186,9 +1315,7 @@ void NetSession::HandleWelcome(const WelcomePayload& p) {
 void NetSession::HandleLobby(const LobbyPayload& p) {
     mTrackHash = p.trackId; // clients learn the host's track pick
     mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
-    // v27: the Battle hit log is the host's setting - adopt it verbatim.
-    CVarSetInteger("gMultiplayer.BattleHitFeed", p.battleHitLog != 0 ? 1 : 0);
-    CVarSave();
+    // Legacy peer value ignored: the hit feed is always enabled.
     if (p.gameMode <= (uint8_t) GameMode::Battle) {
         // Adopt the host's lobby intention. A mode flip retires a finished
         // battle's board, mirroring the host's SetGameMode reset so a toggle
@@ -1233,10 +1360,9 @@ void NetSession::HandleStart(const StartPayload& p) {
     }
     mRaceSeed = p.seed;
     mTrackHash = p.trackId;
-    // v25: adopt the host's race mode. GrandPrix(0) is the legacy "normal
-    // Versus race"; Battle(1) selects the net Battle. Clamp junk to the safe
-    // value so a malformed packet can never leave the lobby in a fake Battle.
-    mGameMode = (p.gameMode == (uint8_t) GameMode::Battle) ? GameMode::Battle : GameMode::GrandPrix;
+    // The map determines the rules for a mixed GP entry; do not let a stale
+    // lobby mode or malformed mode byte disagree with the track being loaded.
+    mGameMode = GameModeForTrack(mTrackHash);
     if (NetBattleDebugEnabled()) {
         char line[160];
         snprintf(line, sizeof(line), "HandleStart mode=%d track=%08X seed=%08X mask=%02X cpus=%d seq=%u",
@@ -1245,6 +1371,9 @@ void NetSession::HandleStart(const StartPayload& p) {
         NetBattleLog(line);
     }
     mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
+    mRaceCpuCount = mCpuCount;
+    mBattleTimerDurationSeconds = p.battleSeconds != 0 ? p.battleSeconds : kBattleDefaultSeconds;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
     mStartMask = p.startMask; // v9: every machine must spawn the frozen grid
     // Phase 2: adopt the host's mode declaration for THIS race. The local cvar is
     // irrelevant from here on: the host's physics is the truth whether or not this
@@ -1260,10 +1389,7 @@ void NetSession::HandleStart(const StartPayload& p) {
         if (cc > 1000.0f) { cc = 1000.0f; }
         mCcSpeed = cc;
     }
-    // v27: adopt the host's Battle hit log setting for this race (server setting,
-    // no client-side toggle).
-    CVarSetInteger("gMultiplayer.BattleHitFeed", p.battleHitLog != 0 ? 1 : 0);
-    CVarSave();
+    // Legacy v27 hit-feed field ignored: the feed is always enabled.
     // Adopt the host's race index rather than counting locally: this is the one
     // packet that arms every race on every machine, so it is the only place the
     // number can be kept true for clients and for mid-session joiners alike.
@@ -1329,7 +1455,7 @@ void NetSession::SetSelectedTrack(uint32_t trackHash) {
 // changes already use. Only the GP finale leaves the scene.
 
 void NetSession::StartGrandPrix(const std::vector<uint32_t>& trackHashes) {
-    if (mRole != Role::Host || mState != SessionState::Lobby) {
+    if (mRole != Role::Host || (mState != SessionState::Lobby && !BattleResultHold())) {
         return;
     }
     GpStartPayload gp{};
@@ -1343,6 +1469,7 @@ void NetSession::StartGrandPrix(const std::vector<uint32_t>& trackHashes) {
     memcpy(gp.points, kGpDefaultPoints, sizeof(kGpDefaultPoints));
     gp.cpuCount = mCpuCount;
     gp.closeSeconds = mGpCloseSeconds;
+    gp.battleSeconds = mBattleTimerDurationSeconds;
     BeginGp(gp);
     if (!mSoloTest) {
         mTransport.Broadcast(Pack(PacketType::GpStart, gp), -1);
@@ -1351,20 +1478,32 @@ void NetSession::StartGrandPrix(const std::vector<uint32_t>& trackHashes) {
 }
 
 void NetSession::BeginGp(const GpStartPayload& p) {
+    if (p.numTracks == 0 || p.numTracks > kMaxGpTracks) {
+        SetStatus("Invalid Grand Prix map list");
+        return;
+    }
+    const uint8_t raceIndex = p.raceIndex < p.numTracks ? p.raceIndex : 0;
+    if (p.trackHashes[raceIndex] == 0) {
+        SetStatus("Invalid Grand Prix map hash");
+        return;
+    }
     mGpTracks.clear();
     const uint8_t n = p.numTracks > kMaxGpTracks ? kMaxGpTracks : p.numTracks;
     for (uint8_t i = 0; i < n; i++) {
         mGpTracks.push_back(p.trackHashes[i]);
     }
     memcpy(mGpPointsTable, p.points, sizeof(mGpPointsTable));
-    mCpuCount = p.cpuCount;
+    mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
+    mRaceCpuCount = mCpuCount;
     mGpCloseSeconds = p.closeSeconds != 0 ? p.closeSeconds : kGpDefaultCloseSeconds;
+    mBattleTimerDurationSeconds = p.battleSeconds != 0 ? p.battleSeconds : kBattleDefaultSeconds;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
     // A GP begun from the menu carries zeros here; the same packet replayed to a
     // mid-session joiner (SendGpSnapshot) carries the CURRENT race index and the
     // totals banked so far, so the joiner's board starts from the true standing
     // rather than a wiped one. Presence is seeded from "has scored"; karts that
     // have not scored yet get registered when this machine's grid arms.
-    mGpRace = p.raceIndex < (uint8_t) mGpTracks.size() ? p.raceIndex : 0;
+    mGpRace = raceIndex;
     for (uint8_t c = 0; c < kNumCharacters; c++) {
         mGpPoints[c] = p.pointsByChar[c];
         // The host's own participation set, not "has points": a GP that has not
@@ -1373,15 +1512,23 @@ void NetSession::BeginGp(const GpStartPayload& p) {
         // first Result arrived.
         mGpPresent[c] = ((p.presentMask >> c) & 1u) != 0;
     }
+    mGpResultMs = 0;
+    mGpHasCurrentResult = false;
     mGpExitToLobby = false;
     mGpClosing = false;
     mGpCloseEndMs = 0;
     mGpFinishers.clear();
     mGpRaceOrders.clear(); // fresh summary for the fresh event (also on a joiner's replay)
     mGpRaceFinishTimes.clear();
+    mGpRaceResults.clear();
+    mGpRaceLapTimes.clear();
+    mGpRaceHitCounts.clear();
+    mGpRaceBalloons.clear();
+    mGpRaceAliveCentiseconds.clear();
     mGpEndStartSeq = 0; // a running GP needs no finale watermark
     mGpActive = true;
-    mTrackHash = mGpTracks.empty() ? 0 : mGpTracks[mGpRace];
+    mTrackHash = mGpTracks[mGpRace];
+    mGameMode = GameModeForTrack(mTrackHash);
     SetStatus(p.raceIndex == 0 ? "Grand Prix started" : "Joined the Grand Prix");
 }
 
@@ -1390,10 +1537,10 @@ void NetSession::BeginGp(const GpStartPayload& p) {
 // Result) early-returns without it - so a joiner that missed the original
 // broadcast shows no countdown, no finish times and no points forever, even
 // though racing itself works (the track rides in on Start). The host therefore
-// replays the whole GP picture to this one peer: the snapshot (GpStart with the
-// live race index and totals), the closing timer if one runs (GpClose with
-// REMAINING seconds), and every finisher logged this race (GpFinish in arrival
-// order, so the joiner's board ends up byte-identical).
+// replays the whole GP picture to this one peer: GpStart with the live race index
+// and totals, the closing timer if one runs, every finisher logged this race, and
+// finally the archived Result. Finishers precede Result so the client archives
+// their times when it processes the replayed result.
 void NetSession::SendGpSnapshot(int peer) {
     if (mRole != Role::Host || !mGpActive || mSoloTest) {
         return;
@@ -1406,6 +1553,7 @@ void NetSession::SendGpSnapshot(int peer) {
     memcpy(gp.points, mGpPointsTable, sizeof(gp.points));
     gp.cpuCount = mCpuCount;
     gp.closeSeconds = mGpCloseSeconds;
+    gp.battleSeconds = mBattleTimerDurationSeconds;
     gp.raceIndex = mGpRace;
     memcpy(gp.pointsByChar, mGpPoints, sizeof(gp.pointsByChar));
     for (uint8_t c = 0; c < kNumCharacters; c++) {
@@ -1430,6 +1578,32 @@ void NetSession::SendGpSnapshot(int peer) {
         fp.timeCs = f.second;
         SendPacket(peer, PacketType::GpFinish, fp);
     }
+    if (mState == SessionState::GpIntermission && mGpHasCurrentResult) {
+        ResultPayload result = mGpCurrentResult;
+        result.alreadyAwarded = 1;
+        SendPacket(peer, PacketType::Result, result);
+    }
+}
+
+void NetSession::SendBattleTimerSnapshot(int peer) {
+    if (mRole != Role::Host || mSoloTest) {
+        return;
+    }
+    if (IsBattleMode() && mBattleTimerActive) {
+        const uint64_t now = NowMs();
+        const uint64_t remaining = mBattleTimerEndMs > now ? mBattleTimerEndMs - now : 0;
+        BattleTimerPayload timer{};
+        timer.active = 1;
+        timer.seconds = (uint16_t) ((remaining + 999) / 1000);
+        SendPacket(peer, PacketType::BattleTimer, timer);
+    } else if (IsBattleMode()) {
+        // The Start/GP snapshot carries the configured duration. A timer packet
+        // with active=0 only prevents a joiner from displaying a stale countdown.
+        BattleTimerPayload timer{};
+        timer.active = 0;
+        timer.seconds = mBattleTimerDurationSeconds;
+        SendPacket(peer, PacketType::BattleTimer, timer);
+    }
 }
 
 void NetSession::HandleGpStart(const GpStartPayload& p) {
@@ -1439,10 +1613,13 @@ void NetSession::HandleGpStart(const GpStartPayload& p) {
 // Score one race locally from a finish order. Host and clients run this on
 // identical data (the host's own provider / the same Result packet), which is why
 // the two scoreboards always agree.
-void NetSession::GpAwardCharOrder(const ResultPayload& res) {
+void NetSession::GpAwardCharOrder(const ResultPayload& res, bool awardPoints) {
+    mGpResultMs = NowMs();
     uint8_t placeByChar[kNumCharacters];
     GpPlaceByChar(res.charOrder, placeByChar);
-    GpAwardPoints(placeByChar, mGpPointsTable, mGpPoints);
+    if (awardPoints) {
+        GpAwardPoints(placeByChar, mGpPointsTable, mGpPoints);
+    }
     for (uint8_t c = 0; c < kNumCharacters; c++) {
         if (placeByChar[c] != kNoSlot) {
             mGpPresent[c] = true;
@@ -1456,6 +1633,23 @@ void NetSession::GpAwardCharOrder(const ResultPayload& res) {
     if (mGpRaceOrders.size() <= slot) {
         mGpRaceOrders.resize(slot + 1);
         mGpRaceFinishTimes.resize(slot + 1);
+        mGpRaceResults.resize(slot + 1);
+        mGpRaceLapTimes.resize(slot + 1);
+        mGpRaceHitCounts.resize(slot + 1);
+        mGpRaceBalloons.resize(slot + 1);
+        mGpRaceAliveCentiseconds.resize(slot + 1);
+    }
+    mGpRaceResults[slot] = res;
+    mGpRaceResults[slot].alreadyAwarded = 1;
+    mGpCurrentResult = mGpRaceResults[slot];
+    mGpHasCurrentResult = true;
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        for (uint8_t lap = 0; lap < 3; lap++) {
+            mGpRaceLapTimes[slot][c][lap] = res.lapTimeCs[c][lap];
+        }
+        mGpRaceHitCounts[slot][c] = res.hitsByChar[c];
+        mGpRaceBalloons[slot][c] = res.balloonsByChar[c];
+        mGpRaceAliveCentiseconds[slot][c] = res.aliveCentisecondsByChar[c];
     }
     for (uint8_t c = 0; c < kNumCharacters; c++) {
         mGpRaceOrders[slot][c] = placeByChar[c];
@@ -1473,6 +1667,7 @@ void NetSession::HostFinishGpRace() {
         return;
     }
     ResultPayload res{};
+    res.gpRaceIndex = mGpRace;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         res.charOrder[i] = kNoSlot;
     }
@@ -1558,8 +1753,22 @@ void NetSession::HandleGpFinish(const GpFinishPayload& p) {
 }
 
 void NetSession::HandleResult(const ResultPayload& p) {
-    if (!mGpActive || mState != SessionState::Racing) {
+    if (!mGpActive || p.gpRaceIndex != mGpRace) {
         return; // duplicate/late Result after we already moved on
+    }
+    if (p.alreadyAwarded) {
+        if (mGpHasCurrentResult) {
+            return; // duplicate replay; the current archived result is already present
+        }
+        // A replay carries an already-awarded result and must not award points again.
+        GpAwardCharOrder(p, false);
+        mState = SessionState::GpIntermission;
+        mGpClosing = false;
+        SetStatus("Race done");
+        return;
+    }
+    if (mState == SessionState::GpIntermission || mState != SessionState::Racing) {
+        return; // duplicate Result or a result received at the wrong race phase
     }
     GpAwardCharOrder(p);
     mState = SessionState::GpIntermission;
@@ -1584,14 +1793,20 @@ void NetSession::AdvanceGpRace() {
         return;
     }
     mGpRace++;
+    mGpHasCurrentResult = false;
     mGpFinishers.clear(); // fresh board for the next race
     mTrackHash = mGpTracks[mGpRace];
+    mGameMode = GameModeForTrack(mTrackHash);
+    mBattleTimerActive = false;
+    mBattleTimerEndMs = 0;
+    mBattleTimerSeconds = mBattleTimerDurationSeconds;
     // Spectators skip HandleStart (they have no slot, so no scene to build), which
     // means the Start carrying the new race index does not reach their bookkeeping.
     // Hand each one a fresh GP snapshot so their points board stays truthful for as
     // long as they watch before taking a kart.
     for (const auto& spectator : mSpectatorNames) {
         SendGpSnapshot(spectator.first);
+        SendBattleTimerSnapshot(spectator.first);
     }
     StartRace();
 }
@@ -1869,8 +2084,8 @@ void NetSession::SendLobbySnapshot() {
     p.trackId = mTrackHash;
     p.cpuCount = mCpuCount;
     // v27: the Battle hit log is the HOST's setting - publish it so guests
-    // reflect the host's choice without any local toggle.
-    p.battleHitLog = BattleHitLog() ? 1 : 0;
+    // Legacy field retained for protocol compatibility.
+    p.battleHitLog = 1;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         p.slots[i].slot = i;
         p.slots[i].used = mSlots[i].used ? 1 : 0;

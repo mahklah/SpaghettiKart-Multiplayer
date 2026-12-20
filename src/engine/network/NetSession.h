@@ -99,11 +99,18 @@ public:
     // not one of the four battle arenas. Broadcasts Start(gameMode = Battle).
     void StartBattle();
     // Host seam: the host owns every kart's balloon count, so it alone names the
-    // last kart standing and broadcasts the elimination order and result stats.
+    // final order and broadcasts the elimination order and result stats.
     bool BattleResultHold() const { return mState == SessionState::BattleResultHold; }
-    void HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount,
-                          const uint32_t aliveCentiseconds[kMaxPlayers],
-                          const int8_t balloonsRemaining[kMaxPlayers]);
+    void HostFinishBattle(const BattleOverPayload& result);
+    uint8_t BattleParticipantMask() const;
+    // Battle match clock: independent of the race finish-line closing timer.
+    bool BattleTimerActive() const { return mBattleTimerActive; }
+    uint32_t BattleTimerRemainingMs() const;
+    bool BattleTimerExpired() const;
+    uint16_t BattleSeconds() const { return mBattleTimerDurationSeconds; }
+    void SetBattleSeconds(uint16_t seconds);
+    void HostBeginBattleTimer();
+
     uint32_t BattleAliveCentiseconds(uint8_t slot) const {
         return slot < kMaxPlayers ? mBattleAliveCentiseconds[slot] : 0;
     }
@@ -117,17 +124,18 @@ public:
     uint8_t BattleElimSlot(uint8_t index) const {
         return index < mBattleElimCount && index < kMaxPlayers ? mBattleElimOrder[index] : kNoSlot;
     }
+    uint8_t BattleOrderCount() const { return mBattleOrderCount; }
+    uint8_t BattleOrderSlot(uint8_t index) const {
+        return index < mBattleOrderCount && index < kMaxPlayers ? mBattleOrderSlots[index] : kNoSlot;
+    }
     // v26 Battle hit feed: per-kart hits LANDED, keyed by lobby slot, plus the
     // match-wide total. Reset on a fresh Battle arm/Start and Leave; counted on
     // every machine from the relayed BattleHit event (and the local emit).
     void AddBattleHit(uint8_t attackerSlot);
     uint8_t BattleHitCount(uint8_t slot) const { return slot < kMaxPlayers ? mBattleHits[slot] : 0; }
     uint8_t BattleHitTotal() const { return mBattleHitTotal; }
-    // v27: the Battle hit log is a HOST (server) setting: the host toggles it
-    // and stamps the value on Lobby + Start snaps (guests adopt it on receipt,
-    // no client toggle). Local CVar holds the last adopted value.
-    bool BattleHitLog() const;
-    void SetBattleHitLog(bool on); // host/offline: persists + rebroadcasts Lobby
+    // The hit feed is always enabled. Legacy wire fields remain for protocol
+    // compatibility and are ignored.
     // race_logic.c seam: true once when the Battle result has been decided and
     // this machine's race scene should drop back to the live lobby. Mirrors
     // ConsumeGpExitToLobby (one-shot flag; flips mState to Lobby). Bugfix round
@@ -155,6 +163,7 @@ public:
 
     // ---- Grand Prix (v13) ----
     bool GpActive() const { return mGpActive; }
+    uint64_t GpResultMs() const { return mGpResultMs; }
     uint8_t GpRaceIndex() const { return mGpRace; }
     uint8_t GpNumRaces() const { return (uint8_t) mGpTracks.size(); }
     uint32_t GpTrackHash(uint8_t race) const { return race < mGpTracks.size() ? mGpTracks[race] : 0; }
@@ -241,7 +250,26 @@ public:
     // the kart never crossed (placed by the closing timer instead).
     uint32_t GpRaceTimeCs(uint8_t race, uint8_t character) const {
         return race < mGpRaceFinishTimes.size() && character < kNumCharacters ? mGpRaceFinishTimes[race][character]
-                                                                              : 0;
+                                                                               : 0;
+    }
+    const ResultPayload* GpCurrentResult() const {
+        return mGpHasCurrentResult ? &mGpCurrentResult : nullptr;
+    }
+    uint32_t GpRaceLapTimeCs(uint8_t race, uint8_t character, uint8_t lap) const {
+        return race < mGpRaceLapTimes.size() && character < kNumCharacters && lap < 3
+                   ? mGpRaceLapTimes[race][character][lap]
+                   : 0;
+    }
+    uint8_t GpBattleHits(uint8_t race, uint8_t character) const {
+        return race < mGpRaceHitCounts.size() && character < kNumCharacters ? mGpRaceHitCounts[race][character] : 0;
+    }
+    int8_t GpBattleBalloons(uint8_t race, uint8_t character) const {
+        return race < mGpRaceBalloons.size() && character < kNumCharacters ? mGpRaceBalloons[race][character] : -1;
+    }
+    uint32_t GpBattleAliveCentiseconds(uint8_t race, uint8_t character) const {
+        return race < mGpRaceAliveCentiseconds.size() && character < kNumCharacters
+                   ? mGpRaceAliveCentiseconds[race][character]
+                   : 0;
     }
     // StartSeq as it stood the moment the Grand Prix ended. A finale is history
     // the instant any further race starts on the same session: StartSeq counts
@@ -270,6 +298,7 @@ public:
     // of free rows.
     void SetCpuCount(uint8_t n);
     uint8_t CpuCount() const { return mCpuCount; }
+    uint8_t RaceCpuCount() const { return mRaceCpuCount; }
     // v23 CC speed (host-authoritative): the CC value (50..1000, tenths) every
     // machine adopts for THIS race. Host-only setter; guests receive it on Start
     // and race at the host's speed. Default 150 = vanilla CC_150.
@@ -450,6 +479,7 @@ private:
     void HandleGpClose(const GpClosePayload& p);
     void HandleGpFinish(const GpFinishPayload& p);
     void HandleBattleOver(const BattleOverPayload& p);
+    void HandleBattleTimer(const BattleTimerPayload& p);
     void HandleBattleGhost(const BattleGhostPayload& p, int peer);
     // Host: common Start-payload builder shared by StartRace and StartBattle
     // (grid freeze, seed, CPU clamp, CC speed/client-server stamps, StartSeq).
@@ -461,9 +491,10 @@ private:
     // the current race) to ONE peer that joined a running session. Called from
     // AdmitSpectator and from HandleHello during a GP intermission.
     void SendGpSnapshot(int peer);
+    void SendBattleTimerSnapshot(int peer);
     // Score one race locally from a finish order (host and clients run the exact
     // same arithmetic on the same data, so standings cannot diverge).
-    void GpAwardCharOrder(const ResultPayload& res);
+    void GpAwardCharOrder(const ResultPayload& res, bool awardPoints = true);
     // Host: freeze the GP bookkeeping for a new sequence.
     void BeginGp(const GpStartPayload& p);
     // Arm race mGpRace + 1 through the normal Start broadcast, or end the GP.
@@ -493,6 +524,9 @@ private:
     uint32_t mTrackHash = 0;
     uint32_t mStartSeq = 0; // bumped on every armed race (Start sent or received)
     uint8_t mCpuCount = kMaxPlayers - 1;
+    // Frozen for the current race. Participant and result mapping must not use
+    // a lobby setting changed by a later join while the race is in progress.
+    uint8_t mRaceCpuCount = kMaxPlayers - 1;
     float mCcSpeed = 150.0f; // v23: host-chosen CC speed for the current race
     uint64_t mLastStateSendMs = 0;
     uint64_t mLastInputSendMs = 0; // client: cadence of the Input packet (Phase 0)
@@ -534,11 +568,17 @@ private:
     // next Start wipes it.
     bool mBattleExitToLobby = false;
     uint64_t mBattleWinMs = 0; // NowMs when BattleOver landed (win-ceremony clock)
+    bool mBattleTimerActive = false;
+    uint64_t mBattleTimerEndMs = 0;
+    uint16_t mBattleTimerDurationSeconds = kBattleDefaultSeconds;
+    uint16_t mBattleTimerSeconds = kBattleDefaultSeconds;
     bool mBattleResultValid = false;
     int8_t mBattleResultCharacters[kMaxPlayers];
     uint8_t mBattleWinnerSlot = kNoSlot;
     uint8_t mBattleElimCount = 0;
     uint8_t mBattleElimOrder[kMaxPlayers] = {};
+    uint8_t mBattleOrderCount = 0;
+    uint8_t mBattleOrderSlots[kMaxPlayers] = {};
     uint32_t mBattleAliveCentiseconds[kMaxPlayers] = {};
     int8_t mBattleBalloonsRemaining[kMaxPlayers] = {};
     uint8_t mBattleHits[kMaxPlayers] = {};
@@ -549,6 +589,9 @@ private:
     // them to clients through GpStart + one Result per race, so both sides can
     // draw an identical scoreboard without any extra traffic.
     bool mGpActive = false;
+    uint64_t mGpResultMs = 0;
+    ResultPayload mGpCurrentResult{};
+    bool mGpHasCurrentResult = false;
     std::vector<uint32_t> mGpTracks;
     uint8_t mGpRace = 0;
     uint8_t mGpPointsTable[kMaxPlayers] = { 0 };
@@ -571,6 +614,11 @@ private:
     // GpAwardCharOrder, the single scoring path both machines run per race.
     std::vector<std::array<uint8_t, kNumCharacters>> mGpRaceOrders;
     std::vector<std::array<uint32_t, kNumCharacters>> mGpRaceFinishTimes;
+    std::vector<ResultPayload> mGpRaceResults;
+    std::vector<std::array<std::array<uint32_t, 3>, kNumCharacters>> mGpRaceLapTimes;
+    std::vector<std::array<uint8_t, kNumCharacters>> mGpRaceHitCounts;
+    std::vector<std::array<int8_t, kNumCharacters>> mGpRaceBalloons;
+    std::vector<std::array<uint32_t, kNumCharacters>> mGpRaceAliveCentiseconds;
     void ResetStampedRanks() {
         for (uint8_t& r : mStampedRank) {
             r = kNoRank;

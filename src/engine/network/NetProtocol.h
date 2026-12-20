@@ -33,8 +33,8 @@ constexpr uint16_t kDefaultPort = 23516;
 // existing relayed Event stream (slot = attacker, targetSlot = victim,
 // itemId = cause NetItem or kBattleHitStar/kBattleHitGhostBomb, extra = emitter
 // localSlot as echo-origin tag); no packet type change.
-// v27: Battle hit log is a HOST (server) setting: battleHitLog byte rides on
-// LobbyPayload + StartPayload, guests adopt it; no client-side toggle.
+// v27: the legacy battleHitLog byte rides on LobbyPayload + StartPayload. The
+// hit feed is always enabled; this byte is now ignored for compatibility.
 // v28: flags2 bit7 marks a harmless post-detonation ghost. Bit2 remains the
 // active, harmful ghost bomb; the two states must not share a wire bit.
 // v29: StatePayload.battleEffect mirrors the vertical-tumble/explosion-crash
@@ -42,7 +42,9 @@ constexpr uint16_t kDefaultPort = 23516;
 // v30: BattleOverPayload carries per-slot hit counts and time-alive centiseconds
 // so result cards show the same stats on every machine.
 // v31: BattleOverPayload also carries remaining balloons for each result card.
-constexpr uint8_t kProtocolVersion = 31;
+// v32: mixed Grand Prix entries carry Battle timer and result-entry metadata.
+// v33: GP results carry per-character lap times and Battle statistics.
+constexpr uint8_t kProtocolVersion = 33;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -289,6 +291,7 @@ enum class PacketType : uint8_t {
                  // every machine sees the new name without a rejoin.
     BattleOver = 20, // host -> all: net Battle decided (winner slot + elimination order)
     BattleGhost = 21, // all -> host -> all: ghost-bomb kart reset/left (slot)
+    BattleTimer = 22, // host -> all: Battle match timer started or replayed
 };
 
 enum class GameMode : uint8_t { GrandPrix = 0, Battle = 1 };
@@ -393,6 +396,10 @@ inline bool IsBattleArenaHash(uint32_t h) {
            h == Fnv1a("mk:big_donut");
 }
 
+inline GameMode GameModeForTrack(uint32_t h) {
+    return IsBattleArenaHash(h) ? GameMode::Battle : GameMode::GrandPrix;
+}
+
 // ------------------------------------------------------------------- streams
 
 struct ByteWriter {
@@ -490,8 +497,7 @@ struct LobbyPayload {
     uint8_t gameMode; // GameMode
     uint32_t trackId;
     uint8_t cpuCount; // host's current AI-opponent pick, so guests can display it
-    // v27: battle hit log is the HOST's session setting (server setting, guests
-    // adopt it, no client toggle).
+    // Legacy v27 field ignored: the hit feed is always enabled.
     uint8_t battleHitLog;
     LobbySlot slots[kMaxPlayers];
 };
@@ -524,10 +530,11 @@ struct StartPayload {
     // races at the same speed. Appended at the end so old aggregate initialisers
     // in the self-check stay valid.
     uint16_t ccSpeedTenths;
-    // v27: the host's Battle hit log setting (0 off, 1 on). Appended at the end
-    // so old aggregate initialisers in the self-check stay valid; guests adopt
-    // it on receipt (also stamped on mid-race Takeover replays).
+    // Legacy v27 field ignored: the hit feed is always enabled. Kept at the same
+    // wire position for compatibility with existing Start payloads.
     uint8_t battleHitLog;
+    // v32: configured Battle match duration in seconds; zero means 300.
+    uint16_t battleSeconds;
 };
 
 struct StatePayload {
@@ -745,6 +752,20 @@ struct ResultPayload {
     // finished r-th, kNoSlot for a grid row nobody wore. Ordering is the host's
     // authoritative v12 progress rank, so the receiver needs no rank maths.
     uint8_t charOrder[kMaxPlayers];
+    // v32: zero-based GP entry index; kNoSlot for standalone/legacy use.
+    uint8_t gpRaceIndex;
+    // v33: snapshot replay uses alreadyAwarded to avoid awarding points twice.
+    uint8_t alreadyAwarded;
+    // v33: Battle entries carry per-character result statistics. Normal races
+    // leave hasBattleStats zero and use the timing arrays below instead.
+    uint8_t hasBattleStats;
+    uint8_t hitsByChar[kNumCharacters];
+    int8_t balloonsByChar[kNumCharacters];
+    uint32_t aliveCentisecondsByChar[kNumCharacters];
+    // Normal-race times are produced by the host for every kart, including
+    // puppets. Zero means that the kart did not complete that lap/race.
+    uint32_t totalTimeCs[kNumCharacters];
+    uint32_t lapTimeCs[kNumCharacters][3];
 };
 
 // ---- Netplay Grand Prix (v13) ------------------------------------------------
@@ -773,6 +794,9 @@ constexpr uint8_t kGpDefaultPoints[kMaxPlayers] = { 9, 6, 3, 1, 0, 0, 0, 0 };
 // menu), default two minutes.
 constexpr uint16_t kGpDefaultCloseSeconds = 120;
 
+// Battle has a separate match clock, not the race finish-line closing timer.
+constexpr uint16_t kBattleDefaultSeconds = 300;
+
 struct GpStartPayload {
     uint8_t numTracks;                    // 1..kMaxGpTracks
     uint32_t trackHashes[kMaxGpTracks];   // FNV-1a resource hashes, race order
@@ -792,6 +816,8 @@ struct GpStartPayload {
     // the totals above, and a mid-race joiner of a GP that has not awarded
     // points yet sees an empty board until the first Result lands.
     uint8_t presentMask;
+    // v32: configured Battle match duration, replicated with the GP snapshot.
+    uint16_t battleSeconds;
 };
 
 // host -> all: the first kart has finished, the closing timer runs. Every
@@ -830,6 +856,16 @@ struct BattleOverPayload {
     uint8_t hitCounts[kMaxPlayers];     // v30: hits landed by each lobby slot
     int8_t balloonsRemaining[kMaxPlayers]; // v31: remaining balloons (0 = eliminated)
     uint32_t aliveCentiseconds[kMaxPlayers]; // v30: host-authoritative time alive
+    // v32: entry identity and the host's explicit final order. orderCount == 0
+    // means use the legacy winner/elimination reconstruction.
+    uint8_t gpRaceIndex;
+    uint8_t orderCount;
+    uint8_t orderSlots[kMaxPlayers];
+};
+
+struct BattleTimerPayload {
+    uint8_t active;
+    uint16_t seconds; // remaining seconds when active, configured duration otherwise
 };
 // all -> host -> all: a ghost bomb entered its explosion phase via
 // func_8008FC1C. The host relays it; every machine runs the same short transition
@@ -998,6 +1034,25 @@ inline int8_t BattleCpuOnlyWinner(const int8_t balloons[kMaxPlayers], const bool
 // as unrecorded survivors. participantMask is a bit per lobby slot.
 inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t participantMask,
                                  uint8_t outOrder[kMaxPlayers]) {
+    if (result.orderCount > 0) {
+        bool seen[kMaxPlayers] = {};
+        uint8_t count = 0;
+        const uint8_t limit = result.orderCount > kMaxPlayers ? kMaxPlayers : result.orderCount;
+        for (uint8_t i = 0; i < limit; i++) {
+            const uint8_t slot = result.orderSlots[i];
+            if (slot < kMaxPlayers && (participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot]) {
+                seen[slot] = true;
+                outOrder[count++] = slot;
+            }
+        }
+        for (uint8_t slot = 0; slot < kMaxPlayers && count < kMaxPlayers; slot++) {
+            if ((participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot]) {
+                seen[slot] = true;
+                outOrder[count++] = slot;
+            }
+        }
+        return count;
+    }
     const uint8_t eliminationCount = result.elimCount > kMaxPlayers ? kMaxPlayers : result.elimCount;
     bool seen[kMaxPlayers] = {};
     uint8_t recorded = 0;
@@ -1029,7 +1084,54 @@ inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t partic
     return count;
 }
 
-// Serialization for the two v25 Battle packets.
+// Timeout order: survivors first (most balloons, then lowest slot), followed by
+// eliminated karts from last eliminated to first. participantMask must be frozen
+// from the start grid, not recomputed from a roster changed by a later join.
+inline uint8_t BattleTimeoutOrder(const int8_t balloons[kMaxPlayers], uint8_t participantMask,
+                                  const uint8_t* elimSlots, uint8_t elimCount, uint8_t outOrder[kMaxPlayers]) {
+    bool seen[kMaxPlayers] = {};
+    bool eliminated[kMaxPlayers] = {};
+    const uint8_t recorded = elimCount > kMaxPlayers ? kMaxPlayers : elimCount;
+    for (uint8_t i = 0; i < recorded; i++) {
+        if (elimSlots[i] < kMaxPlayers) {
+            eliminated[elimSlots[i]] = true;
+        }
+    }
+    uint8_t count = 0;
+    const auto add = [&](uint8_t slot) {
+        if (slot < kMaxPlayers && (participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot] &&
+            count < kMaxPlayers) {
+            seen[slot] = true;
+            outOrder[count++] = slot;
+        }
+    };
+    for (;;) {
+        uint8_t best = kNoSlot;
+        for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+            if ((participantMask & (uint8_t) (1u << slot)) == 0 || seen[slot] || eliminated[slot] ||
+                balloons[slot] < 0) {
+                continue;
+            }
+            if (best == kNoSlot || balloons[slot] > balloons[best] ||
+                (balloons[slot] == balloons[best] && slot < best)) {
+                best = slot;
+            }
+        }
+        if (best == kNoSlot) {
+            break;
+        }
+        add(best);
+    }
+    for (uint8_t i = recorded; i > 0; i--) {
+        add(elimSlots[i - 1]);
+    }
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        add(slot);
+    }
+    return count;
+}
+
+// Serialization for the Battle packets.
 inline void Write(ByteWriter& w, const BattleOverPayload& p) {
     w.u8(p.winnerSlot);
     w.u8(p.elimCount);
@@ -1044,6 +1146,11 @@ inline void Write(ByteWriter& w, const BattleOverPayload& p) {
     }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         w.u32(p.aliveCentiseconds[i]);
+    }
+    w.u8(p.gpRaceIndex);
+    w.u8(p.orderCount);
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        w.u8(p.orderSlots[i]);
     }
 }
 inline void Read(ByteReader& r, BattleOverPayload& p) {
@@ -1061,6 +1168,20 @@ inline void Read(ByteReader& r, BattleOverPayload& p) {
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         p.aliveCentiseconds[i] = r.u32();
     }
+    p.gpRaceIndex = r.u8();
+    p.orderCount = r.u8();
+    for (uint8_t i = 0; i < kMaxPlayers; i++) {
+        p.orderSlots[i] = r.u8();
+    }
+}
+
+inline void Write(ByteWriter& w, const BattleTimerPayload& p) {
+    w.u8(p.active);
+    w.u16(p.seconds);
+}
+inline void Read(ByteReader& r, BattleTimerPayload& p) {
+    p.active = r.u8();
+    p.seconds = r.u16();
 }
 
 inline void Write(ByteWriter& w, const BattleGhostPayload& p) { w.u8(p.slot); }
@@ -1141,6 +1262,7 @@ inline void Write(ByteWriter& w, const StartPayload& p) {
     w.u8(p.clientServer);
     w.u16(p.ccSpeedTenths);
     w.u8(p.battleHitLog);
+    w.u16(p.battleSeconds);
 }
 inline void Read(ByteReader& r, StartPayload& p) {
     p.gameMode = r.u8();
@@ -1152,6 +1274,7 @@ inline void Read(ByteReader& r, StartPayload& p) {
     p.clientServer = r.u8();
     p.ccSpeedTenths = r.u16();
     p.battleHitLog = r.u8();
+    p.battleSeconds = r.u16();
 }
 
 inline void Write(ByteWriter& w, const StatePayload& p) {
@@ -1309,10 +1432,34 @@ inline void Write(ByteWriter& w, const ResultPayload& p) {
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         w.u8(p.charOrder[i]);
     }
+    w.u8(p.gpRaceIndex);
+    w.u8(p.alreadyAwarded);
+    w.u8(p.hasBattleStats);
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        w.u8(p.hitsByChar[c]);
+        w.u8((uint8_t) p.balloonsByChar[c]);
+        w.u32(p.aliveCentisecondsByChar[c]);
+        w.u32(p.totalTimeCs[c]);
+        for (uint8_t lap = 0; lap < 3; lap++) {
+            w.u32(p.lapTimeCs[c][lap]);
+        }
+    }
 }
 inline void Read(ByteReader& r, ResultPayload& p) {
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         p.charOrder[i] = r.u8();
+    }
+    p.gpRaceIndex = r.u8();
+    p.alreadyAwarded = r.u8();
+    p.hasBattleStats = r.u8();
+    for (uint8_t c = 0; c < kNumCharacters; c++) {
+        p.hitsByChar[c] = r.u8();
+        p.balloonsByChar[c] = (int8_t) r.u8();
+        p.aliveCentisecondsByChar[c] = r.u32();
+        p.totalTimeCs[c] = r.u32();
+        for (uint8_t lap = 0; lap < 3; lap++) {
+            p.lapTimeCs[c][lap] = r.u32();
+        }
     }
 }
 
@@ -1331,6 +1478,7 @@ inline void Write(ByteWriter& w, const GpStartPayload& p) {
         w.u32(p.pointsByChar[i]);
     }
     w.u8(p.presentMask);
+    w.u16(p.battleSeconds);
 }
 inline void Read(ByteReader& r, GpStartPayload& p) {
     p.numTracks = r.u8();
@@ -1347,6 +1495,7 @@ inline void Read(ByteReader& r, GpStartPayload& p) {
         p.pointsByChar[i] = r.u32();
     }
     p.presentMask = r.u8();
+    p.battleSeconds = r.u16();
 }
 
 inline void Write(ByteWriter& w, const GpClosePayload& p) { w.u16(p.seconds); }

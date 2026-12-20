@@ -262,7 +262,7 @@ extern "C" int NetplaySkipGridIndex(int gridIndex) {
             freeBefore++;
         }
     }
-    return freeBefore < net.CpuCount() ? 0 : 1;
+    return freeBefore < net.RaceCpuCount() ? 0 : 1;
 }
 
 // Bitmask of playerIds currently puppeteered from remote snapshots. Puppets
@@ -372,20 +372,20 @@ static std::string BattleSlotDisplayName(SK::Net::NetSession& net, uint8_t slot)
     return "CPU";
 }
 
-// One landed hit: bump the session's hit counters (per-kart + match total) and,
-// when the local Battle hit log toggle is on, push the banner line. Shared by
-// the emitter's local report and the peers' relayed apply.
+// One landed hit: bump the session's hit counters (per-kart + match total) and
+// push the banner line. Shared by the emitter's local report and the peers' relayed apply.
 static void ApplyBattleHit(SK::Net::NetSession& net, uint8_t attackerSlot, uint8_t victimSlot, uint8_t cause) {
     if (attackerSlot >= SK::Net::kMaxPlayers || victimSlot >= SK::Net::kMaxPlayers) {
         return;
     }
-    net.AddBattleHit(attackerSlot);
-    if (CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0) {
-        // Bug 25: the hit that removes the last balloon is a kill, not just a
-        // hit. The existing event already carries the victim slot and cause, so
-        // the final hit can be announced with the same names and cause word.
+    if (net.IsBattleMode()) {
+        net.AddBattleHit(attackerSlot);
+    }
+    {
+        // Bug 25: in Battle, the hit that removes the last balloon is a kill.
         const int8_t victimPid = SK::Net::NetPuppet::SlotToPlayerId(victimSlot, net.LocalSlot());
-        const bool killingBlow = victimPid >= 0 && victimPid < NUM_PLAYERS && gPlayerBalloonCount[victimPid] <= 0;
+        const bool killingBlow = net.IsBattleMode() && victimPid >= 0 && victimPid < NUM_PLAYERS &&
+                                 gPlayerBalloonCount[victimPid] <= 0;
         const char* action = killingBlow ? "killed" : "hit";
         const std::string attackerName = BattleSlotDisplayName(net, attackerSlot);
         const std::string text = attackerSlot == victimSlot
@@ -484,23 +484,18 @@ static s32 BattleHitTrigger(uint8_t cause) {
     }
 }
 
-// v26 Battle hit feed / Battle damage relay: one landed hit so every peer
-// shows the banner and bumps its hit counters, and the victim's OWNER machine
-// raises the vanilla trigger (BattleHitTrigger) on receipt when it could not
-// observe the hit itself. attackerPid/victimPid are playerIds; cause is a NetItem
-// id or kBattleHitStar/kBattleHitGhostBomb. Battle netplay only (offline/Versus/
-// GP untouched). The emitter applies locally, then relays one BattleHit event
-// with its localSlot as the echo-origin tag so it ignores its own relayed echo.
-// Either detector may emit (the victim's own collision, or the attacker's
-// PruneItemsInsidePuppets / ghost-bomb overlap on a puppet); the shared
-// HitPairOpen window dedupes simultaneous detections per cause.
+// v26 hit feed / Battle damage relay: one landed hit so every peer shows the
+// banner and bumps its hit counters. In Battle, the victim's OWNER machine also
+// raises the vanilla trigger on receipt when it could not observe the hit itself.
+// attackerPid/victimPid are playerIds; cause is a NetItem id or
+// kBattleHitStar/kBattleHitGhostBomb. The emitter applies locally, then relays one
+// BattleHit event with its localSlot as the echo-origin tag so it ignores its own
+// relayed echo. Either detector may emit (the victim's own collision, or the
+// attacker's puppet overlap); HitPairOpen dedupes simultaneous detections.
 extern "C" void NetReportBattleHit(s32 attackerPid, s32 victimPid, s32 cause) {
     auto& net = SK::Net::NetSession::Instance();
     if (net.GetRole() == SK::Net::Role::Offline || net.GetState() != SK::Net::SessionState::Racing) {
         return;
-    }
-    if (gModeSelection != BATTLE || !net.IsBattleMode()) {
-        return; // v26 hit feed is Battle-only; Versus/GP untouched
     }
     if (attackerPid < 0 || attackerPid >= NUM_PLAYERS || victimPid < 0 || victimPid >= NUM_PLAYERS) {
         return;
@@ -1648,7 +1643,7 @@ extern "C" int NetGpShouldExitToLobby(void) {
 // session until the next Start resets it.
 extern "C" int NetBattleShouldExitToLobby(void) {
     auto& net = SK::Net::NetSession::Instance();
-    if (net.GetRole() == SK::Net::Role::Offline) {
+    if (net.GetRole() == SK::Net::Role::Offline || net.GpActive()) {
         return 0;
     }
     if (net.BattleResultHold()) {
@@ -1818,8 +1813,40 @@ void NetPuppet::ProvideRaceResult(ResultPayload& out) {
     uint8_t ranks[kMaxPlayers];
     ComputeProgressRanks(ranks);
     uint8_t place = 0;
-
     NetSession& net = NetSession::Instance();
+
+    for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
+        if (!(gPlayers[pid].type & PLAYER_EXISTS)) {
+            continue;
+        }
+        const s32 character = gPlayers[pid].characterId;
+        if (character < 0 || character >= (s32) kNumCharacters) {
+            continue;
+        }
+        uint32_t previous = 0;
+        for (uint8_t lap = 0; lap < 3; lap++) {
+            const uint32_t completion = mLapCompletionCs[pid][lap];
+            if (completion > previous) {
+                out.lapTimeCs[character][lap] = completion - previous;
+                previous = completion;
+            } else {
+                out.lapTimeCs[character][lap] = 0;
+            }
+        }
+        out.totalTimeCs[character] = mLapCompletionCs[pid][2];
+        if (out.totalTimeCs[character] == 0) {
+            for (uint8_t i = 0; i < net.GpFinishCount(); i++) {
+                if (net.GpFinishChar(i) == character) {
+                    out.totalTimeCs[character] = net.GpFinishTimeCs(i);
+                    break;
+                }
+            }
+        }
+        if (out.totalTimeCs[character] == 0) {
+            out.totalTimeCs[character] = (uint32_t) (gCourseTimer * 100.0f + 0.5f);
+        }
+    }
+
     for (uint8_t i = 0; i < net.GpFinishCount() && place < kMaxPlayers; i++) {
         out.charOrder[place++] = net.GpFinishChar(i);
     }
@@ -1908,8 +1935,32 @@ void NetPuppet::TickGrandPrix(NetSession& net) {
             }
         }
     }
+    // Battle entries use the match clock, never the race finish-line timer.
+    if (net.IsBattleMode()) {
+        return;
+    }
     if (!net.GpActive() || net.GetRole() != Role::Host || !mRaceArmed) {
         return;
+    }
+    // Capture actual finish-line crossings for every kart, including puppets.
+    // playerHUD only has four entries and must not be indexed by playerId here.
+    for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
+        if (!(gPlayers[pid].type & PLAYER_EXISTS)) {
+            continue;
+        }
+        const s32 lap = gLapCountByPlayerId[pid];
+        if (lap > 0 && lap > mLastLapCount[pid]) {
+            const uint32_t completionCs = (uint32_t) (gTimePlayerLastTouchedFinishLine[pid] * 100.0f + 0.5f);
+            for (s32 newLap = mLastLapCount[pid] + 1; newLap <= lap && newLap <= 3; newLap++) {
+                // gLapCountByPlayerId starts at -1; only counts >= 1 are completed laps.
+                if (newLap >= 1) {
+                    mLapCompletionCs[pid][newLap - 1] = completionCs;
+                }
+            }
+            mLastLapCount[pid] = lap;
+        } else if (lap >= 0 && lap < mLastLapCount[pid]) {
+            mLastLapCount[pid] = lap; // allow a later re-cross to update that lap
+        }
     }
     for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
         if (!(gPlayers[pid].type & PLAYER_EXISTS)) {
@@ -1985,6 +2036,8 @@ void NetPuppet::TickBattle(NetSession& net) {
     if (!mBattlePartsKnown) {
         return;
     }
+    // Start the independent Battle match clock once the fresh field is live.
+    net.HostBeginBattleTimer();
     // Bug 33: record each kart's time alive in host-authoritative centiseconds.
     // Eliminated karts keep their elimination timestamp; survivors use match end.
     const uint32_t elapsedCentiseconds = (uint32_t) (gCourseTimer * 100.0f);
@@ -2046,24 +2099,45 @@ void NetPuppet::TickBattle(NetSession& net) {
         }
     }
 
-    if (gRaceState != RACE_FINISHED) {
+    const bool timedOut = net.BattleTimerExpired();
+    if (!timedOut && gRaceState != RACE_FINISHED) {
         return; // match still running
     }
-    const s32 winnerPid = gPlayerWinningIndex;
-    if (winnerPid < 0 || winnerPid >= NUM_PLAYERS) {
-        return;
-    }
-    const uint8_t winnerSlot = SlotForPlayerId(winnerPid, net.LocalSlot());
-    int8_t balloonsRemaining[kMaxPlayers] = {};
+
+    BattleOverPayload result{};
+    result.elimCount = mBattleElimCount;
+    int8_t balloonsBySlot[kMaxPlayers] = {};
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
-        if (mBattlePart[i] && !mBattleElimDone[i]) {
-            sBattleAliveCentiseconds[SlotForPlayerId((s32) i, net.LocalSlot())] = elapsedCentiseconds;
-        }
-        balloonsRemaining[SlotForPlayerId((s32) i, net.LocalSlot())] =
-            (int8_t) std::max(0, (int) gPlayerBalloonCount[i] + 1);
+        balloonsBySlot[i] = -1;
     }
-    net.HostFinishBattle(winnerSlot, mBattleElimOrder, mBattleElimCount, sBattleAliveCentiseconds,
-                         balloonsRemaining);
+    for (s32 pid = 0; pid < NUM_PLAYERS && pid < kMaxPlayers; pid++) {
+        if (!mBattlePart[pid]) {
+            continue;
+        }
+        const uint8_t slot = SlotForPlayerId(pid, net.LocalSlot());
+        balloonsBySlot[slot] = (int8_t) gPlayerBalloonCount[pid];
+        if (!mBattleElimDone[pid]) {
+            sBattleAliveCentiseconds[slot] = elapsedCentiseconds;
+        }
+    }
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        result.elimSlots[slot] = slot < mBattleElimCount ? mBattleElimOrder[slot] : kNoSlot;
+        result.balloonsRemaining[slot] = (int8_t) std::max(0, (int) balloonsBySlot[slot] + 1);
+        result.orderSlots[slot] = kNoSlot;
+    }
+    if (timedOut) {
+        result.orderCount = BattleTimeoutOrder(balloonsBySlot, net.BattleParticipantMask(),
+                                               mBattleElimOrder, mBattleElimCount, result.orderSlots);
+        result.winnerSlot = result.orderCount > 0 ? result.orderSlots[0] : kNoSlot;
+    } else {
+        const s32 winnerPid = gPlayerWinningIndex;
+        if (winnerPid < 0 || winnerPid >= NUM_PLAYERS) {
+            return;
+        }
+        result.winnerSlot = SlotForPlayerId(winnerPid, net.LocalSlot());
+        result.orderCount = BattleResultOrder(result, net.BattleParticipantMask(), result.orderSlots);
+    }
+    net.HostFinishBattle(result);
     mBattleDone = true;
 }
 
@@ -2237,6 +2311,8 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     // run and its karts have been spawned on the grid.
     mFinishSeen = 0;
     mRaceArmed = false;
+    memset(mLapCompletionCs, 0, sizeof(mLapCompletionCs));
+    memset(mLastLapCount, 0, sizeof(mLastLapCount));
     // v25 net Battle: fresh field, fresh battle-end tracking.
     mBattlePartsKnown = false;
     mBattleDone = false;
@@ -3593,11 +3669,8 @@ static void PruneItemsInsidePuppets() {
             // mirrored back. Emit the hit (the victim owner raises its trigger
             // on receipt) and let the owner's snapshot mirror the tumble back.
             // Star and Boo stay immune exactly like the vanilla collision path.
-            if (gModeSelection == BATTLE) {
-                if (!(pl->effects & (STAR_EFFECT | BOO_EFFECT))) {
-                    NetReportBattleHit(OwnerPid(actor), (s32) pid, (s32) NetItemForActor(actor->type));
-                }
-            } else if (!(pl->effects & STAR_EFFECT)) {
+            NetReportBattleHit(OwnerPid(actor), (s32) pid, (s32) NetItemForActor(actor->type));
+            if (gModeSelection != BATTLE && !(pl->effects & STAR_EFFECT)) {
                 if (actor->type == ACTOR_GREEN_SHELL) {
                     if (!(pl->effects & 0x400)) {
                         func_8008C528(pl, (s8) pid); // low tumble / spinout
@@ -4225,12 +4298,22 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
         const EventPayload& ev = item.ev;
         const int8_t pid = PlayerIdForSlot(ev.slot, net.LocalSlot());
         if (ev.type == (uint8_t) ItemEvent::BattleHit) {
-            // v26 Battle hit feed. The relayed echo of our own emit carries our
-            // localSlot in `extra`; skip it so one hit counts/shows once. The
-            // relay already fixed attacker/victim slots, players included.
+            // v26 hit feed. The relayed echo of our own emit carries our localSlot
+            // in `extra`; skip it so one hit counts/shows once. The relay already
+            // fixed attacker/victim slots, players included.
             if (ev.extra == (int32_t) net.LocalSlot()) {
                 continue;
             }
+            if (!HitPairOpen(ev.itemId, ev.slot, ev.targetSlot)) {
+                continue; // duplicate detection of the same contact
+            }
+            HitPairMark(ev.itemId, ev.slot, ev.targetSlot);
+            const int8_t victimPid = PlayerIdForSlot(ev.targetSlot, net.LocalSlot());
+            if (victimPid >= 0 && victimPid < NUM_PLAYERS && NetLocalDrivesPlayer(victimPid) &&
+                (gPlayers[victimPid].effects & (STAR_EFFECT | BOO_EFFECT))) {
+                continue;
+            }
+            ApplyBattleHit(net, ev.slot, ev.targetSlot, ev.itemId);
             if (net.IsBattleMode()) {
                 // Bugfix round 2: the ATTACKER's machine may have detected the
                 // combat contact on its puppet replica first (PruneItemsInsidePuppets)
@@ -4239,19 +4322,7 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
                 // own detection with the shared per-cause window and raise the
                 // vanilla trigger on OUR local victim kart on receipt so it
                 // tumbles and pops a balloon.
-                if (!HitPairOpen(ev.itemId, ev.slot, ev.targetSlot)) {
-                    continue; // duplicate detection of the same contact
-                }
-                HitPairMark(ev.itemId, ev.slot, ev.targetSlot);
                 const s32 hitTrigger = BattleHitTrigger(ev.itemId);
-                const int8_t victimPid = PlayerIdForSlot(ev.targetSlot, net.LocalSlot());
-                // Bugfix round 4: the emitter's stale puppet view may have
-                // missed a Star/Boo that just started on OUR real victim -
-                // immune means no balloon loss, so drop the hit here too.
-                if (victimPid >= 0 && victimPid < NUM_PLAYERS && NetLocalDrivesPlayer(victimPid) &&
-                    (gPlayers[victimPid].effects & (STAR_EFFECT | BOO_EFFECT))) {
-                    continue;
-                }
                 if (hitTrigger != 0 && victimPid >= 0 && victimPid < NUM_PLAYERS &&
                     NetLocalDrivesPlayer(victimPid) && !(gPlayers[victimPid].triggers & hitTrigger)) {
                     gPlayers[victimPid].triggers |= hitTrigger;
@@ -4262,7 +4333,6 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
                         NetBattleLog(line);
                     }
                 }
-                ApplyBattleHit(net, ev.slot, ev.targetSlot, ev.itemId);
             }
             continue;
         }

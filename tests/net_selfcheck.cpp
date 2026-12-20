@@ -701,6 +701,7 @@ static void TestGrandPrixRoundTrips() {
     }
     g.cpuCount = 5;
     g.closeSeconds = 90;
+    g.battleSeconds = 240;
     auto gb = Pack(PacketType::GpStart, g);
     FrameHeader fh;
     assert(ParseHeader(gb.data(), gb.size(), fh));
@@ -709,7 +710,7 @@ static void TestGrandPrixRoundTrips() {
     assert(UnpackPayload(gb.data() + kHeaderSize, fh.len, g2));
     assert(g2.numTracks == 3 && g2.trackHashes[2] == 0x33333333 && g2.cpuCount == 5);
     assert(g2.points[0] == 9 && g2.points[3] == 1 && g2.points[7] == 0);
-    assert(g2.closeSeconds == 90);
+    assert(g2.closeSeconds == 90 && g2.battleSeconds == 240);
     // Catch-up snapshot fields: a mid-session joiner learns where the GP stands.
     g.raceIndex = 2;
     g.pointsByChar[0] = 15;
@@ -741,14 +742,30 @@ static void TestGrandPrixRoundTrips() {
     assert(fin2.character == 1 && fin2.timeCs == 12345);
 
     ResultPayload rp{};
+    rp.gpRaceIndex = 2;
+    rp.alreadyAwarded = 1;
+    rp.hasBattleStats = 1;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         rp.charOrder[i] = (uint8_t) (i < 4 ? i : kNoSlot);
     }
+    rp.hitsByChar[0] = 7;
+    rp.balloonsByChar[0] = -1;
+    rp.aliveCentisecondsByChar[0] = 54321;
+    rp.totalTimeCs[0] = 12345;
+    rp.lapTimeCs[0][0] = 1000;
+    rp.lapTimeCs[0][1] = 2000;
+    rp.lapTimeCs[0][2] = 3000;
     auto rb = Pack(PacketType::Result, rp);
     assert(ParseHeader(rb.data(), rb.size(), fh) && fh.type == PacketType::Result);
     ResultPayload rp2{};
     assert(UnpackPayload(rb.data() + kHeaderSize, fh.len, rp2));
     assert(rp2.charOrder[0] == 0 && rp2.charOrder[3] == 3 && rp2.charOrder[4] == kNoSlot);
+    assert(rp2.gpRaceIndex == 2);
+    assert(rp2.alreadyAwarded == 1 && rp2.hasBattleStats == 1);
+    assert(rp2.hitsByChar[0] == 7 && rp2.balloonsByChar[0] == -1);
+    assert(rp2.aliveCentisecondsByChar[0] == 54321 && rp2.totalTimeCs[0] == 12345);
+    assert(rp2.lapTimeCs[0][0] == 1000 && rp2.lapTimeCs[0][1] == 2000 && rp2.lapTimeCs[0][2] == 3000);
+    assert(kProtocolVersion >= 33);
 
     GpOverPayload ov{};
     for (uint8_t i = 0; i < kNumCharacters; i++) {
@@ -1176,8 +1193,14 @@ static void TestBattleProtocol() {
     assert(s32.balloons == 2);
     assert(s32.balloonStatus == 0 && s32.battleAlpha == 0);
 
-    // 2. BattleOverPayload: winner slot, elimination count and elimination order.
+    // 2. BattleOverPayload: entry identity, final order and elimination order.
     BattleOverPayload bo{};
+    bo.gpRaceIndex = 2;
+    bo.orderCount = 4;
+    bo.orderSlots[0] = 5;
+    bo.orderSlots[1] = 0;
+    bo.orderSlots[2] = 4;
+    bo.orderSlots[3] = 1;
     bo.winnerSlot = 5;
     bo.elimCount = 3;
     bo.elimSlots[0] = 1;
@@ -1194,7 +1217,8 @@ static void TestBattleProtocol() {
     assert(fh3.type == PacketType::BattleOver);
     BattleOverPayload bo2{};
     assert(UnpackPayload(bb.data() + kHeaderSize, fh3.len, bo2));
-    assert(bo2.winnerSlot == 5 && bo2.elimCount == 3);
+    assert(bo2.gpRaceIndex == 2 && bo2.winnerSlot == 5 && bo2.elimCount == 3);
+    assert(bo2.orderCount == 4 && bo2.orderSlots[0] == 5 && bo2.orderSlots[3] == 1);
     assert(bo2.elimSlots[0] == 1 && bo2.elimSlots[1] == 4 && bo2.elimSlots[2] == 0);
     assert(bo2.elimSlots[7] == 0); // untouched tail stays zero
     assert(bo2.hitCounts[5] == 7);
@@ -1292,6 +1316,53 @@ static void TestBattleProtocol() {
         const uint8_t allDead = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 2));
         assert(BattleResultOrder(result, allDead, order) == 3);
         assert(order[0] == 0 && order[1] == 2 && order[2] == 1);
+    }
+
+    // v32: mixed GP result order and the independent Battle match timer.
+    {
+        BattleOverPayload explicitOrder{};
+        explicitOrder.winnerSlot = 3;
+        explicitOrder.orderCount = 4;
+        explicitOrder.orderSlots[0] = 3;
+        explicitOrder.orderSlots[1] = 0;
+        explicitOrder.orderSlots[2] = 4;
+        explicitOrder.orderSlots[3] = 1;
+        const uint8_t explicitParticipants = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 3) | (1u << 4));
+        uint8_t explicitOrderOut[kMaxPlayers] = {};
+        assert(BattleResultOrder(explicitOrder, explicitParticipants, explicitOrderOut) == 4);
+        assert(explicitOrderOut[0] == 3 && explicitOrderOut[1] == 0 && explicitOrderOut[2] == 4 &&
+               explicitOrderOut[3] == 1);
+
+        BattleTimerPayload timer{};
+        timer.active = 1;
+        timer.seconds = 300;
+        auto timerBytes = Pack(PacketType::BattleTimer, timer);
+        assert(ParseHeader(timerBytes.data(), timerBytes.size(), fh3));
+        assert(fh3.type == PacketType::BattleTimer);
+        BattleTimerPayload timerRead{};
+        assert(UnpackPayload(timerBytes.data() + kHeaderSize, fh3.len, timerRead));
+        assert(timerRead.active == 1 && timerRead.seconds == 300);
+        assert(kBattleDefaultSeconds == 300);
+
+        int8_t timeoutBalloons[kMaxPlayers] = { 2, 1, -1, 2, 2, -1, 0, 2 };
+        // Slots 0, 1, 3 and 5 are participants. Slots 0 and 3 survive with
+        // two balloons; slot 1 has one. Slot 5 was eliminated after slot 2.
+        const uint8_t timeoutParticipants = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 3) | (1u << 5));
+        const uint8_t eliminations[kMaxPlayers] = { 2, 5, kNoSlot, kNoSlot, kNoSlot, kNoSlot, kNoSlot, kNoSlot };
+        uint8_t timeoutOrder[kMaxPlayers] = {};
+        assert(BattleTimeoutOrder(timeoutBalloons, timeoutParticipants, eliminations, 2, timeoutOrder) == 4);
+        assert(timeoutOrder[0] == 0 && timeoutOrder[1] == 3 && timeoutOrder[2] == 1 && timeoutOrder[3] == 5);
+        assert(kProtocolVersion >= 32);
+        assert((uint8_t) PacketType::BattleOver == 20);
+        assert((uint8_t) PacketType::BattleGhost == 21);
+        assert((uint8_t) PacketType::BattleTimer == 22);
+
+        assert(GameModeForTrack(Fnv1a("mk:mario_raceway")) == GameMode::GrandPrix);
+        assert(GameModeForTrack(Fnv1a("mk:block_fort")) == GameMode::Battle);
+        assert(GameModeForTrack(Fnv1a("mk:skyscraper")) == GameMode::Battle);
+        assert(GameModeForTrack(Fnv1a("mk:double_deck")) == GameMode::Battle);
+        assert(GameModeForTrack(Fnv1a("mk:big_donut")) == GameMode::Battle);
+        assert(GameModeForTrack(0) == GameMode::GrandPrix);
     }
 
     // 6. Wire version gate: v25 is at least 25 and the new packet ids do not
