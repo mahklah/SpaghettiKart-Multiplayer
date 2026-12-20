@@ -715,6 +715,25 @@ void race_logic_loop(void) {
     gMatrixObjectCount = 0;
     gMatrixEffectCount = 0;
 
+    // Bug 36: an ended net Battle remains visible but frozen. Do not run the
+    // native pause menu or process another gameplay tick; the host can restart
+    // from the multiplayer menu, and the next Start rebuilds the scene.
+    if (NetBattleResultHold()) {
+        if (gIsGamePaused == 0) {
+            func_80290B14();
+        }
+        func_8005A070();
+        CM_TickEditor();
+        profiler_log_thread5_time(LEVEL_SCRIPT_EXECUTE);
+        sNumVBlanks = 0;
+        gNumScreens = 0;
+        init_rdp();
+        if (D_800DC5B0 != 0) {
+            select_framebuffer();
+        }
+        return;
+    }
+
     if (gIsGamePaused != 0) {
         func_80290B14();
     }

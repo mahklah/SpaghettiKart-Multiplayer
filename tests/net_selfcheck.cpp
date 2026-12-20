@@ -1137,6 +1137,34 @@ static void TestBattleProtocol() {
     assert(s2.balloons == -1);
     assert(s2.balloonStatus == 0x1A);
     assert(s2.battleAlpha == 96);
+
+    // Bug 18 transition countdown: 18 frames, decrement to zero only after the
+    // final frame, and never underflow an inactive transition.
+    assert(kBattleGhostTransitionFrames == 18);
+    assert(kBattleGhostHitReactionFrames == 18);
+    assert(kProtocolVersion >= 29);
+    assert(kBattleGhostHitReactionFrames + kBattleGhostTransitionFrames == 36);
+    assert(BattleGhostTransitionNext(18) == 17);
+    assert(BattleGhostTransitionNext(1) == 0);
+    assert(BattleGhostTransitionNext(0) == 0);
+    assert(BattleGhostTransitionComplete(1));
+    assert(!BattleGhostTransitionComplete(0));
+    assert(!BattleGhostTransitionComplete(2));
+
+    // v28: a harmless post-detonation ghost has its own wire bit, distinct from
+    // the active ghost-bomb bit. Both machines must agree on that distinction.
+    StatePayload ghostState{};
+    ghostState.flags2 = 0x80;
+    ghostState.battleEffect = kBattleEffectVerticalTumble;
+    auto ghostStateBytes = Pack(PacketType::State, ghostState);
+    assert(ParseHeader(ghostStateBytes.data(), ghostStateBytes.size(), fh));
+    StatePayload ghostStateRead{};
+    assert(UnpackPayload(ghostStateBytes.data() + kHeaderSize, fh.len, ghostStateRead));
+    assert((ghostStateRead.flags2 & 0x80u) != 0);
+    assert((ghostStateRead.flags2 & 4u) == 0);
+    assert(ghostStateRead.battleEffect == kBattleEffectVerticalTumble);
+    assert(kProtocolVersion >= 28);
+
     // A zero-filled old-style StatePayload must round-trip zeros too, so an
     // unrelated Versus packet cannot fabricate a phantom balloon count.
     StatePayload s3{};
@@ -1155,6 +1183,11 @@ static void TestBattleProtocol() {
     bo.elimSlots[0] = 1;
     bo.elimSlots[1] = 4;
     bo.elimSlots[2] = 0;
+    bo.hitCounts[5] = 7;
+    bo.balloonsRemaining[1] = 2;
+    bo.balloonsRemaining[5] = 0;
+    bo.aliveCentiseconds[1] = 12345;
+    bo.aliveCentiseconds[5] = 54321;
     auto bb = Pack(PacketType::BattleOver, bo);
     FrameHeader fh3{};
     assert(ParseHeader(bb.data(), bb.size(), fh3));
@@ -1164,6 +1197,12 @@ static void TestBattleProtocol() {
     assert(bo2.winnerSlot == 5 && bo2.elimCount == 3);
     assert(bo2.elimSlots[0] == 1 && bo2.elimSlots[1] == 4 && bo2.elimSlots[2] == 0);
     assert(bo2.elimSlots[7] == 0); // untouched tail stays zero
+    assert(bo2.hitCounts[5] == 7);
+    assert(bo2.balloonsRemaining[1] == 2);
+    assert(bo2.balloonsRemaining[5] == 0);
+    assert(bo2.aliveCentiseconds[1] == 12345);
+    assert(bo2.aliveCentiseconds[5] == 54321);
+    assert(kProtocolVersion >= 31);
 
     // 3. BattleGhostPayload: single slot byte remaps the ghost that just reset.
     BattleGhostPayload bg{};
@@ -1210,6 +1249,50 @@ static void TestBattleProtocol() {
     // present=false karts must not count as alive or dead; only kart 6 exists.
     bool onlySix[kMaxPlayers] = { false, false, false, false, false, false, true, false };
     assert(BattleWinner(none, onlySix) == 6);
+
+    // Bug 31: CPU-only remainder ends with the first living CPU; a living human
+    // keeps the match running, and an empty field is left to the vanilla path.
+    bool cpuParticipant[kMaxPlayers] = {};
+    int8_t cpuBalloons[kMaxPlayers] = { -1, 2, 1, -1, -1, -1, -1, -1 };
+    bool cpuPresent[kMaxPlayers] = { true, true, true, true, true, true, true, true };
+    cpuParticipant[0] = true; // eliminated human does not count as alive
+    assert(BattleCpuOnlyWinner(cpuBalloons, cpuPresent, cpuParticipant) == 1);
+    cpuParticipant[1] = true; // living human participant
+    assert(BattleCpuOnlyWinner(cpuBalloons, cpuPresent, cpuParticipant) == -1);
+    cpuParticipant[1] = false;
+    assert(BattleCpuOnlyWinner(none, cpuPresent, cpuParticipant) == -1);
+    assert(BattleCpuOnlyWinner(none, onlySix, cpuParticipant) == -1);
+
+    // Result-screen order: winner first, then last eliminated to first. The
+    // participant mask also retains rows missing from a truncated payload.
+    {
+        BattleOverPayload result{};
+        result.winnerSlot = 3;
+        result.elimCount = 3;
+        result.elimSlots[0] = 1;
+        result.elimSlots[1] = 4;
+        result.elimSlots[2] = 0;
+        const uint8_t participants = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 3) | (1u << 4));
+        uint8_t order[kMaxPlayers] = {};
+        assert(BattleResultOrder(result, participants, order) == 4);
+        assert(order[0] == 3 && order[1] == 0 && order[2] == 4 && order[3] == 1);
+
+        result.elimCount = 2;
+        result.elimSlots[0] = 0;
+        result.elimSlots[1] = 1;
+        const uint8_t withMissing = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4));
+        assert(BattleResultOrder(result, withMissing, order) == 5);
+        assert(order[0] == 3 && order[1] == 2 && order[2] == 4 && order[3] == 1 && order[4] == 0);
+
+        result.winnerSlot = 0;
+        result.elimCount = 3;
+        result.elimSlots[0] = 0;
+        result.elimSlots[1] = 1;
+        result.elimSlots[2] = 2;
+        const uint8_t allDead = (uint8_t) ((1u << 0) | (1u << 1) | (1u << 2));
+        assert(BattleResultOrder(result, allDead, order) == 3);
+        assert(order[0] == 0 && order[1] == 2 && order[2] == 1);
+    }
 
     // 6. Wire version gate: v25 is at least 25 and the new packet ids do not
     //    collide with existing reserved ids.

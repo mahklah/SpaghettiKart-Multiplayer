@@ -294,10 +294,30 @@ bugs. Max 3 attempts per bug, then stop and ask the owner.
 
 ## Request R1: activate the original N64 Battle score screen (portraits + happy/sad ranks)
 
-- Status: blocked / ABORTED on owner order 2026-12-19 23:11 (no code change made)
+- Status: implemented, build green; manual LAN verification pending (2026-12-19)
+- Owner decision: adapt the original portrait and happy/sad visuals into an eight-player, elimination-ranked net results screen using the existing result payload; leave offline behavior unchanged.
 - Asked: "how could we activate this? i'm sure it is in the code." - the original N64 ingame Battle score screen: all players listed by rank (died first .. survivor), first place happy, others sad, each with the kart portrait.
-- Found so far: vanilla Battle finish is `func_8028E438` (race_logic.c) -> `func_80092604()` adds `MENU_ITEM_TYPE_0B0` ("BATTLE RANKING", menu_items.c `func_800A638C` / `func_800ACC50`), which adds per-player portrait items `MENU_ITEM_TYPE_0B1+i` and reads `gBattleResultCursorSelection`. In netplay my Bug 15 fix suppressed it (`NetplaySessionActive()`), so it must be re-enabled/adapted for the net result stage.
-- Next: inspect the 0B0/0B1+ item code paths + gPlayerCount/gBattleResultCursorSelection to see what blocks it in net Battle.
+- Findings:
+  - Vanilla Battle finish is `func_8028E438` (`src/racing/race_logic.c`) -> `func_80092604()` adds `MENU_ITEM_TYPE_0B0` ("BATTLE RANKING"). The netplay suppression is the explicit `!NetplaySessionActive()` guard at `race_logic.c:247`.
+  - `func_800ACC50` (`src/menu_items.c:11653`) adds portrait items `MENU_ITEM_TYPE_0B1+i` from `gPlayerCount`; portrait loading/rendering uses `gCharacterSelections[type - MENU_ITEM_TYPE_0B1]`. In Battle, every portrait except `gPlayerWinningIndex` selects the defeat/sad animation; the winner selects the happy/celebrating animation.
+  - The stock screen is four-player-only: `func_800A638C` has layout branches only for `gPlayerCount` 2, 3, and 4; the portrait enum has `0B1` through `0B4`; `gCharacterSelections` is declared with four entries in `src/menus.c`. Netplay pins `gPlayerCount = gPlayerCountSelection1 = 1` but uses an eight-row field, so simply removing the suppression is not sufficient and would not show the full field.
+  - The stock Battle results renderer prints `gWinLoseText` plus the persistent win counters in `gNmiUnknown4`/`gNmiUnknown5`/`gNmiUnknown6`; it does not consume `BattleOverPayload.elimSlots`. Thus the original screen alone does not implement the requested died-first-to-survivor ordering.
+  - `func_8028E438` indexes `gScreenContexts[gPlayerWinningIndex]`, but that array has only four entries (`src/code_800029B0.c`). Re-enabling the winner zoom unchanged is unsafe for net rows 4..7.
+  - The original eight character portrait textures and happy/sad animation assets are present, so their visuals can be reused even though the stock layout and result data cannot simply be enabled for the net field.
+- Design: keep the stock 2..4-player menu path unchanged offline. Replace the current net result text board with an eight-row net-specific presentation that uses the existing `BattleOverPayload` winner/elimination order, original portrait textures, and original happy/sad character animations where the port's rendering APIs permit.
+- Implementation:
+  - `src/port/ui/NetOverlay.cpp`: the net-only portrait board uses `BattleResultOrder` for winner-first, survival-order rows, preserves captured character IDs and human names, and loads the original celebrate/defeat RGBA16 textures through `Fast3dGui`. The winner uses the settled happy frame; eliminated karts use the sad frame. The board appears after the existing timed winner banner and remains in the lobby until dismissed or the next Battle starts.
+  - `src/engine/network/NetProtocol.h`: added pure `BattleResultOrder` with winner/eliminated deduplication and participant fallback; no wire-format or protocol-version change.
+  - `src/engine/network/NetPuppet.cpp`: captures each participant's character ID while the race scene is alive so portraits survive scene teardown.
+  - `src/engine/network/NetSession.h/.cpp`: stores and resets the captured character IDs and exposes the existing result timestamp; no network payload change.
+  - `tests/net_selfcheck.cpp`: pins normal, truncated-payload, and all-eliminated ordering through `BattleResultOrder`.
+  - `build_check.bat`: `BUILD+SELFCHECK OK`, `battle protocol ok`, `ALL NET SELF-CHECKS PASSED`.
+- Tasks:
+  - [x] R1.1 Inspect and reuse the original portrait/animation rendering path; record any port-specific constraints.
+  - [x] R1.2 Implement the net-only eight-row results presentation and slot/character mapping.
+  - [x] R1.3 Run `build_check.bat`, inspect the result, and update verification status.
+- Next: Manual two-rig Battle verification: winner happy portrait, all eliminated portraits sad, survival ordering, human names and CPU filler characters, no duplicate/empty rows, board after winner banner and in lobby, dismissal and next-Battle reset. Offline Battle remains unchanged and was not manually tested in this pass.
+- Changed files: `src/port/ui/NetOverlay.cpp`, `src/engine/network/NetProtocol.h`, `src/engine/network/NetPuppet.cpp`, `src/engine/network/NetSession.cpp`, `src/engine/network/NetSession.h`, `tests/net_selfcheck.cpp`, `plans/bugfix-net-battle.md`. No commit.
 
 ## Execution order (round 6) - ABORTED by owner 2026-12-19 23:11
 
@@ -310,3 +330,208 @@ bugs. Max 3 attempts per bug, then stop and ask the owner.
 - Root cause found for Bug 16 without code search: test `mask=03 cpus=1`, winnerSlot=2 = unclaimed CPU filler row -> banner fallback to character name ("Mario WINS"). Human winners already print `net.Slot(slot).name`.
 - R1 known so far: vanilla Battle results screen = `func_80092604()` -> `MENU_ITEM_TYPE_0B0` "BATTLE RANKING" + `0B1+i` portraits (`menu_items.c`), which was suppressed in net Battle by the Bug 15 fix (`race_logic.c` `if (!NetplaySessionActive())`). Re-enabling that path (or drawing an equivalent overlay board using `gBattleResultCursorSelection` order) is the route.
 - Next step: owner decision on Bug 16 wording for CPU-filler winners and whether to re-enable the vanilla 0B0 ranking screen in netplay.
+
+## Bugs (verbatim, owner order 2026-12-19, round 7)
+
+1. "if you detonate as ghost, you may still roam around as an actual ghost. you can no longer explode other karts, you are and actual ghost. (still marked as dead though)"
+
+## Bug 17: post-detonation ghost roaming and markings
+
+- Status: implemented, build green, manual verification pending (not confirmed fixed)
+- Owner scope decision: keep the behavior netplay-only; revert the offline detonation path and implement a netplay-specific conversion instead.
+- Expected: after a ghost detonates, the player may still roam as an actual ghost; the detonated ghost can no longer explode other karts, and the player remains marked dead.
+- Actual: the existing detonation/reset path removes the kart from the field and stops its snapshot stream (see the earlier ghost-bomb lifecycle findings), so the requested roaming post-detonation ghost is not available.
+- Minimal code area: ghost detonation/reset, subsequent movement and rendering, and the dead/ghost status marking.
+- Cause: `func_8008FC1C` (`src/effects.c:1523`) overwrites `player->type` with `PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU`, clearing `PLAYER_EXISTS`, `PLAYER_UNKNOWN_0x40`, and the existing ownership/presence state. `try_rendering_player` and the local state provider both require `PLAYER_EXISTS`, so the kart disappears and its snapshots stop. The peer mirror in `NetPuppet::DrainBattleGhost` repeats the same destructive overwrite.
+- Attempts:
+  1. Changed detonation to preserve `PLAYER_EXISTS` and set `PLAYER_INVISIBLE_OR_BOMB`, and mirrored it using `flags2` bit 2. Review found bit 2 already means an active ghost bomb; this would make peers treat a harmless roaming ghost as a harmful bomb. The HUD status edit was not applied. No build run yet.
+  2. Added v28 `flags2` bit 7 for a harmless roaming ghost, preserved `PLAYER_EXISTS`, restored alpha, and mirrored active-bomb versus roaming-ghost state separately. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`). Review found that the old start gate remained and that the translucent/bomb flag also suppresses kart contact. The contact exclusion is consistent with the existing ghost-render state: the detonated ghost is no longer a bomb and cannot detonate other karts; no new contact behavior was added in this attempt.
+  3. Cleared `PLAYER_START_SEQUENCE` alongside the active-bomb flag on both owner and peer detonation paths, while preserving `PLAYER_EXISTS` and the other ownership bits. `build_check.bat` was green, but review found this also changed offline Battle behavior.
+  4. Owner selected netplay-only behavior. Restored the original offline branch in `func_8008FC1C`; the roaming-ghost conversion now runs only when `NetplaySessionActive()` is true. Peer mirroring and v28 `flags2` bit 7 remain netplay-only. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: netplay-only conversion is implemented; offline detonation remains unchanged. Behavior is not confirmed fixed until a two-rig test verifies roaming, no further detonations, snapshots, and the DEAD marking.
+
+### Execution order (round 7)
+
+1. Bug 17 only: inspect the minimal detonation/movement path, fix it, run `build_check.bat`, update this plan with cause/attempt/fix/status, then report.
+
+---
+
+## Bugs (verbatim, owner order 2026-12-19, round 8)
+
+1. "there should be some transition time, first a bomb, big explosion, smoke, then turn into ghost kart."
+2. "they can no longer pick up items or shoot item"
+3. "they no longer drive over bananas or other obstacles. treat them as ghost like if they have the ghost item (except they are slightly visble to other players, less than now)"
+
+## Bug 18: delayed bomb-to-ghost transition
+
+- Status: implemented, build green, visual verification pending
+- Expected: after detonation, show the bomb, a big explosion and smoke for a transition period before becoming the roaming ghost kart.
+- Actual: the netplay-only conversion changed directly to the translucent ghost kart without the requested transition.
+- Cause: `func_8008FC1C` immediately cleared the active bomb/effect state and announced the reset, leaving no bomb/explosion phase or transition timer.
+- Attempts:
+  1. Added only the explosion graphic and a timer value; review confirmed this did not delay the conversion. No build run.
+  2. Added a shared 18-frame owner/peer transition and reset seams. Fixed a missing session declaration and incorrect `PlayerIdForSlot` arguments in the completion helper.
+  3. Kept the bomb visible during the transition, added the existing explosion graphic and smoke particle, and added a transition-active contact guard. Added the missing `func_80056A40` declaration.
+- Fix: netplay-only 18-frame bomb/explosion/smoke transition on owner and peers. Offline detonation remains unchanged. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`). Visual confirmation is still required.
+
+## Bug 19: detonated ghosts can still use items
+
+- Status: implemented, build green, verification pending
+- Expected: after detonation, the ghost kart can no longer pick up items or shoot items.
+- Cause: the roaming-ghost conversion cleared the active bomb/cinematic bits used by `prevent_item_use`, and the item-box branches had no detonated-ghost check.
+- Attempts:
+  1. Added netplay-only eliminated/translucent ghost checks to `prevent_item_use` and item-box collision handling.
+  2. Final shared-path review covered direct `player_use_item` callers and the separate puppet item-box branch; added guards at those consumption boundaries.
+- Fix: netplay-only item-use and pickup restrictions are implemented. `build_check.bat` is green. Manual verification is still required.
+
+## Bug 20: detonated ghosts collide with bananas and obstacles
+
+- Status: implemented, build green, verification pending
+- Expected: after detonation, ghosts do not drive over bananas or other obstacles, behaving like a ghost item while remaining slightly visible to other players (less visible than now).
+- Cause: detonated ghosts still entered ordinary item/obstacle collision branches, and their remote render alpha was not reduced.
+- Attempts:
+  1. Added a netplay-only detonated-ghost check to actor collision handling and reduced remote alpha in the ghost renderer and peer mirror. Replaced a C++ header in the C renderer with the existing C netplay bridge; `build_check.bat` is green.
+  2. Final shared-path review moved the guard before `CM_ActorCollision`, covered the separate puppet item-box branch, and guarded direct item-use callers.
+- Fix: netplay-only ghost collision, item-use/pickup restrictions, and reduced remote visibility are implemented. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`). Manual verification is still required.
+
+### Next step
+
+Manual two-rig Battle verification for the transition, item restrictions, intangible obstacles, and reduced remote visibility. No commit has been created.
+
+---
+
+## Bugs (verbatim, owner order 2026-12-20, round 9)
+
+1. "if a bomb ghost hits a target, there needs to be a stumbling effect. both should launch into the her, and after that the transition to ghost starts."
+2. "also the ghost of a player should be even less visible, and their name tag above them should be transparent aswell (maybe even show a dead or ghost icon)"
+
+## Bug 21: bomb-ghost hit reaction and delayed transition
+
+- Status: implemented, build green, visual verification pending
+- Complaint: round 9 item 1, verbatim above. "launch into the her" is interpreted as "launch into the air".
+- Expected: a bomb ghost hitting a target produces a stumbling/tumble reaction, both karts launch into the air, and only afterward does the bomb-to-ghost transition begin.
+- Actual: the target receives `VERTICAL_TUMBLE_TRIGGER`, but the bomb owner calls `func_8008FC1C` immediately and does not give the bomb its own tumble. The transition therefore starts before the requested mutual launch reaction.
+- Minimal code area: ghost-bomb contact in `func_802903D8`, the existing vertical-tumble trigger, and the shared transition countdown in `NetPuppet`.
+- Cause: `race_logic.c` sets the target's tumble trigger but only detonates the bomb; `NetPuppet::BeginBattleGhostTransition` starts the explosion/smoke immediately. No mutual bomb launch or hit-reaction delay exists.
+- Attempts:
+  1. Set the bomb owner's own `VERTICAL_TUMBLE_TRIGGER` alongside the existing target trigger in both operand orders, and added an 18-frame hit-reaction delay before the existing 18-frame explosion/smoke phase. `build_check.bat` was green, but review found that the snapshot did not mirror the vertical-tumble/explosion-crash effect and puppet-side triggers could be cleared immediately.
+  2. Added protocol v29 `StatePayload.battleEffect`, mirrored `UNKNOWN_EFFECT_0x1000000` to peers, included it in the puppet tumble-state mask, and removed the puppet-side trigger injection. The owner still queues the mutual trigger; peers now receive the launch effect through snapshots. The 18-frame hit-reaction delay remains before explosion/smoke. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: mutual tumble/launch is implemented for owner and peers, followed by the existing explosion/smoke-to-ghost transition. Build and protocol self-checks pass. Visual two-rig confirmation is still required.
+
+## Bug 22: ghost visibility
+
+- Status: implemented, build green, visual verification pending
+- Complaint: round 9 item 2, first clause, verbatim above.
+- Expected: a detonated player ghost is even less visible than the current reduced-alpha ghost.
+- Actual: the current reduced-alpha ghost remains too visible on other players' screens.
+- Minimal code area: ghost rendering alpha and the network puppet mirror in `src/render_player.c` and `src/engine/network/NetPuppet.cpp`.
+- Cause: both the ghost renderer and puppet alpha mirror used `ALPHA_BOO_EFFECT` (0x60), which was too bright for the requested further reduction.
+- Attempts:
+  1. Lowered only the detonated netplay ghost's remote alpha to 0x30 in the ghost renderer and puppet mirror. Active bombs, ordinary karts, and the owner's local kart are unchanged. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: reduced remote ghost visibility is implemented. Visual confirmation on another player's screen is still required.
+
+## Bug 23: name-tag transparency and status icon
+
+- Status: implemented, build green, visual verification pending
+- Complaint: round 9 item 2, second clause, verbatim above.
+- Expected: the name tag above a ghost is transparent, optionally with a dead/ghost icon.
+- Actual: overhead name tags remain opaque and have no dead/ghost status presentation.
+- Minimal code area: overhead name-tag rendering and existing dead/ghost status presentation in the text/name-tag and overlay code.
+- Cause: `AText::FollowPlayer` tracks position but does not change name-tag alpha/status for detonated ghosts. The existing vertex colors already support transparency, and the Battle HUD already defines `DEAD` for the detonated state.
+- Attempts:
+  1. Added a netplay-only detonated-ghost branch to `AText::FollowPlayer`: transparent vertex alpha and a `[DEAD]` text suffix using the existing `AText` renderer. This is a text status label, not a new icon system. The first build failed on the missing `gPlayerBalloonCount` declaration; added the existing extern declaration and reran the build. Review found that repeated `FollowPlayer` calls could append the suffix more than once and that brackets may not be supported by the text glyphs.
+  2. Changed the suffix to glyph-supported ` DEAD` and made it idempotent: it is appended only when absent and within the existing 20-character budget. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: detonated ghost name tags are transparent and have an idempotent `DEAD` text status suffix. Build and protocol self-checks pass. Visual confirmation on another player's screen is still required.
+
+### Execution order (round 9)
+
+1. Bug 21 only: trace the existing ghost-hit tumble/launch and transition path, implement the smallest compatible sequence, run `build_check.bat`, update this plan, then move to Bug 22.
+2. Bug 22 only: reduce the detonated ghost's visibility further, run `build_check.bat`, update this plan, then move to Bug 23.
+3. Bug 23 only: make the ghost name tag transparent and add a dead/ghost status icon if the existing presentation supports it, run `build_check.bat`, update this plan, then report.
+
+---
+
+## Bugs (verbatim, owner order 2026-12-20, round 10)
+
+1. "the player first turns into "BOMB" and that should be represented in the ranking box, now it is "GHOST" which is wrong."
+2. "if a player turns into a bomb - say in the hit feed that "playerx killed playery with green shell""
+3. "while you're at it, the playername above the bomb should oscilate from yellow to red "
+4. "the player name above the ghost should be very transparent"
+
+## Bug 24: ranking box labels the active bomb as GHOST
+
+- Status: implemented, build green, visual verification pending
+- Cause: `DrawBattleLiveBox` assigned every eliminated kart to `kBattleGhost`, and the badge only printed `GHOST`/`DEAD`. There was no distinct active-bomb state.
+- Attempts:
+  1. Added `kBattleBomb` between alive and detonated ghost statuses. Active `PLAYER_UNKNOWN_0x40` now labels `BOMB`, detonated ghosts remain `GHOST`/`DEAD`, and badge sizing includes `BOMB`. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: active bombs are distinct in the ranking box. Manual visual confirmation is still required.
+
+## Bug 25: hit feed does not announce the kill when the bomb forms
+
+- Status: implemented, build green, visual verification pending
+- Cause: `ApplyBattleHit` always announced `hit`, even for the hit that removed the victim’s last balloon and caused the bomb formation.
+- Attempts:
+  1. Changed the shared feed wording to use `killed` when the victim’s balloon count is `<= 0`, while earlier hits still use `hit`. The existing attacker, victim names, and cause word are preserved. The first build failed because `PlayerIdForSlot` is declared later in the file; replaced it with the class’s existing `SlotToPlayerId` helper. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: the final-balloon hit now announces `killed` with the existing player names and cause. Manual visual confirmation is still required.
+
+## Bug 26: bomb name tag does not oscillate yellow to red
+
+- Status: implemented, build green, visual verification pending
+- Cause: `AText::FollowPlayer` only changed detonated-ghost transparency; active-bomb name tags kept their normal color and did not oscillate.
+- Attempts:
+  1. Added a netplay-only active-bomb branch using the existing vertex colors and `gGlobalTimer`. Review found the first formula produced red-to-black rather than yellow-to-red and did not reliably update generated glyph vertices.
+  2. Corrected the pulse to `r=255`, `g=255*(1-pulse)`, `b=0`, disabled the unrelated color animation, and call `SetupVtx` to apply the updated colors/alphas without regenerating textures. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: the active-bomb name tag now pulses from yellow to red. Manual visual confirmation is still required.
+- Complaint: round 10 item 3, verbatim above.
+- Expected: the name above a bomb oscillates between yellow and red.
+- Actual: the requested bomb name-tag color oscillation is not implemented.
+- Minimal code area: overhead name-tag color updates in `src/engine/actors/Text.cpp` and `src/engine/network/NetPuppet.cpp`.
+- Attempts: none yet.
+- Fix: pending.
+
+## Bug 27: ghost name tag is not very transparent
+
+- Status: implemented, build green, visual verification pending
+- Expected: the name above a detonated ghost is very transparent.
+- Actual: the previous alpha of `0x50` was still too visible for the requested very-transparent appearance.
+- Minimal code area: detonated-ghost name-tag alpha in `AText::FollowPlayer` (`src/engine/actors/Text.cpp`).
+- Attempts:
+  1. Lowered the detonated-ghost name-tag alpha from `0x50` to `0x20` and kept the idempotent `DEAD` suffix and existing vertex-color update. The active-bomb yellow-to-red pulse is unchanged. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: the detonated-ghost name tag is now very transparent. Manual visual confirmation is still required.
+
+### Execution order (round 10)
+
+1. Bug 24 only: correct the active-bomb ranking label, run `build_check.bat`, update this plan, then move to Bug 25.
+2. Bug 25 only: add the requested kill/death hit-feed message, run `build_check.bat`, update this plan, then move to Bug 26.
+3. Bug 26 only: implement the yellow-to-red bomb name-tag oscillation, run `build_check.bat`, update this plan, then move to Bug 27.
+4. Bug 27 only: make the ghost name tag very transparent, run `build_check.bat`, update this plan, then report.
+
+---
+
+## Bugs (verbatim, owner order 2026-12-20, round 11)
+
+1. "what if the player nametags have their respective colors just like in the ranking  board, like LUIGI is GREEN and MARIO is RED."
+2. "the \"DEAD\" players should be black in name color"
+
+## Bug 28: name tags should use character colors
+
+- Status: implemented, build green, visual verification pending
+- Cause: overhead name tags did not use the ranking board's character identity palette.
+- Attempts:
+  1. Reused `SK::Net::kCharacterColors` in `AText::FollowPlayer` for valid netplay character IDs and called `SetupVtx` to apply RGB changes to existing glyphs. Bomb pulse and ghost transparency remain separate overrides. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: overhead names now use the ranking board’s character colors. Manual visual confirmation is still required.
+
+## Bug 29: dead players should have black name color
+
+- Status: implemented, build green, visual verification pending
+- Expected: players marked `DEAD` have black name color.
+- Actual: the detonated-ghost name tag used its character color with reduced alpha instead of black RGB.
+- Minimal code area: detonated-ghost name-tag RGB in `src/engine/actors/Text.cpp`.
+- Attempts:
+  1. Set the detonated-ghost name-tag RGB to black while preserving the very-transparent `0x20` alpha and idempotent `DEAD` suffix. `build_check.bat` is green (`BUILD+SELFCHECK OK`, `ALL NET SELF-CHECKS PASSED`).
+- Fix: `DEAD` names now use black RGB with very-transparent alpha. Manual visual confirmation is still required.
+
+### Execution order (round 11)
+
+1. Bug 28 only: use the existing ranking-board character colors for overhead name tags, run `build_check.bat`, update this plan, then move to Bug 29.
+2. Bug 29 only: make `DEAD` player name tags black, run `build_check.bat`, update this plan, then report.

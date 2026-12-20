@@ -273,7 +273,7 @@ void NetSession::ArmRaceHost(GameMode mode) {
     // A GP advance re-arms Start from GpIntermission: the machines are still
     // sitting in a race scene, which is exactly the case NetPuppet's hot-swap
     // path handles (gGotoMode = RACING), so no lobby visit is needed.
-    const bool allowed = mState == SessionState::Lobby ||
+    const bool allowed = mState == SessionState::Lobby || mState == SessionState::BattleResultHold ||
                          (mGpActive && mState == SessionState::GpIntermission);
     if (mRole != Role::Host || !allowed) {
         return;
@@ -355,7 +355,7 @@ void NetSession::SetGameMode(GameMode mode) {
 // one of the four battle arenas (a stale Versus/GP pick left over from a mode
 // switch must never launch a battle on a course with no balloons/spawns).
 void NetSession::StartBattle() {
-    if (mRole != Role::Host || mState != SessionState::Lobby || mGpActive) {
+    if (mRole != Role::Host || (mState != SessionState::Lobby && !BattleResultHold()) || mGpActive) {
         return;
     }
     if (!IsBattleArenaHash(mTrackHash)) {
@@ -371,7 +371,9 @@ void NetSession::StartBattle() {
 
 // Host seam: the host owns every kart's balloon count, so it alone declares the
 // last kart standing. Stores the result locally, then broadcasts one BattleOver.
-void NetSession::HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount) {
+void NetSession::HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount,
+                                  const uint32_t aliveCentiseconds[kMaxPlayers],
+                                  const int8_t balloonsRemaining[kMaxPlayers]) {
     if (mRole != Role::Host || mGameMode != GameMode::Battle || mState != SessionState::Racing) {
         return;
     }
@@ -380,6 +382,9 @@ void NetSession::HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, 
     p.elimCount = elimCount <= kMaxPlayers ? elimCount : (uint8_t) kMaxPlayers;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         p.elimSlots[i] = i < p.elimCount ? elimSlots[i] : kNoSlot;
+        p.hitCounts[i] = mBattleHits[i];
+        p.balloonsRemaining[i] = balloonsRemaining[i];
+        p.aliveCentiseconds[i] = aliveCentiseconds[i];
     }
     ApplyBattleOver(p);
     if (!mSoloTest) {
@@ -400,6 +405,8 @@ void NetSession::ApplyBattleOver(const BattleOverPayload& p) {
     mBattleElimCount = p.elimCount <= kMaxPlayers ? p.elimCount : (uint8_t) kMaxPlayers;
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         mBattleElimOrder[i] = i < mBattleElimCount ? p.elimSlots[i] : kNoSlot;
+        mBattleBalloonsRemaining[i] = p.balloonsRemaining[i];
+        mBattleAliveCentiseconds[i] = p.aliveCentiseconds[i];
     }
     // Bugfix round 5: the exit is HELD for the timed win ceremony (wait ->
     // big "X WINS" -> wait -> menu). BattleWinBannerActive()/the seam read
@@ -420,6 +427,9 @@ void NetSession::ResetBattleResult() {
     mBattleWinnerSlot = kNoSlot;
     mBattleElimCount = 0;
     memset(mBattleElimOrder, 0, sizeof(mBattleElimOrder));
+    memset(mBattleAliveCentiseconds, 0, sizeof(mBattleAliveCentiseconds));
+    memset(mBattleBalloonsRemaining, 0, sizeof(mBattleBalloonsRemaining));
+    memset(mBattleResultCharacters, -1, sizeof(mBattleResultCharacters));
     // v26 Battle hit feed: a fresh race starts with zero hit counters on every
     // machine. ResetBattleResult is the common fresh-race seam (ArmRaceHost,
     // HandleStart, Leave, mode flip), so all machines agree from tick 0.
@@ -481,6 +491,14 @@ void NetSession::HandleBattleOver(const BattleOverPayload& p) {
     SetStatus("Battle over");
 }
 
+void NetSession::EnterBattleResultHold() {
+    if (mRole == Role::Offline) {
+        return;
+    }
+    mBattleExitToLobby = false;
+    mState = SessionState::BattleResultHold;
+}
+
 bool NetSession::ConsumeBattleExitToLobby() {
     if (!mBattleExitToLobby) {
         return false;
@@ -495,7 +513,9 @@ bool NetSession::ConsumeBattleExitToLobby() {
         }
     }
     mBattleExitToLobby = false;
-    mState = SessionState::Lobby;
+    if (mState != SessionState::BattleResultHold) {
+        mState = SessionState::Lobby;
+    }
     return true;
 }
 

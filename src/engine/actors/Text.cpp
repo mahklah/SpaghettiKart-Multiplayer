@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "Text.h"
+#include "engine/network/NetProtocol.h"
 
 #include "port/interpolation/FrameInterpolation.h"
 #include "engine/Matrix.h"
@@ -11,6 +12,7 @@
 extern "C" {
 #include "defines.h"
 #include "main.h"
+#include "racing/race_logic.h"
 #include "menu_items.h"
 #include "assets/models/data_segment2.h"
 #include "render_player.h"
@@ -19,6 +21,7 @@ extern "C" {
 #include "render_objects.h"
 #include "common_structs.h"
 #include "code_80005FD0.h"
+extern s16 gPlayerBalloonCount[];
 }
 
 size_t AText::_count;
@@ -161,6 +164,69 @@ void AText::FollowPlayer() {
     Pos[0] = gPlayers[PlayerIndex].pos[0] + WidthOffset;
     Pos[1] = gPlayers[PlayerIndex].pos[1] + HeightOffset;
     Pos[2] = gPlayers[PlayerIndex].pos[2];
+
+    const bool netplayBomb = NetplaySessionActive() && (gPlayers[PlayerIndex].type & PLAYER_UNKNOWN_0x40) != 0;
+    const bool netplayGhost = NetplaySessionActive() && (gPlayers[PlayerIndex].type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+                              (gPlayers[PlayerIndex].type & PLAYER_UNKNOWN_0x40) == 0 &&
+                              gPlayerBalloonCount[PlayerIndex] < 0;
+    const int characterId = gPlayers[PlayerIndex].characterId;
+    const bool netplayCharacter = NetplaySessionActive() && characterId >= 0 &&
+                                  characterId < (int) SK::Net::kNumCharacters;
+
+    // Bug 28: overhead names use the same character identity palette as the
+    // ranking board (Mario red, Luigi green, etc.), rather than a separate color.
+    if (netplayCharacter) {
+        const uint8_t* rgb = SK::Net::kCharacterColors[characterId];
+        for (size_t i = 0; i < 4; i++) {
+            TextColour[i].r = rgb[0];
+            TextColour[i].g = rgb[1];
+            TextColour[i].b = rgb[2];
+        }
+    }
+
+    // Bug 26: the player name above an active bomb oscillates from yellow to
+    // red. Use the existing vertex colors so every glyph gets the same pulse.
+    if (netplayBomb) {
+        Animate = false;
+        const float pulse = (sinf((float) gGlobalTimer * 0.08f) + 1.0f) * 0.5f;
+        for (size_t i = 0; i < 4; i++) {
+            TextColour[i].r = 0xFF;
+            TextColour[i].g = (uint8_t) (255.0f * (1.0f - pulse));
+            TextColour[i].b = 0;
+            TextColour[i].a = 0xFF;
+        }
+    }
+
+    // Bug 23: detonated netplay ghosts get a transparent, status-labelled
+    // overhead tag. This reuses the existing vertex-alpha renderer; no new icon
+    // actor or overlay system is needed.
+    if (netplayGhost) {
+        Animate = false;
+        FadeState = NO_FADE;
+        // Bugs 27/29: DEAD names are black and very transparent. Keep the
+        // existing DEAD status text and the active-bomb color pulse separate.
+        for (size_t i = 0; i < 4; i++) {
+            TextColour[i].r = 0;
+            TextColour[i].g = 0;
+            TextColour[i].b = 0;
+            TextColour[i].a = 0x20;
+        }
+        // FollowPlayer runs every tick. Append the status once, and only when
+        // the existing 20-character text budget leaves room for it.
+        const std::string suffix = " DEAD";
+        const bool hasSuffix = Text.size() >= suffix.size() &&
+                               Text.compare(Text.size() - suffix.size(), suffix.size(), suffix) == 0;
+        if (!hasSuffix && Text.size() + suffix.size() <= 20) {
+            Text += suffix;
+            Refresh();
+        }
+    }
+
+    // SetupVtx applies the updated colors/alphas to the already generated
+    // glyph vertices without regenerating the text textures every tick.
+    if (netplayCharacter || netplayBomb || netplayGhost) {
+        SetupVtx();
+    }
 
     // Animate text if player is in first place
     // if (gGPCurrentRaceRankByPlayerId[PlayerIndex] == 0) {

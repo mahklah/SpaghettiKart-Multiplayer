@@ -52,6 +52,10 @@ private:
     // sets RACE_FINISHED (update_player_battle_status on the host), sends one
     // BattleOver with the winner slot and elimination order. Latched per race.
     void TickBattle(NetSession& net);
+    // Netplay-only bomb -> mutual tumble/launch -> explosion/smoke -> roaming-
+    // ghost transition. The first 18 frames are the hit reaction; the next 18
+    // are the explosion/smoke phase. Zero means no transition is pending.
+    uint8_t mBattleGhostTransition[kMaxPlayers] = {};
     bool mBattlePartsKnown = false;
     bool mBattleDone = false;
     bool mBattlePart[kMaxPlayers] = {};
@@ -170,6 +174,13 @@ public:
     // Slot -> playerId bijection used everywhere in this layer (exposed so the
     // overlay maps roster rows onto gPlayers without duplicating it).
     static int8_t SlotToPlayerId(uint8_t slot, uint8_t localSlot);
+    bool BattleGhostTransitionActive(uint8_t slot) const {
+        return slot < kMaxPlayers && mBattleGhostTransition[slot] != 0;
+    }
+    // Start or complete the netplay-only bomb -> explosion/smoke -> ghost
+    // transition. These are also used by the C effects/detonation seam.
+    void BeginBattleGhostTransition(uint8_t slot);
+    bool CompleteBattleGhostTransition(uint8_t slot);
 
 private:
     void SpawnHeldReplica(uint8_t itemId, int8_t pid); // Equip event -> orbiting replica

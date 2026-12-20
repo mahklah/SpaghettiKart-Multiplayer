@@ -930,6 +930,11 @@ void use_thunder_item(Player* player) {
 
 // Handles item use
 void player_use_item(Player* player) {
+    // Bug 19: keep item use blocked even if another caller bypasses the normal
+    // prevent_item_use gate. This is the shared consumption boundary.
+    if (prevent_item_use(player)) {
+        return;
+    }
     s32 playerId = player - gPlayerOne;
 
     switch (player->currentItemCopy) {

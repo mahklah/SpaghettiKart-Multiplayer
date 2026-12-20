@@ -23,7 +23,9 @@ enum class Role : uint8_t { Offline, Host, Client };
 // GpIntermission: a Grand Prix race has finished and the next one is armed. Both
 // machines stay in a race scene (the hot-swap path already handles loading a new
 // track underneath a live race) so the session never needs the engine's lobby.
-enum class SessionState : uint8_t { Offline, Lobby, Racing, GpIntermission };
+// BattleResultHold: a Battle has ended but its frozen scene stays loaded until
+// the host starts another one. This keeps players out of the main menu.
+enum class SessionState : uint8_t { Offline, Lobby, Racing, GpIntermission, BattleResultHold };
 
 struct NetSlot {
     bool used = false;
@@ -97,8 +99,17 @@ public:
     // not one of the four battle arenas. Broadcasts Start(gameMode = Battle).
     void StartBattle();
     // Host seam: the host owns every kart's balloon count, so it alone names the
-    // last kart standing and broadcasts the elimination order in one BattleOver.
-    void HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount);
+    // last kart standing and broadcasts the elimination order and result stats.
+    bool BattleResultHold() const { return mState == SessionState::BattleResultHold; }
+    void HostFinishBattle(uint8_t winnerSlot, const uint8_t* elimSlots, uint8_t elimCount,
+                          const uint32_t aliveCentiseconds[kMaxPlayers],
+                          const int8_t balloonsRemaining[kMaxPlayers]);
+    uint32_t BattleAliveCentiseconds(uint8_t slot) const {
+        return slot < kMaxPlayers ? mBattleAliveCentiseconds[slot] : 0;
+    }
+    int8_t BattleBalloonsRemaining(uint8_t slot) const {
+        return slot < kMaxPlayers ? mBattleBalloonsRemaining[slot] : -1;
+    }
     // Result visible on both machines once BattleOver/HandleBattleOver landed.
     bool BattleResultValid() const { return mBattleResultValid; }
     uint8_t BattleWinnerSlot() const { return mBattleWinnerSlot; }
@@ -123,7 +134,19 @@ public:
     // 5: the flip is HELD for the timed win ceremony (wait -> big "X WINS" ->
     // wait -> menu); BattleWinBannerActive() says when the banner is on screen.
     bool ConsumeBattleExitToLobby();
+    void EnterBattleResultHold();
     bool BattleWinBannerActive() const;
+    uint64_t BattleResultMs() const { return mBattleWinMs; }
+    // Character ids are captured from the engine before the race scene resets.
+    // -1 means no captured character for this slot.
+    int8_t BattleResultCharacter(uint8_t slot) const {
+        return slot < kMaxPlayers ? mBattleResultCharacters[slot] : -1;
+    }
+    void SetBattleResultCharacter(uint8_t slot, uint8_t character) {
+        if (slot < kMaxPlayers && character < kNumCharacters) {
+            mBattleResultCharacters[slot] = (int8_t) character;
+        }
+    }
     // Ghost-bomb reset propagation: a kart that became a ghost bomb tagged someone
     // and vanished (func_8008FC1C). The owner emits; the host relays; every peer
     // clears the matching puppet's ghost state via ConsumeBattleGhost.
@@ -164,7 +187,8 @@ public:
     // track is hot-swapped underneath it), so the puppet layer and the snapshot
     // emitter stay switched on for the whole Grand Prix.
     bool RaceSceneLive() const {
-        return mState == SessionState::Racing || (mGpActive && mState == SessionState::GpIntermission);
+        return mState == SessionState::Racing || mState == SessionState::BattleResultHold ||
+               (mGpActive && mState == SessionState::GpIntermission);
     }
     // True during that GP pause between races: everyone sits on the finished race
     // briefly, so the engine's single-player results flow must stay switched off.
@@ -393,6 +417,9 @@ public:
 private:
     NetSession() {
         ResetStampedRanks(); // 0 would render as "1st" before the first stamp
+        for (int8_t& character : mBattleResultCharacters) {
+            character = -1;
+        }
     }
 
     void HandleEvent(NetEvent& ev);
@@ -508,9 +535,12 @@ private:
     bool mBattleExitToLobby = false;
     uint64_t mBattleWinMs = 0; // NowMs when BattleOver landed (win-ceremony clock)
     bool mBattleResultValid = false;
+    int8_t mBattleResultCharacters[kMaxPlayers];
     uint8_t mBattleWinnerSlot = kNoSlot;
     uint8_t mBattleElimCount = 0;
     uint8_t mBattleElimOrder[kMaxPlayers] = {};
+    uint32_t mBattleAliveCentiseconds[kMaxPlayers] = {};
+    int8_t mBattleBalloonsRemaining[kMaxPlayers] = {};
     uint8_t mBattleHits[kMaxPlayers] = {};
     uint8_t mBattleHitTotal = 0;
     std::deque<uint8_t> mBattleGhostQueue;

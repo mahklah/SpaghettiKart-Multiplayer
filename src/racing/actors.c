@@ -1945,6 +1945,15 @@ void evaluate_actor_collision_between_two_destructible_actors(struct Actor* acto
     }
 }
 
+// Bug 20: detonated netplay ghosts are intangible like the Boo/ghost-item state,
+// but keep a visible translucent kart instead of running the timed Boo fade.
+static bool detonated_ghost(Player* player) {
+    const s32 playerId = (s32) (player - gPlayerOne);
+    return NetplaySessionActive() && (player->type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+           (player->type & PLAYER_UNKNOWN_0x40) == 0 && playerId >= 0 && playerId < NUM_PLAYERS &&
+           gPlayerBalloonCount[playerId] < 0;
+}
+
 void evaluate_collision_between_player_actor(Player* player, struct Actor* actor) {
     UNUSED s32 pad;
     s16 temp_lo;
@@ -1954,6 +1963,11 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
     f32 temp_f0;
     f32 temp_f2;
 
+    // Bug 20: skip both vanilla and modded actor collisions for a detonated
+    // netplay ghost before any collision side effects run.
+    if (detonated_ghost(player)) {
+        return;
+    }
     CM_ActorCollision(player, actor);
 
     temp_lo = player - gPlayerOne;
@@ -2154,6 +2168,14 @@ void evaluate_collision_between_player_actor(Player* player, struct Actor* actor
             }
             break;
         case ACTOR_ITEM_BOX:
+            // Bug 19: detonated ghosts cannot pick up items. Keep this netplay-
+            // only and keyed on the same eliminated/translucent state as the
+            // roaming ghost, so active bombs and ordinary karts are unchanged.
+            if (NetplaySessionActive() && (player->type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+                (player->type & PLAYER_UNKNOWN_0x40) == 0 && temp_lo >= 0 && temp_lo < NUM_PLAYERS &&
+                gPlayerBalloonCount[temp_lo] < 0) {
+                break;
+            }
             if (query_collision_player_vs_actor_item(player, actor) == COLLISION) {
                 actor->state = 3;
                 actor->flags = -0x8000;
@@ -2196,6 +2218,11 @@ void evaluate_collision_for_players_and_actors(void) {
                 }
             }
         } else if (puppet && (phi_s1->type & 0x8000) != 0 && (phi_s1->effects & 0x4000000) == 0) {
+            // Bug 19: puppets have a separate item-box branch; do not let them
+            // collect items while in the detonated-ghost state.
+            if (detonated_ghost(phi_s1)) {
+                continue;
+            }
             // A puppet still drives through TRACK item boxes ("?" boxes): they are
             // track geometry, not damage, and every kart should open them. The
             // puppet exemption above exists so DAMAGE resolves on the owner's

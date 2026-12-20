@@ -15,6 +15,7 @@
 #include "render_player.h"
 #include "code_80057C60.h"
 #include "effects.h"
+#include "racing/race_logic.h"
 #include "buffers.h"
 #include "waypoints.h"
 #include "player_controller.h"
@@ -1382,8 +1383,14 @@ void render_ghost(Player* player, s8 playerId, s8 screenId, s8 flipOffset) {
     gSPDisplayList(gDisplayListHead++, common_setting_render_character);
     gDPLoadTLUT_pal256(gDisplayListHead++, gPlayerPalette);
     gDPSetTextureLUT(gDisplayListHead++, G_TT_RGBA16);
+    // Bugs 20/22: a detonated netplay ghost stays slightly visible rather than
+    // disappearing like the timed Boo effect. Remote viewers get the reduced
+    // ghost alpha; the owner keeps normal kart visibility.
+    const bool netplayGhost = NetplaySessionActive() && (player->type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+                              (player->type & PLAYER_UNKNOWN_0x40) == 0;
+    const s32 ghostAlpha = netplayGhost && screenId != playerId ? 0x30 : spC2;
     func_8004B614(gPlayerRedEffect[playerId], gPlayerGreenEffect[playerId], gPlayerBlueEffect[playerId],
-                  gPlayerCyanEffect[playerId], gPlayerMagentaEffect[playerId], gPlayerYellowEffect[playerId], spC2);
+                  gPlayerCyanEffect[playerId], gPlayerMagentaEffect[playerId], gPlayerYellowEffect[playerId], ghostAlpha);
     gDPSetRenderMode(gDisplayListHead++,
                      AA_EN | Z_CMP | Z_UPD | IM_RD | CVG_DST_WRAP | ZMODE_XLU | CVG_X_ALPHA | FORCE_BL |
                          GBL_c1(G_BL_CLR_IN, G_BL_A_IN, G_BL_CLR_MEM, G_BL_1MA),

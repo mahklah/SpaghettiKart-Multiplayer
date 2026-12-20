@@ -130,10 +130,14 @@ int NetCsClientOwnKart(s32 playerId);
 // callers only format/snprintf a line when the gNetBattleDebug cvar is on.
 int NetBattleDebugEnabled(void);
 void NetBattleLog(const char* line);
-// v25 net Battle: a ghost bomb just reset (func_8008FC1C tagged someone and
-// vanished). Only the kart's OWNER machine broadcasts; peers clear the puppet
-// on ConsumeBattleGhost (NetPuppet.cpp).
+// v25/v28 net Battle: a ghost bomb detonated (func_8008FC1C). Only the kart's
+// OWNER machine broadcasts; peers start the same short explosion transition as
+// the owner on ConsumeBattleGhost (NetPuppet.cpp).
 void NetBattleGhostReset(s32 playerId);
+// Netplay-only: advance the bomb -> explosion/smoke -> roaming-ghost transition.
+// Returns nonzero while that transition is still in its explosion phase, so
+// bomb-vs-kart damage cannot be applied during the visual transition.
+int NetBattleGhostTransitionActive(s32 playerId);
 // v26 net Battle hit feed: a landed hit between two karts. The victim's owner
 // machine emits; attackerPid/victimPid are playerIds, cause is a NetItem id or
 // kBattleHitStar/kBattleHitGhostBomb/kBattleHitBump. Battle netplay only; no
@@ -143,10 +147,10 @@ void NetReportBattleHit(s32 attackerPid, s32 victimPid, s32 cause);
 // collision  so a hard-speed spinout (func_8002B9CC) can announce it. Defined
 // in race_logic.c.
 extern s32 gBattleBumpPartnerPid[];
-// v25 net Battle exit seam: true once when a Battle result is in
-// (HostFinishBattle / BattleOver received) and the race scene should drop back
-// to the live lobby (implemented in NetPuppet.cpp; consumes the session flag).
+// v25/v31 net Battle exit seam: true once when a Battle result is in
+// (HostFinishBattle / BattleOver received). Implemented in NetPuppet.cpp.
 int NetBattleShouldExitToLobby(void);
+int NetBattleResultHold(void);
 #ifdef __cplusplus
 }
 #endif

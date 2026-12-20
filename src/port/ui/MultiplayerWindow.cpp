@@ -254,7 +254,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
             if (!anyTakeable) {
                 ImGui::TextDisabled("No karts available right now");
             }
-        } else if (net.GetState() == SessionState::Lobby) {
+        } else if (net.GetState() == SessionState::Lobby || net.BattleResultHold()) {
             // Restore the remembered character once per session, unless another
             // player already claimed it (host picks defaults on join).
             static Role sPrevRole = Role::Offline;
@@ -603,7 +603,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 net.GetState() == SessionState::Lobby) {
                 ImGui::Text("Battle armed - waiting for host");
             }
-        } else if (net.GetState() == SessionState::Racing) {
+        } else if (net.GetState() == SessionState::Racing && !net.BattleResultHold()) {
             ImGui::TextUnformatted("Race in progress...");
         } else if (net.GpHolding()) {
             ImGui::Text("Race %d/%d done - next track loading...", (int) net.GpRaceIndex() + 1,

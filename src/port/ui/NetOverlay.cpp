@@ -8,6 +8,7 @@
 
 #include <imgui.h>
 #include <libultraship/libultraship.h>
+#include <fast/Fast3dGui.h>
 #include <ship/Context.h>
 
 #include "engine/network/NetFeed.h"
@@ -21,6 +22,7 @@ extern "C" void NetBattleLog(const char* line);
 extern "C" {
 #include "defines.h" // PLAYER_EXISTS, NUM_PLAYERS
 #include "main.h"    // gPlayers, Player
+#include "menu_items.h" // gCharacterCelebrateAnimation, gCharacterDefeatAnimation
 extern s16 gPlayerBalloonCount[]; // v25 net Battle live balloon counts
 }
 
@@ -116,12 +118,28 @@ const char* MapNameForHash(uint32_t hash, uint8_t race, char* fallback, size_t f
 
 uint64_t SteadyMs(); // defined below with the other layout helpers
 
-// Race-start menu close. When a net race is armed (Start sent by the host,
-// Start received by the client) the Spaghetti settings menu should get out of
-// the way of the race. StartSeq() counts every armed race identically on both
-// machines, so it is the latch stamp: close once per armed race, and leave the
-// menu alone if the player reopens it mid-race (owner request: "if the race
-// starts, close the menu").
+static bool sBattleResultMenuOpened = false;
+
+// Open the host's multiplayer page after a Battle result while leaving the
+// frozen scene loaded for everyone. CloseMenuWhenRaceStarts still hides it on
+// the next Start so the new race is not obstructed.
+void OpenMultiplayerMenu(NetSession& net) {
+    if ((!net.BattleResultHold() && net.GetState() != SessionState::Lobby) || sBattleResultMenuOpened) {
+        return;
+    }
+    if (net.GetRole() != Role::Host) {
+        return;
+    }
+    sBattleResultMenuOpened = true;
+    CVarSetString("gSettings.Menu.ActiveHeader", "Enhancements");
+    CVarSetString("gSettings.Menu.EnhancementsSidebarSection", "Multiplayer");
+    CVarSave();
+    auto gui = Ship::Context::GetRawInstance()->GetWindow()->GetGui();
+    if (gui && gui->GetMenu() && !gui->GetMenu()->IsVisible()) {
+        gui->GetMenu()->Show();
+    }
+}
+
 void CloseMenuWhenRaceStarts(NetSession& net) {
     static uint32_t sClosedForStartSeq = 0;
     const uint32_t seq = net.StartSeq();
@@ -376,12 +394,160 @@ void DrawGrandPrixFinale(NetSession& net) {
     }
 }
 
-// v25 net Battle result board. Drawn on the foreground list (over the vanilla
-// menus) whenever a BattleOver result is valid on this session and this machine
-// stands on a menu - the same lifecycle as the GP finale, except it opens while
-// the still-connected lobby resumes. The next Start wipes the result, so no
-// watermark is needed. A tall hold of any button (~1.2 s) hides the board so a
-// button-mash at the end of a match can never eat it.
+// Net Battle uses the original N64 face animations, but its result list is a
+// net-specific adaptation: the stock menu is four-player-only and its counters
+// do not contain the elimination order. Keep this path net-only; offline Battle
+// keeps its stock results menu and winner zoom.
+constexpr int kBattleResultColumns = 4;
+
+struct BattleResultRow {
+    uint8_t slot = kNoSlot;
+    uint8_t character = 0;
+    uint8_t rank = kNoSlot;
+    uint8_t hits = 0;
+    int8_t balloonsRemaining = -1;
+    uint32_t aliveCentiseconds = 0;
+    bool winner = false;
+    char name[kMaxNameLen] = "";
+};
+
+uint8_t BattleStartMask(NetSession& net) {
+    uint8_t mask = net.StartMask();
+    if (mask == 0) {
+        for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+            if (net.Slot(slot).used) {
+                mask |= (uint8_t) (1u << slot);
+            }
+        }
+    }
+    return mask;
+}
+
+uint8_t BattleResultCharacter(NetSession& net, uint8_t slot) {
+    if (slot >= kMaxPlayers) {
+        return 0;
+    }
+    const int8_t captured = net.BattleResultCharacter(slot);
+    if (captured >= 0 && captured < (int) kNumCharacters) {
+        return (uint8_t) captured;
+    }
+    // A human roster entry remains authoritative after the race scene resets.
+    if (net.Slot(slot).used && net.Slot(slot).character < kNumCharacters) {
+        return net.Slot(slot).character;
+    }
+
+    // CPU fillers do not have a roster entry. Reproduce OnRaceStart's frozen
+    // spare-character walk so their portrait survives the scene teardown too.
+    const uint8_t startMask = BattleStartMask(net);
+    uint32_t claimed = 0;
+    for (uint8_t row = 0; row < kMaxPlayers; row++) {
+        if ((startMask & (uint8_t) (1u << row)) != 0) {
+            claimed |= 1u << (net.Slot(row).character & (kNumCharacters - 1));
+        }
+    }
+    uint8_t spare = 0;
+    for (uint8_t row = 0; row <= slot; row++) {
+        if ((startMask & (uint8_t) (1u << row)) != 0) {
+            continue;
+        }
+        while (spare < kNumCharacters && (claimed & (1u << spare)) != 0) {
+            spare++;
+        }
+        const uint8_t character = spare < kNumCharacters ? spare : (uint8_t) (row % kNumCharacters);
+        claimed |= 1u << character;
+        if (row == slot) {
+            return character;
+        }
+    }
+    if ((startMask & (uint8_t) (1u << slot)) != 0 && net.Slot(slot).character < kNumCharacters) {
+        return net.Slot(slot).character;
+    }
+    const int pid = net.LocalSlot() < kMaxPlayers ? NetPuppet::SlotToPlayerId(slot, net.LocalSlot()) : -1;
+    if (pid >= 0 && pid < NUM_PLAYERS) {
+        const int character = gPlayers[pid].characterId;
+        if (character >= 0 && character < (int) kNumCharacters) {
+            return (uint8_t) character;
+        }
+    }
+    return 0;
+}
+
+int BattleResultRows(NetSession& net, BattleResultRow (&rows)[kMaxPlayers]) {
+    const uint8_t startMask = BattleStartMask(net);
+    uint8_t participants = startMask;
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        uint8_t freeBefore = 0;
+        for (uint8_t earlier = 0; earlier < slot; earlier++) {
+            freeBefore += (startMask & (uint8_t) (1u << earlier)) == 0;
+        }
+        if (slot == net.LocalSlot() || freeBefore < net.CpuCount()) {
+            participants |= (uint8_t) (1u << slot);
+        }
+    }
+
+    BattleOverPayload result{};
+    result.winnerSlot = net.BattleWinnerSlot();
+    result.elimCount = net.BattleElimCount();
+    for (uint8_t i = 0; i < result.elimCount; i++) {
+        result.elimSlots[i] = net.BattleElimSlot(i);
+    }
+    uint8_t order[kMaxPlayers];
+    const uint8_t count = BattleResultOrder(result, participants, order);
+    for (uint8_t i = 0; i < count; i++) {
+        const uint8_t slot = order[i];
+        rows[i].slot = slot;
+        rows[i].character = BattleResultCharacter(net, slot);
+        rows[i].rank = (uint8_t) (i + 1);
+        rows[i].winner = slot == net.BattleWinnerSlot();
+        rows[i].hits = net.BattleHitCount(slot);
+        rows[i].balloonsRemaining = net.BattleBalloonsRemaining(slot);
+        rows[i].aliveCentiseconds = net.BattleAliveCentiseconds(slot);
+        const NetSlot& roster = net.Slot(slot);
+        if (roster.used) {
+            const char* name = roster.name[0] != 0 ? roster.name : "Player";
+            strncpy(rows[i].name, name, kMaxNameLen - 1);
+            rows[i].name[kMaxNameLen - 1] = 0;
+        } else {
+            snprintf(rows[i].name, sizeof(rows[i].name), "CPU %s", kCharacterNames[rows[i].character]);
+        }
+    }
+    return count;
+}
+
+ImTextureID BattleResultFace(const BattleResultRow& row) {
+    if (row.character >= kNumCharacters) {
+        return nullptr;
+    }
+    // The stock result loader maps character id -> animation table index via
+    // D_800EFD64. Use the actual animation texture rather than a new asset.
+    const int animationIndex = D_800EFD64[row.character];
+    MkAnimation* animation = row.winner ? gCharacterCelebrateAnimation[animationIndex]
+                                       : gCharacterDefeatAnimation[animationIndex];
+    // Celebration animations finish on a held happy frame. The N64 result
+    // sequence shows the settled winner expression, not the first blink frame.
+    int frameIndex = 0;
+    if (row.winner) {
+        while (animation[frameIndex + 1].mk64Texture != nullptr) {
+            frameIndex++;
+        }
+    }
+    MenuTexture* frame = animation[frameIndex].mk64Texture;
+    if (frame == nullptr || frame->textureData == nullptr) {
+        return nullptr;
+    }
+    auto gui = Ship::Context::GetRawInstance()->GetWindow()->GetGui();
+    auto fast3dGui = std::dynamic_pointer_cast<Fast::Fast3dGui>(gui);
+    if (fast3dGui == nullptr) {
+        return nullptr;
+    }
+    const char* resource = reinterpret_cast<const char*>(frame->textureData);
+    const std::string cacheName = std::string("net-battle-face:") + resource;
+    if (!fast3dGui->HasTextureByName(cacheName)) {
+        fast3dGui->LoadGuiTexture(cacheName, resource);
+    }
+    return fast3dGui->GetTextureByName(cacheName);
+}
+
 void DrawBattleBoard(NetSession& net) {
     static bool sDismissed = false;
     static uint32_t sHoldFrames = 0;
@@ -392,33 +558,27 @@ void DrawBattleBoard(NetSession& net) {
         sLoggedOnce = false;
         return;
     }
-    const bool inScene = gGamestate == RACING || gGamestate == ENDING || gGamestate == CREDITS_SEQUENCE;
-    if (inScene || sDismissed) {
+    // Bugfix round 5 reserves the lead and banner windows for the existing
+    // "Playername WINS" ceremony. Show the portrait standings in the following
+    // hold, including while the race scene is still active, then keep the board
+    // available in the lobby until dismissed or the next Battle starts.
+    const uint64_t resultMs = net.BattleResultMs();
+    const uint64_t elapsedMs = resultMs != 0 && SteadyMs() >= resultMs ? SteadyMs() - resultMs : 0;
+    if (elapsedMs < kBattleWinLeadMs + kBattleWinShowMs || sDismissed) {
         return;
     }
-    static constexpr uint32_t kHoldFramesToDismiss = 72;
-    uint16_t anyHeld = 0;
-    for (int i = 0; i < NUM_PLAYERS; i++) {
-        anyHeld |= gControllers[i].button;
-    }
-    if (anyHeld != 0 || ImGui::IsMouseDown(0)) {
-        if (++sHoldFrames >= kHoldFramesToDismiss) {
-            sDismissed = true;
-            sHoldFrames = 0;
-            return;
-        }
-    } else {
-        sHoldFrames = 0;
-    }
 
-    const uint8_t winnerSlot = net.BattleWinnerSlot();
-    const uint8_t elimCount = net.BattleElimCount();
+    BattleResultRow rows[kMaxPlayers];
+    const int rowCount = BattleResultRows(net, rows);
+    if (rowCount <= 0) {
+        return; // no result participants: do not divide by zero in the grid layout
+    }
     if (!sLoggedOnce) {
         sLoggedOnce = true;
         if (NetBattleDebugEnabled()) {
-            char line[160];
-            snprintf(line, sizeof(line), "battle board open role=%d winnerSlot=%d elimCount=%d",
-                     (int) net.GetRole(), (int) winnerSlot, (int) elimCount);
+            char line[192];
+            snprintf(line, sizeof(line), "battle portrait board open role=%d winnerSlot=%d rows=%d",
+                     (int) net.GetRole(), (int) net.BattleWinnerSlot(), rowCount);
             NetBattleLog(line);
         }
     }
@@ -427,88 +587,80 @@ void DrawBattleBoard(NetSession& net) {
     const float win = WindowScale();
     const float fs = ImGui::GetFontSize() * win * 0.85f;
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
-    const float lineH = LineH(font, fs) + ImGui::GetStyle().ItemSpacing.y;
-
-    // heading + winner + elim header + up to 8 elims + hint = 12.
-    char lines[4 + kMaxPlayers][128];
-    int count = 0;
-    char fallback[24];
-    const char* arenaName = MapNameForHash(net.RaceTrackHash(), 0, fallback, sizeof(fallback));
-    snprintf(lines[count], sizeof(lines[0]), "BATTLE - %s - last kart standing", arenaName);
-    float widest = TextW(font, fs, lines[count]);
-    count++;
-
-    const char* winnerName = "?";
-    uint8_t winnerChar = 0;
-    if (winnerSlot < kMaxPlayers) {
-        const NetSlot& s = net.Slot(winnerSlot);
-        winnerChar = s.character;
-        winnerName = kCharacterNames[winnerChar < kNumCharacters ? winnerChar : 0];
-    }
-    // v26 Battle hit feed: per-kart hit counts only when the hit log option is
-    // on (owner report 2026-12-19: totals dropped, hits conditional).
-    const bool showBattleHits = CVarGetInteger("gMultiplayer.BattleHitFeed", 0) != 0;
-    if (showBattleHits) {
-        snprintf(lines[count], sizeof(lines[0]), "WINNER: %s  (%d hits)", winnerName,
-                 (int) net.BattleHitCount(winnerSlot));
-    } else {
-        snprintf(lines[count], sizeof(lines[0]), "WINNER: %s", winnerName);
-    }
-    widest = std::max(widest, TextW(font, fs, lines[count]));
-    count++;
-
-    snprintf(lines[count], sizeof(lines[0]), "eliminated (%d):", (int) elimCount);
-    widest = std::max(widest, TextW(font, fs, lines[count]));
-    count++;
-    for (uint8_t i = 0; i < elimCount && i < kMaxPlayers; i++) {
-        const uint8_t slot = net.BattleElimSlot(i);
-        const char* nm = "?";
-        uint8_t ch = 0;
-        if (slot < kMaxPlayers) {
-            const NetSlot& s = net.Slot(slot);
-            ch = s.character;
-            nm = kCharacterNames[ch < kNumCharacters ? ch : 0];
-        }
-        if (showBattleHits) {
-            snprintf(lines[count], sizeof(lines[0]), "  %d. %s  (%d hits)", (int) i + 1, nm,
-                     (int) net.BattleHitCount(slot));
-        } else {
-            snprintf(lines[count], sizeof(lines[0]), "  %d. %s", (int) i + 1, nm);
-        }
-        widest = std::max(widest, TextW(font, fs, lines[count]));
-        count++;
-    }
-    snprintf(lines[count], sizeof(lines[0]), "HOLD any button to hide - Settings > Multiplayer: again or Leave");
-    widest = std::max(widest, TextW(font, fs, lines[count]));
-    count++;
-
-    const float px = 22.0f * scale;
-    const float py = 16.0f * scale;
-    const float blockW = widest + 2.0f * px;
-    const float blockH = (float) count * lineH + 2.0f * py;
+    const float lineH = LineH(font, fs);
+    const int columns = std::min(rowCount, kBattleResultColumns);
+    const int gridRows = (rowCount + columns - 1) / columns;
     const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
     const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
-    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.12f);
+    const float marginX = std::max(12.0f * scale, vs.x * 0.04f);
+    const float marginY = std::max(12.0f * scale, vs.y * 0.04f);
+    const float blockW = std::max(1.0f, std::min(vs.x - 2.0f * marginX, 1100.0f));
+    const float blockH = std::max(1.0f, std::min(vs.y - 2.0f * marginY, 650.0f));
+    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.5f);
+    const float px = 16.0f * scale;
+    const float py = 12.0f * scale;
+    const float cardGap = 10.0f * scale;
+    const float headerH = lineH + 2.0f * cardGap;
+    const float availableW = std::max(1.0f, blockW - 2.0f * px - (columns - 1) * cardGap);
+    const float availableH = std::max(1.0f, blockH - 2.0f * py - headerH - (gridRows - 1) * cardGap);
+    const float cardW = availableW / columns;
+    const float cardH = availableH / gridRows;
+    const float textReserve = lineH * 2.0f + 20.0f * scale;
+    const float faceSize = std::min(cardW, std::max(1.0f, cardH - textReserve));
 
     ImDrawList* fg = ImGui::GetForegroundDrawList();
     fg->AddRectFilled(top, ImVec2(top.x + blockW, top.y + blockH),
-                      ImGui::GetColorU32(ImVec4(0.03f, 0.03f, 0.05f, 0.92f)), 10.0f * scale);
-    fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.55f)),
+                      ImGui::GetColorU32(ImVec4(0.03f, 0.03f, 0.05f, 0.94f)), 10.0f * scale);
+    fg->AddRect(top, ImVec2(top.x + blockW, top.y + blockH), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.65f)),
                 10.0f * scale, 0, 1.5f * scale);
-    float y = top.y + py;
-    for (int i = 0; i < count; i++) {
-        ImU32 col;
-        if (i == 0) {
-            col = ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)); // heading
-        } else if (i == 1) {
-            col = ImGui::GetColorU32(CharacterColor(winnerChar)); // winner identity color
-        } else if (i == count - 1) {
-            col = ImGui::GetColorU32(ImVec4(0.62f, 0.64f, 0.70f, 1.0f)); // hint
-        } else {
-            col = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    fg->AddText(font, fs, ImVec2(top.x + px, top.y + py), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)),
+                "BATTLE RANKING");
+    const char* closeLabel = "Close (Start + B)";
+    const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel), fs * 0.65f);
+    const ImVec2 dismissPos(top.x + blockW - px - dismissSize.x, top.y + py);
+    const bool controllerShortcut = (gControllerOne->button & (BTN_START | BTN_B)) == (BTN_START | BTN_B) &&
+                                    (gControllerOne->buttonPressed & (BTN_START | BTN_B)) != 0;
+    const CONTROLLERBUTTONS_T closeButtons = controllerShortcut ? (BTN_START | BTN_B) : 0;
+    const bool closePressed = closeButtons != 0 || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        ImGui::IsMouseHoveringRect(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                                      dismissPos.y + dismissSize.y + 4.0f * scale)));
+    fg->AddRectFilled(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
+                                         dismissPos.y + dismissSize.y + 4.0f * scale),
+                      ImGui::GetColorU32(ImVec4(0.2f, 0.2f, 0.24f, 1.0f)), 3.0f * scale);
+    fg->AddText(font, fs * 0.65f, dismissPos, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), closeLabel);
+    if (closePressed) {
+        sDismissed = true;
+        return;
+    }
+
+    const float gridX = top.x + px;
+    const float gridY = top.y + py + headerH;
+    for (int i = 0; i < rowCount; ++i) {
+        const BattleResultRow& row = rows[i];
+        const int column = i % columns;
+        const int resultRow = i / columns;
+        const ImVec2 cardPos(gridX + column * (cardW + cardGap), gridY + resultRow * (cardH + cardGap));
+        const ImVec2 facePos(cardPos.x, cardPos.y);
+        fg->AddRectFilled(ImVec2(cardPos.x, cardPos.y), ImVec2(cardPos.x + cardW, cardPos.y + cardH),
+                          ImGui::GetColorU32(ImVec4(0.08f, 0.08f, 0.11f, 1.0f)), 4.0f * scale);
+        fg->AddRectFilled(facePos, ImVec2(facePos.x + faceSize, facePos.y + faceSize),
+                          ImGui::GetColorU32(CharacterColor(row.character)), 2.0f * scale);
+        if (ImTextureID face = BattleResultFace(row)) {
+            fg->AddImage(face, ImVec2(facePos.x + 2.0f * scale, facePos.y + 2.0f * scale),
+                         ImVec2(facePos.x + faceSize - 2.0f * scale, facePos.y + faceSize - 2.0f * scale));
         }
-        fg->AddText(font, fs, ImVec2(top.x + px, y), col, lines[i]);
-        y += lineH;
+        char rank[16];
+        snprintf(rank, sizeof(rank), "%u", (unsigned) row.rank);
+        fg->AddText(font, fs, ImVec2(cardPos.x + 2.0f * scale, cardPos.y + faceSize - lineH),
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), rank);
+        fg->AddText(font, fs * 0.75f, ImVec2(cardPos.x, cardPos.y + faceSize + 4.0f * scale),
+                    ImGui::GetColorU32(CharacterColor(row.character)), row.name);
+        const uint32_t aliveSeconds = row.aliveCentiseconds / 100;
+        char stats[64];
+        snprintf(stats, sizeof(stats), "%d balloons  %u hits  %u:%02u alive", (int) row.balloonsRemaining,
+                 (unsigned) row.hits, (unsigned) (aliveSeconds / 60), (unsigned) (aliveSeconds % 60));
+        fg->AddText(font, fs * 0.65f, ImVec2(cardPos.x, cardPos.y + faceSize + lineH + 8.0f * scale),
+                    ImGui::GetColorU32(ImVec4(0.85f, 0.85f, 0.88f, 1.0f)), stats);
     }
 }
 
@@ -517,8 +669,9 @@ void DrawBattleBoard(NetSession& net) {
 // the Versus rank list instead of only the character.
 enum BattleRowStatus {
     kBattleAlive = 0, // balloons >= 0
-    kBattleGhost = 1, // eliminated, still on the field (ghost-bomb roaming)
-    kBattleDead = 2,  // ghost detonated, the kart vanished (PLAYER_EXISTS cleared)
+    kBattleBomb = 1,  // player has turned into the active ghost bomb
+    kBattleGhost = 2, // detonated ghost, still roaming
+    kBattleDead = 3,  // ghost detonated, the kart vanished (PLAYER_EXISTS cleared)
 };
 struct BattleRow {
     int pid;
@@ -598,11 +751,15 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         memcpy(row.name, sBattlePart.name[pid], kMaxNameLen);
         row.balloons = gPlayerBalloonCount[pid];
         row.hits = net.BattleHitCount(row.slot); // v26 Battle hit feed: hits LANDED
-        // Bugfix round 5: eliminated karts stay on the board - GHOST while the
-        // kart is still on the field (ghost-bomb roaming), DEAD once the ghost
-        // detonated and PLAYER_EXISTS got cleared (func_8008FC1C).
-        if (!existsNow) {
+        // Bug 24: distinguish the player's first transformation into an active
+        // BOMB from a detonated ghost. The old code labelled every eliminated
+        // kart GHOST, so the requested initial BOMB state was never represented.
+        const bool detonated = row.balloons < 0 && (pl.type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+                               (pl.type & PLAYER_UNKNOWN_0x40) == 0;
+        if (!existsNow || detonated) {
             row.status = (uint8_t) kBattleDead;
+        } else if (row.balloons < 0 && (pl.type & PLAYER_UNKNOWN_0x40) != 0) {
+            row.status = (uint8_t) kBattleBomb;
         } else if (row.balloons < 0) {
             row.status = (uint8_t) kBattleGhost;
         } else {
@@ -630,10 +787,9 @@ void DrawBattleLiveBox(NetSession& net, float win) {
     const float rowGap = 4.0f * scale;
     const float pad = 10.0f * scale;
     const float colGap = 12.0f * scale;
-    // Badge must fit the "GHOST"/"DEAD" labels for an eliminated kart. The badge
-    // column stays always; the "Balloons" caption row labels it so it cannot be
-    // mistaken for the hit column.
-    const float elimW = std::max(TextW(font, fs, "GHOST"), TextW(font, fs, "DEAD")) + 6.0f * scale;
+    // Badge must fit all state labels, including the initial BOMB transformation.
+    const float elimW = std::max(TextW(font, fs, "GHOST"),
+                                 std::max(TextW(font, fs, "BOMB"), TextW(font, fs, "DEAD"))) + 6.0f * scale;
     const float badge = std::max(rowH * 1.1f, elimW);
     const float badgeColW = std::max(badge, TextW(font, fs, "Balloons"));
 
@@ -696,8 +852,8 @@ void DrawBattleLiveBox(NetSession& net, float win) {
                                   ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.16f)), 4.0f * scale);
             }
 
-            // Balloon badge: rounded square, live count, or GHOST (eliminated,
-            // ghost bomb still roaming) / DEAD (ghost detonated, kart vanished).
+            // Balloon badge: rounded square, live count, BOMB (active ghost bomb),
+            // GHOST (detonated roaming ghost), or DEAD (detonated, kart vanished).
             // Gold marks the kart in the lead (alive with the most balloons),
             // violet marks a ghost, dark red a dead kart, dark blue-grey a live.
             const bool leading = i == 0 && row.status == (uint8_t) kBattleAlive;
@@ -715,6 +871,8 @@ void DrawBattleLiveBox(NetSession& net, float win) {
             char badgeText[8];
             if (row.status == (uint8_t) kBattleDead) {
                 snprintf(badgeText, sizeof(badgeText), "DEAD");
+            } else if (row.status == (uint8_t) kBattleBomb) {
+                snprintf(badgeText, sizeof(badgeText), "BOMB");
             } else if (row.status == (uint8_t) kBattleGhost) {
                 snprintf(badgeText, sizeof(badgeText), "GHOST");
             } else {
@@ -1009,7 +1167,15 @@ void NetOverlayWindow::Draw() {
     // settings menu even with the netplay overlay toggled off (owner request:
     // "if the race starts, close the menu"). Latched per armed race, so it runs
     // exactly once and never fights the player reopening the menu mid-race.
-    CloseMenuWhenRaceStarts(net);
+    if (net.BattleResultHold()) {
+        OpenMultiplayerMenu(net);
+    } else {
+        sBattleResultMenuOpened = false;
+        CloseMenuWhenRaceStarts(net);
+    }
+    if (net.GetState() == SessionState::Lobby && net.GetRole() == Role::Host && net.IsBattleMode()) {
+        OpenMultiplayerMenu(net);
+    }
 
     if (!SessionRacesHere(net)) {
         DrawGrandPrixFinale(net);

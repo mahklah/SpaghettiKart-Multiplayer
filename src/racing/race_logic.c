@@ -956,11 +956,13 @@ void func_8028FCBC(void) {
     // the GP seam so a GP can never take the battle branch (a GP cannot start
     // a battle and vice versa). The session flips back to Lobby on consumption.
     if (NetBattleShouldExitToLobby()) {
-        gIsInQuitToMenuTransition = 1;
-        gQuitToMenuTransitionCounter = 5;
-        gGotoMode = MAIN_MENU_FROM_QUIT;
-        gTourComplete = false;
-        gRaceState = RACE_EXIT;
+        // Bug 36: hold the ended Battle scene instead of forcing everyone to the
+        // main menu. The host opens the multiplayer menu to start another game.
+        gRaceState = RACE_FINISHED;
+        return;
+    }
+    if (NetBattleResultHold()) {
+        gRaceState = RACE_FINISHED;
         return;
     }
     switch (gRaceState) {
@@ -1181,6 +1183,12 @@ void func_802903B0(void) {
 }
 
 void func_802903D8(Player* playerOne, Player* playerTwo) {
+    // During the visual bomb-to-ghost transition the kart is already harmless:
+    // do not apply another detonation or damage while the bomb is on screen.
+    if (NetBattleGhostTransitionActive((s32) (playerOne - gPlayers)) ||
+        NetBattleGhostTransitionActive((s32) (playerTwo - gPlayers))) {
+        return;
+    }
     f32 sp70 = (playerOne->boundingBoxSize + playerTwo->boundingBoxSize) - 5.0f;
     f32 temp_f0;
     f32 sp74;
@@ -1313,6 +1321,9 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
                                    NET_BATTLE_HIT_GHOST_BOMB);
             }
             if (oneLocal) {
+                // Bug 21: the bomb also stumbles/launches with the target before
+                // its owner starts the bomb-to-ghost transition.
+                playerOne->triggers |= VERTICAL_TUMBLE_TRIGGER;
                 func_8008FC1C(playerOne);
             }
             func_800C9060((playerTwo - gPlayerOne), 0x19008001U);
@@ -1339,6 +1350,9 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
                                NET_BATTLE_HIT_GHOST_BOMB);
         }
         if (twoLocal) {
+            // Bug 21: give the bomb's owner the same mutual launch reaction as
+            // the target before beginning the transition.
+            playerTwo->triggers |= VERTICAL_TUMBLE_TRIGGER;
             func_8008FC1C(playerTwo);
         }
         func_800C9060(playerOne - gPlayerOne, 0x19008001U);

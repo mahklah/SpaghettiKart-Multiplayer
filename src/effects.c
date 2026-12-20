@@ -1525,12 +1525,21 @@ void func_8008FC1C(Player* player) {
 
     if ((player->type & PLAYER_UNKNOWN_0x40) != 0) {
         playerIndex = get_player_index_for_player(player);
-        player->type = PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU;
-        func_80056A94(playerIndex);
-        // v25 net Battle: the ghost bomb tagged someone and vanished. Only the
-        // kart's owner machine announces it (never the relayed peers); the host
-        // relays and every peer clears its puppet ghost state.
-        NetBattleGhostReset(playerIndex);
+        if (NetplaySessionActive()) {
+            // Netplay Battle only: keep the bomb visible for the shared explosion
+            // transition, then convert to the harmless roaming ghost. The active
+            // bomb flag is cleared by the transition's final step, not here.
+            player->type |= PLAYER_UNKNOWN_0x40;
+            player->alpha = ALPHA_MAX;
+            player->triggers &= ~(LOSE_BATTLE_EFFECT | BECOME_BOMB_EFFECT);
+            player->kartProps &= ~BECOME_INVISIBLE;
+            func_80056A40(playerIndex, ALPHA_MAX);
+            NetBattleGhostReset(playerIndex);
+        } else {
+            // Offline Battle keeps the original N64 detonation behavior.
+            player->type = PLAYER_HUMAN | PLAYER_START_SEQUENCE | PLAYER_CPU;
+            func_80056A94(playerIndex);
+        }
     }
 }
 
@@ -1909,6 +1918,16 @@ bool prevent_item_use(Player* player) {
          ((player->type & PLAYER_CINEMATIC_MODE) != 0)) ||
         ((player->type & PLAYER_EXISTS) == 0)) {
         return true;
+    }
+    // Bug 19: a detonated ghost is eliminated but no longer has the active bomb
+    // or cinematic bits. It must not pick up or shoot items either.
+    if (NetplaySessionActive() && (player->type & PLAYER_INVISIBLE_OR_BOMB) != 0 &&
+        (player->type & PLAYER_UNKNOWN_0x40) == 0 && player->characterId >= 0) {
+        const s32 playerIndex = get_player_index_for_player(player);
+        extern s16 gPlayerBalloonCount[];
+        if (playerIndex >= 0 && playerIndex < NUM_PLAYERS && gPlayerBalloonCount[playerIndex] < 0) {
+            return true;
+        }
     }
 
     switch (player->currentItemCopy) {
