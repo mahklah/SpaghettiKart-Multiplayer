@@ -19,6 +19,8 @@
 
 namespace SK::Net {
 
+constexpr uint16_t kGpDefaultResultSeconds = 10;
+
 enum class Role : uint8_t { Offline, Host, Client };
 // GpIntermission: a Grand Prix race has finished and the next one is armed. Both
 // machines stay in a race scene (the hot-swap path already handles loading a new
@@ -163,6 +165,12 @@ public:
 
     // ---- Grand Prix (v13) ----
     bool GpActive() const { return mGpActive; }
+    uint16_t GpResultSeconds() const { return mGpResultSeconds; }
+    void SetGpResultSeconds(uint16_t seconds) {
+        if (mRole == Role::Host && seconds > 0) {
+            mGpResultSeconds = seconds;
+        }
+    }
     uint64_t GpResultMs() const { return mGpResultMs; }
     uint8_t GpRaceIndex() const { return mGpRace; }
     uint8_t GpNumRaces() const { return (uint8_t) mGpTracks.size(); }
@@ -207,6 +215,9 @@ public:
     // alone; clients just display the countdown GpClose announced.
     bool GpClosing() const { return mGpClosing; }
     uint32_t GpCloseRemainingMs() const;
+    // Time until the host arms the next Grand Prix track. Clients derive the
+    // deadline from the replicated result timestamp and remaining seconds.
+    uint32_t GpNextRaceRemainingMs() const;
     uint16_t GpCloseSeconds() const { return mGpCloseSeconds; }
     void SetGpCloseSeconds(uint16_t s) {
         if (mRole == Role::Host && s > 0) {
@@ -551,6 +562,7 @@ private:
     uint32_t mGpPoints[kNumCharacters] = { 0 };
     bool mGpPresent[kNumCharacters] = { false };
     std::function<void(ResultPayload&)> mResultProvider; // host, filled by NetPuppet
+    uint16_t mGpResultSeconds = kGpDefaultResultSeconds;
     uint64_t mGpNextRaceMs = 0; // host: when to arm the next GP race
     bool mGpExitToLobby = false; // either side: leave the race scene for the lobby
     uint32_t mGpEndStartSeq = 0; // StartSeq when the GP ended (finale shelf-life)

@@ -421,6 +421,13 @@ void DrawSessionWidgets(WidgetInfo& info) {
     ImGui::PushItemWidth(250.0f * io.FontGlobalScale);
     LoadPersistentFields();
 
+    static Role sPrevRole = Role::Offline;
+    static bool sCharRestored = false;
+    if (net.GetRole() == Role::Offline) {
+        sPrevRole = Role::Offline;
+        sCharRestored = false;
+    }
+
     if (net.GetRole() == Role::Offline) {
         // Stacked vertically: the menu column is too narrow for a one-row
         // name+host+ip+join layout (Join used to clip off-screen).
@@ -532,8 +539,6 @@ void DrawSessionWidgets(WidgetInfo& info) {
         } else if (net.GetState() == SessionState::Lobby || net.BattleResultHold()) {
             // Restore the remembered character once per session, unless another
             // player already claimed it (host picks defaults on join).
-            static Role sPrevRole = Role::Offline;
-            static bool sCharRestored = false;
             if (net.GetRole() != sPrevRole) {
                 sPrevRole = net.GetRole();
                 sCharRestored = false;
@@ -548,6 +553,12 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     if (saved >= 0 && saved < kNumCharacters &&
                         !net.IsCharacterTaken((uint8_t) saved, localSlot)) {
                         net.SetCharacter((uint8_t) saved);
+                    }
+                    if (NetBattleDebugEnabled()) {
+                        char line[160];
+                        snprintf(line, sizeof(line), "Lobby restore savedCharacter=%d slot0Character=%d",
+                                 saved, net.Slot(0).character);
+                        NetBattleLog(line);
                     }
                 }
             }
@@ -801,6 +812,12 @@ void DrawSessionWidgets(WidgetInfo& info) {
                         }
                         ImGui::EndPopup();
                     }
+                }
+                int resultSecs = net.GpResultSeconds();
+                if (DrawCompactSlider("Results display time", &resultSecs, 1, 60, "%d s")) {
+                    net.SetGpResultSeconds((uint16_t) resultSecs);
+                    CVarSetInteger("gMultiplayer.ResultSeconds", resultSecs);
+                    CVarSave();
                 }
                 // Normal races keep the finish-line window. Battle entries use
                 // this independent match clock instead.

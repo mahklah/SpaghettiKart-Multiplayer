@@ -51,7 +51,6 @@ uint32_t LocalModsetHash() {
 // machine holding 30 fps the real interval is still ~33 ms regardless of this value.
 constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots
 constexpr uint64_t kLobbyIntervalMs = 250; // lobby heartbeat
-constexpr uint64_t kGpIntermissionMs = 10000; // per-track score screen before the next GP race
 
 // A rank is only meaningful for a live grid row; the provider is allowed to
 // report kNoRank and anything outside 0..7 is normalised to it.
@@ -92,6 +91,14 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
     mSlots[0].isLocal = true;
     mSlots[0].peer = -1;
     strncpy(mSlots[0].name, mPlayerName.c_str(), kMaxNameLen - 1);
+    const int savedCharacter = CVarGetInteger("gMultiplayer.Character", 0);
+    mSlots[0].character = (uint8_t) (savedCharacter >= 0 && savedCharacter < kNumCharacters ? savedCharacter : 0);
+    if (NetBattleDebugEnabled()) {
+        char line[160];
+        snprintf(line, sizeof(line), "HostGame restore savedCharacter=%d slot0Character=%d",
+                 savedCharacter, mSlots[0].character);
+        NetBattleLog(line);
+    }
     NetFeed::Instance().ResetShadow();
     // Restore the host's remembered CPU pick at the SOURCE of every hosting, so it
     // is correct the instant the lobby opens. Leave() above reset mCpuCount to
@@ -117,6 +124,10 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
     SetBattleSeconds((uint16_t) (savedBattleSeconds >= 30 && savedBattleSeconds <= 600
                                      ? savedBattleSeconds
                                      : kBattleDefaultSeconds));
+    const int savedResultSeconds = CVarGetInteger("gMultiplayer.ResultSeconds", kGpDefaultResultSeconds);
+    SetGpResultSeconds((uint16_t) (savedResultSeconds >= 1 && savedResultSeconds <= 60
+                                       ? savedResultSeconds
+                                       : kGpDefaultResultSeconds));
     SetStatus("Hosting");
     return true;
 }
@@ -471,12 +482,13 @@ void NetSession::HostFinishBattle(const BattleOverPayload& p) {
             gpResult.balloonsByChar[character] = result.balloonsRemaining[slot];
             gpResult.aliveCentisecondsByChar[character] = result.aliveCentiseconds[slot];
         }
+        gpResult.nextRaceSeconds = mGpResultSeconds;
         GpAwardCharOrder(gpResult);
         mState = SessionState::GpIntermission;
         mGpClosing = false;
         mBattleTimerActive = false;
         mBattleTimerEndMs = 0;
-        mGpNextRaceMs = NowMs() + kGpIntermissionMs;
+        mGpNextRaceMs = NowMs() + (uint64_t) mGpResultSeconds * 1000;
         if (!mSoloTest) {
             mTransport.Broadcast(Pack(PacketType::Result, gpResult), -1);
         }
@@ -1508,6 +1520,7 @@ void NetSession::SendGpSnapshot(int peer) {
     if (mState == SessionState::GpIntermission && mGpHasCurrentResult) {
         ResultPayload result = mGpCurrentResult;
         result.alreadyAwarded = 1;
+        result.nextRaceSeconds = (uint16_t) ((GpNextRaceRemainingMs() + 999) / 1000);
         SendPacket(peer, PacketType::Result, result);
     }
 }
@@ -1601,10 +1614,11 @@ void NetSession::HostFinishGpRace() {
     if (mResultProvider) {
         mResultProvider(res); // authoritative finish order, per character
     }
+    res.nextRaceSeconds = mGpResultSeconds;
     GpAwardCharOrder(res);
     mState = SessionState::GpIntermission;
     mGpClosing = false;
-    mGpNextRaceMs = NowMs() + kGpIntermissionMs;
+    mGpNextRaceMs = NowMs() + (uint64_t) mGpResultSeconds * 1000;
     if (!mSoloTest) {
         mTransport.Broadcast(Pack(PacketType::Result, res), -1);
     }
@@ -1644,6 +1658,14 @@ void NetSession::HandleGpClose(const GpClosePayload& p) {
 uint32_t NetSession::GpCloseRemainingMs() const {
     const uint64_t now = NowMs();
     return mGpCloseEndMs > now ? (uint32_t) (mGpCloseEndMs - now) : 0;
+}
+
+uint32_t NetSession::GpNextRaceRemainingMs() const {
+    const uint64_t deadline = mRole == Role::Host
+                                  ? mGpNextRaceMs
+                                  : mGpResultMs + (uint64_t) mGpCurrentResult.nextRaceSeconds * 1000;
+    const uint64_t now = NowMs();
+    return deadline > now ? (uint32_t) (deadline - now) : 0;
 }
 
 // A kart crossed the line. Its place is simply its position in the log, which is

@@ -711,6 +711,7 @@ static void TestGrandPrixRoundTrips() {
     rp.lapTimeCs[0][0] = 1000;
     rp.lapTimeCs[0][1] = 2000;
     rp.lapTimeCs[0][2] = 3000;
+    rp.nextRaceSeconds = 7;
     auto rb = Pack(PacketType::Result, rp);
     assert(ParseHeader(rb.data(), rb.size(), fh) && fh.type == PacketType::Result);
     ResultPayload rp2{};
@@ -721,7 +722,8 @@ static void TestGrandPrixRoundTrips() {
     assert(rp2.hitsByChar[0] == 7 && rp2.balloonsByChar[0] == -1);
     assert(rp2.aliveCentisecondsByChar[0] == 54321 && rp2.totalTimeCs[0] == 12345);
     assert(rp2.lapTimeCs[0][0] == 1000 && rp2.lapTimeCs[0][1] == 2000 && rp2.lapTimeCs[0][2] == 3000);
-    assert(kProtocolVersion >= 33);
+    assert(rp2.nextRaceSeconds == 7);
+    assert(kProtocolVersion >= 35);
 
     GpOverPayload ov{};
     for (uint8_t i = 0; i < kNumCharacters; i++) {

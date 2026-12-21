@@ -1375,7 +1375,7 @@ void func_802903D8(Player* playerOne, Player* playerTwo) {
         // parks its OWN kart at the contact distance from the other one.
         //
         // Do not "soften" this into a velocity push. That was tried and measured
-        // (2026-12-02, one instrumented classic race): real contacts only reach
+        // (2026-12-02, one instrumented netplay race): real contacts only reach
         // 0.3-1.5 units of penetration, so a penetration-proportional push works
         // out at 0.04-0.11 units/tick while a kart travels ~1.85 units/tick. Two
         // percent of kart speed, replacing an instant separation - a strictly

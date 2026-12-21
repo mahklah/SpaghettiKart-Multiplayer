@@ -2283,7 +2283,10 @@ void func_8005C980(void) {
     for (var_v0 = 0; var_v0 < NUM_PLAYERS; var_v0++) {
         sp0 = gGPCurrentRacePlayerIdByRank[var_v0];
         D_8018CF50[var_v0] = sp0;
-        if (D_80165590 == 0) {
+        // A new net race can change the player's character before this cadence
+        // frame arrives. Refresh every frame in netplay so the original ranking
+        // portraits cannot retain the previous session's character.
+        if (D_80165590 == 0 || NetplaySessionActive()) {
             gGPCurrentRaceCharacterIdByRank[var_v0] = (gPlayerOne + sp0)->characterId;
         }
     }

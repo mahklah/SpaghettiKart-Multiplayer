@@ -670,7 +670,7 @@ static uint8_t BumpSlotForPid(s32 pid) {
     return (uint8_t) (pid == 0 ? localSlot : (pid <= localSlot ? pid - 1 : pid));
 }
 
-static bool BumpClassicPeer() {
+static bool BumpPeerSessionActive() {
     using namespace SK::Net;
     NetSession& net = NetSession::Instance();
     return net.GetState() == SessionState::Racing && !net.IsSoloTest();
@@ -754,7 +754,7 @@ extern "C" void NetLogKartContact(s32 idOne, s32 idTwo, f32 dist, f32 contactDis
     // he didn't react". The event names the pair and nothing else; the receiver
     // raises the bump on ITS OWN kart (see ApplyRemoteItems) and never writes a
     // position, so the invariant at race_logic.c:1153 stands untouched.
-    if (BumpClassicPeer()) {
+    if (BumpPeerSessionActive()) {
         const uint8_t slotA = BumpSlotForPid(idOne);
         const uint8_t slotB = BumpSlotForPid(idTwo);
         if (BumpPairOpen(slotA, slotB)) {
@@ -1973,6 +1973,7 @@ void NetPuppet::TickBattle(NetSession& net) {
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         result.elimSlots[slot] = slot < mBattleElimCount ? mBattleElimOrder[slot] : kNoSlot;
         result.balloonsRemaining[slot] = (int8_t) std::max(0, (int) balloonsBySlot[slot] + 1);
+        result.aliveCentiseconds[slot] = sBattleAliveCentiseconds[slot];
         result.orderSlots[slot] = kNoSlot;
     }
     if (timedOut) {
@@ -2620,11 +2621,11 @@ void NetPuppet::ApplyPendingHandoff(NetSession& net) {
     pl->type = (uint16_t) (pl->type & ~(PLAYER_START_SEQUENCE | PLAYER_STAGING));
 }
 
-// Classic netplay: each machine owns its local kart; remote karts are puppets.
+// Netplay: each machine owns its local kart; remote karts are puppets.
 void NetPuppet::UpdatePuppets(NetSession& net) {
     const uint8_t localSlot = net.LocalSlot();
     constexpr uint32_t kTumbleEffects = HIT_EFFECT | 0x400 | HIT_BY_ITEM_EFFECT | UNKNOWN_EFFECT_0x1000000;
-    // Remote puppet follow is fixed at 75% as part of the classic netcode contract.
+    // Remote puppet follow is fixed at 75% as part of the netplay contract.
     constexpr float followAlpha = 0.75f;
 
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
@@ -2896,7 +2897,7 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             continue; // never heard from this peer yet: leave it parked
         }
 
-        // B3 (plans/classic-contact-plan.md): DETERMINISTIC BUFFER INTERPOLATION.
+        // B3: DETERMINISTIC BUFFER INTERPOLATION.
         // No velocity estimate, no extrapolation, no feedback - so the drawn kart
         // cannot pulse by construction.
         //
@@ -4025,7 +4026,7 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
         if (ev.type == (uint8_t) ItemEvent::KartBump) {
             // A peer confirmed a contact this machine may not have even seen (its
             // pose for the far kart was a few frames off). Raise the bump on every
-            // kart in the pair that THIS machine drives - in a two-machine classic
+            // kart in the pair that THIS machine drives - in a two-machine netplay
             // race that is exactly one kart, the receiver's own - and never write a
             // position: the pose stays the snapshot's business (race_logic.c:1153).
             // Both screens then agree on WHEN the hit happened, which is the whole

@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================================
-rem Shared launcher logic for the two classic netplay bats. Not meant to be double-clicked.
+rem Shared launcher logic for the two netplay bats. Not meant to be double-clicked.
 rem
 rem   call common.bat sync <instanceDir>
 rem

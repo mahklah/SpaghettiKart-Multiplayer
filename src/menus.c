@@ -65,7 +65,7 @@ s8 unref_D_8018EE0C; // Set to 0 but never referenced
 /** Data **/
 s32 gMenuSelection = HARBOUR_MASTERS_MENU;
 s32 gFadeModeSelection = FADE_MODE_NONE;
-s8 gCharacterSelections[4] = { MARIO, LUIGI, YOSHI, TOAD };
+s8 gCharacterSelections[NUM_PLAYERS] = { MARIO, LUIGI, YOSHI, TOAD };
 
 // The current row selected in the mode column for each player indexed
 // 0-1 1p / 0-2 2p´/ 0-1 3p / 0-1 4p
@@ -1740,6 +1740,10 @@ void player_select_menu_act(struct Controller* controller, u16 controllerIdx) {
         // L800B3B24
         if (gCharacterGridSelections[controllerIdx] != 0) {
             gCharacterSelections[controllerIdx] = sCharacterGridOrder[gCharacterGridSelections[controllerIdx] - 1];
+            if (controllerIdx == 0 && CVarGetInteger("gMultiplayer.Character", -1) != gCharacterSelections[0]) {
+                CVarSetInteger("gMultiplayer.Character", gCharacterSelections[0]);
+                CVarSave();
+            }
         }
     }
     // L800B3B44

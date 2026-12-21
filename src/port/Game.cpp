@@ -1133,8 +1133,6 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             if (const char* v = value("--track")) {
                 track = v;
             }
-        } else if (a == "--classic") {
-            // Accepted for launcher compatibility; classic is the only netplay model.
         } else if (a == "--puppetdebug") {
             puppetDebug = true;
         } else if (a == "--audiodebug") {

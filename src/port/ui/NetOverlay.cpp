@@ -677,8 +677,9 @@ void DrawBattleBoard(NetSession& net) {
     const uint64_t resultMs = gpIntermission ? net.GpResultMs() : net.BattleResultMs();
     const uint64_t elapsedMs = resultMs != 0 && SteadyMs() >= resultMs ? SteadyMs() - resultMs : 0;
     if (gpIntermission) {
-        // Dismissal is reset only when a different GP race starts above.
-        if (elapsedMs >= 10000 || sDismissed) {
+        // The result stays visible until the player closes it or the host starts
+        // the next race. Its duration is controlled by GpResultSeconds().
+        if (sDismissed) {
             return;
         }
     } else if (elapsedMs < kBattleWinLeadMs + kBattleWinShowMs || sDismissed) {
@@ -705,6 +706,9 @@ void DrawBattleBoard(NetSession& net) {
     const float fs = ImGui::GetFontSize() * win * 0.85f;
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
     const float lineH = LineH(font, fs);
+    const bool showNextTrackCountdown = gpIntermission && net.GpRaceIndex() + 1 < net.GpNumRaces();
+    const float countdownFs = fs * 0.8f;
+    const float countdownLineH = LineH(font, countdownFs);
     // Small grids get two wider columns so the stacked statistics can use a
     // larger font. Larger grids stay within two rows.
     const int columns = std::min(rowCount, rowCount <= 4 ? 2 : kBattleResultColumns);
@@ -719,7 +723,8 @@ void DrawBattleBoard(NetSession& net) {
     const float px = 16.0f * scale;
     const float py = 12.0f * scale;
     const float cardGap = 10.0f * scale;
-    const float headerH = lineH + 2.0f * cardGap;
+    const float headerH = lineH + (showNextTrackCountdown ? countdownLineH + 2.0f * scale : 0.0f) +
+                          2.0f * cardGap;
     const float availableW = std::max(1.0f, blockW - 2.0f * px - (columns - 1) * cardGap);
     const float availableH = std::max(1.0f, blockH - 2.0f * py - headerH - (gridRows - 1) * cardGap);
     const float cardW = availableW / columns;
@@ -741,6 +746,8 @@ void DrawBattleBoard(NetSession& net) {
     const float statsLineH = LineH(font, statsFs);
     const float textReserve = lineH + statsLineH * statLines + 20.0f * scale;
     const float faceSize = std::min(cardW, std::max(1.0f, cardH - textReserve));
+    const float rankFs = std::min(fs * 2.0f, std::max(fs * 1.5f, faceSize * 0.45f));
+    const float rankLineH = LineH(font, rankFs);
 
     ImDrawList* fg = ImGui::GetForegroundDrawList();
     fg->AddRectFilled(top, ImVec2(top.x + blockW, top.y + blockH),
@@ -749,6 +756,13 @@ void DrawBattleBoard(NetSession& net) {
                 10.0f * scale, 0, 1.5f * scale);
     fg->AddText(font, fs, ImVec2(top.x + px, top.y + py), ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)),
                 gpIntermission ? "TRACK RESULTS" : "BATTLE RANKING");
+    if (showNextTrackCountdown) {
+        const int seconds = (int) ((net.GpNextRaceRemainingMs() + 999) / 1000);
+        char countdown[64];
+        snprintf(countdown, sizeof(countdown), "NEXT TRACK IN %d", seconds);
+        fg->AddText(font, countdownFs, ImVec2(top.x + px, top.y + py + lineH + 2.0f * scale),
+                    ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)), countdown);
+    }
     {
         const std::string closeLabel = ScoreScreenCloseLabel();
         const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel.c_str()), fs * 0.65f);
@@ -785,8 +799,23 @@ void DrawBattleBoard(NetSession& net) {
         }
         char rank[16];
         snprintf(rank, sizeof(rank), "%u", (unsigned) row.rank);
-        fg->AddText(font, fs, ImVec2(cardPos.x + 2.0f * scale, cardPos.y + faceSize - lineH),
-                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), rank);
+        const ImVec4 rankColor = row.rank == 1 ? ImVec4(1.0f, 0.82f, 0.20f, 1.0f)
+                                 : row.rank == 2 ? ImVec4(0.80f, 0.86f, 0.95f, 1.0f)
+                                 : row.rank == 3 ? ImVec4(0.95f, 0.55f, 0.25f, 1.0f)
+                                                 : ImVec4(1.0f, 0.95f, 0.75f, 1.0f);
+        const ImVec2 rankPos(cardPos.x + 3.0f * scale,
+                             cardPos.y + std::max(2.0f * scale, faceSize - rankLineH));
+        const float outline = std::max(1.0f, 2.0f * scale);
+        const ImU32 outlineColor = ImGui::GetColorU32(ImVec4(0.02f, 0.02f, 0.04f, 1.0f));
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                if (ox != 0 || oy != 0) {
+                    fg->AddText(font, rankFs, ImVec2(rankPos.x + ox * outline, rankPos.y + oy * outline),
+                                outlineColor, rank);
+                }
+            }
+        }
+        fg->AddText(font, rankFs, rankPos, ImGui::GetColorU32(rankColor), rank);
         fg->AddText(font, fs * 0.75f, ImVec2(cardPos.x, cardPos.y + faceSize + 4.0f * scale),
                     ImGui::GetColorU32(CharacterColor(row.character)), row.name);
         float statsY = cardPos.y + faceSize + lineH + 4.0f * scale;
@@ -887,7 +916,8 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         const bool existsNow = (pl.type & PLAYER_EXISTS) != 0;
         // First sighting of this kart in this Battle: remember who it is so the
         // row can outlive the PLAYER_EXISTS clear when the ghost detonates.
-        if (existsNow && !sBattlePart.seen[pid]) {
+        const bool firstSighting = existsNow && !sBattlePart.seen[pid];
+        if (firstSighting) {
             // Same ownership rule as CollectRows: puppethood is about WHO
             // replicates the kart, ownership comes from the roster slot's used bit.
             const bool puppet = (puppetMask >> pid) & 1u;
@@ -911,7 +941,16 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         }
         BattleRow& row = rows[rowCount++];
         row.pid = pid;
-        row.character = sBattlePart.character[pid];
+        const NetSlot& roster = net.Slot(sBattlePart.slot[pid]);
+        row.character = roster.used && roster.character < kNumCharacters
+                            ? roster.character
+                            : sBattlePart.character[pid];
+        if (NetBattleDebugEnabled() && pid == 0 && firstSighting) {
+            char line[192];
+            snprintf(line, sizeof(line), "LiveRow host pid=%d slot=%d rosterUsed=%d rosterCharacter=%d engineCharacter=%d rowCharacter=%d",
+                     pid, sBattlePart.slot[pid], roster.used ? 1 : 0, roster.character, pl.characterId, row.character);
+            NetBattleLog(line);
+        }
         row.slot = sBattlePart.slot[pid];
         row.human = sBattlePart.human[pid];
         memcpy(row.name, sBattlePart.name[pid], kMaxNameLen);
@@ -1261,6 +1300,8 @@ void CollectRows(NetSession& net, RankRow (&rows)[kMaxPlayers], int& outCount) {
         }
         const bool puppet = (puppetMask >> pid) & 1u;
         const bool humanHere = pid == 0; // this machine's driver is always playerId 0
+        const uint8_t slot = humanHere ? localSlot : (uint8_t) (pid <= localSlot ? pid - 1 : pid);
+        const NetSlot& roster = net.Slot(slot);
         RankRow& row = rows[outCount++];
         // v11: currentRank is already host-authoritative on a client
         // (NetPuppet::ApplyHostRanks overwrites the engine's local sort with the
@@ -1269,15 +1310,18 @@ void CollectRows(NetSession& net, RankRow (&rows)[kMaxPlayers], int& outCount) {
         // in the same order, and the vanilla 1st/2nd HUD badge agrees too.
         row.rank = pl.currentRank;
         row.pid = pid;
-        row.character = (uint8_t) (pl.characterId & (kNumCharacters - 1));
+        // The roster is authoritative for a human's current selection. Engine
+        // character state can be stale after leaving/rehosting or before spawn.
+        row.character = roster.used && roster.character < kNumCharacters
+                            ? roster.character
+                            : (uint8_t) (pl.characterId & (kNumCharacters - 1));
         // Puppethood is about WHO REPLICATES the kart, not who owns the row: a
         // guest also puppet-drives the host's AI filler karts, so inferring
         // "human" from that made every filler read "Player" on a join while the
         // host (which drives its own fillers) correctly read "CPU". Ownership
         // comes from the roster: a row is human only if a player holds its slot.
-        const uint8_t slot = humanHere ? localSlot : (uint8_t) (pid <= localSlot ? pid - 1 : pid);
-        const char* nm = net.Slot(slot).name;
-        if ((puppet || humanHere) && net.Slot(slot).used && nm != nullptr && nm[0] != 0) {
+        const char* nm = roster.name;
+        if ((puppet || humanHere) && roster.used && nm != nullptr && nm[0] != 0) {
             row.human = true;
             strncpy(row.name, nm, kMaxNameLen - 1);
             row.name[kMaxNameLen - 1] = 0;

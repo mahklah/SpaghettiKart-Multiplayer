@@ -149,7 +149,7 @@ offline custom CC stays where it was. No save/restore dance around races.
 
 - `build_check.bat` -> `BUILD+SELFCHECK OK` (both gates, per the build note at the top
   of [`multiplayer-plan.md:3`](multiplayer-plan.md:3)).
-- Both instanced builds from [`netplay/classic_pair.bat`](../netplay/classic_pair.bat)
+- Both instanced builds from [`netplay/pair.bat`](../netplay/pair.bat)
   must report the same `kProtocolVersion`; an old peer must be rejected, not
   silently misparsed.
 - Rig pass: host sets 200 CC -> straight-line speed is equal on both machines; host

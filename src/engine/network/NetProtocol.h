@@ -44,8 +44,10 @@ constexpr uint16_t kDefaultPort = 23516;
 // v31: BattleOverPayload also carries remaining balloons for each result card.
 // v32: mixed Grand Prix entries carry Battle timer and result-entry metadata.
 // v33: GP results carry per-character lap times and Battle statistics.
-// v34: classic-only wire format; retired the alternate simulation path.
-constexpr uint8_t kProtocolVersion = 34;
+// v34: single-simulation wire format; retired the alternate simulation path.
+// v35: Grand Prix results replicate the remaining time until the next track for
+// the results-screen countdown on clients as well as the host.
+constexpr uint8_t kProtocolVersion = 35;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -703,6 +705,9 @@ struct ResultPayload {
     // puppets. Zero means that the kart did not complete that lap/race.
     uint32_t totalTimeCs[kNumCharacters];
     uint32_t lapTimeCs[kNumCharacters][3];
+    // v35: remaining results time before the next Grand Prix track starts.
+    // Replayed results update this value so late joiners do not restart it.
+    uint16_t nextRaceSeconds;
 };
 
 // ---- Netplay Grand Prix (v13) ------------------------------------------------
@@ -1356,6 +1361,7 @@ inline void Write(ByteWriter& w, const ResultPayload& p) {
             w.u32(p.lapTimeCs[c][lap]);
         }
     }
+    w.u16(p.nextRaceSeconds);
 }
 inline void Read(ByteReader& r, ResultPayload& p) {
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
@@ -1373,6 +1379,7 @@ inline void Read(ByteReader& r, ResultPayload& p) {
             p.lapTimeCs[c][lap] = r.u32();
         }
     }
+    p.nextRaceSeconds = r.u16();
 }
 
 inline void Write(ByteWriter& w, const GpStartPayload& p) {

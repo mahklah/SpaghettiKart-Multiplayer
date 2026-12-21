@@ -15,7 +15,14 @@ void CleanActors() {
         auto* act = actor->get(); // Get a mutable copy
         if (act->bPendingDestroy) {
             if (act->IsMod()) { // C++ actor
-                actor = GetWorld()->Actors.erase(actor); // Remove from container
+                // C callers keep numeric indices into this deque. Replace the
+                // object with an inert placeholder instead of erasing it, or
+                // every later actor index shifts and stale indices can crash.
+                auto replacement = std::make_unique<AActor>();
+                replacement->Flags = 0;
+                replacement->Type = 0;
+                actor->swap(replacement);
+                ++actor;
             } else { // Old C actor
                 act->Flags = 0;
                 act->Type = 0;

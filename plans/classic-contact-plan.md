@@ -331,7 +331,7 @@ printed per machine.
 
 ## Phase A — measure (rig; build A0 first)
 
-1. Launch [`netplay/classic_pair.bat`](../netplay/classic_pair.bat) (both instances
+1. Launch [`netplay/pair.bat`](../netplay/pair.bat) (both instances
    already pass `--puppetdebug` and `--60hz`).
 2. Drive ~90 s, note the **absolute wall-clock time** on flip, change
    Developer ▸ "Remote Kart Follow" from 75 to 100, drive ~90 s.

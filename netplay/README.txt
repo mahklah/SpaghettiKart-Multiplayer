@@ -3,18 +3,18 @@ Netplay test launchers - the ONLY supported way to start a test session
 
 Double-click one of these. Each one first syncs its own instance folder
 (./host or ./client: exe + mk64.o2r + spaghetti.o2r + config.yml, only what
-changed since last time) and then launches classic netplay. Each machine runs
+changed since last time) and then launches netplay. Each machine runs
 its own kart locally.
 
 One click, both games on THIS machine (host first, client 2 s later):
-    classic_pair.bat     -> host_classic + client_classic, no typing. Each machine
+    pair.bat             -> host + client, no typing. Each machine
                             simulates its own kart, so steering is local, while
                             the host stays authoritative for item rolls, ranks
                             and race end.
 
 Two instances on ONE machine, if you prefer to start them separately:
-    host_classic.bat     -> netplay\host    (host)
-    client_classic.bat   -> netplay\client  (guest, joins 127.0.0.1)
+    host.bat             -> netplay\host    (host)
+    client.bat           -> netplay\client  (guest, joins 127.0.0.1)
 
 FIXED race pacing: while a net race runs, every machine pins itself to exactly
 60 logic steps per wall-clock second, regardless of its own Current FPS,
@@ -44,8 +44,8 @@ override and restores it at race end).
 
 Two machines: copy this whole netplay folder to the other PC (it carries its
 own exe and assets, nothing else is needed) and run there instead:
-    host_classic.bat               on machine A
-    client_classic.bat  <A's IP>   on machine B
+    host.bat                       on machine A
+    client.bat  <A's IP>           on machine B
 Both must run the SAME build and protocol version; the bats sync from
 c:\AI\Games\SpaghettiKart, so
 edit SK_ROOT in common.bat if that ever moves.
@@ -61,7 +61,7 @@ inside the instance folder because the game resolves everything relative to the
 current working directory, which the bats set to the instance folder.)
 
 Where to look while testing:
-  * --puppetdebug is on in both classic bats: every logic tick each machine logs,
+  * --puppetdebug is on in both launchers: every logic tick each machine logs,
     per remote kart, distance/angle from the camera, interpolation error and
     the AGE of the newest snapshot. A growing age means that kart's snapshots
     are not arriving. The probe's cull= column is always 0: this build has no
