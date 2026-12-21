@@ -40,6 +40,17 @@ static void TestRoundTrips() {
     assert(h2.protocol == kProtocolVersion);
     assert(h2.modsetHash == 0xDEADBEEF);
 
+    // Rejoin reuses the existing Select packet to prefer the saved character.
+    // The host remains authoritative and rejects a character already claimed.
+    SelectPayload select{ 6 };
+    auto selectBytes = Pack(PacketType::Select, select);
+    FrameHeader selectHeader{};
+    assert(ParseHeader(selectBytes.data(), selectBytes.size(), selectHeader));
+    assert(selectHeader.type == PacketType::Select);
+    SelectPayload select2{};
+    assert(UnpackPayload(selectBytes.data() + kHeaderSize, selectHeader.len, select2));
+    assert(select2.character == 6);
+
     StatePayload s{ 3, 2, 7, 0b101, 0x2A, 0x60, -12345, 18000, -7, ToFix16(-314.15f), ToFix16(25.5f),
                     ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x03, 0x09, 4, -7000, -900, 2, 0x64, 4096 };
     auto sb = Pack(PacketType::State, s);

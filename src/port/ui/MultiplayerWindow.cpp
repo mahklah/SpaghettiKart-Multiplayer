@@ -20,6 +20,10 @@
 #include "port/Game.h" // gTrackRegistry
 #include "port/ui/PortMenu.h"
 
+extern "C" {
+#include "update_objects.h"
+}
+
 extern "C" int NetBattleDebugEnabled(void);
 extern "C" void NetBattleLog(const char* line);
 
@@ -165,13 +169,58 @@ float DrawTrackPreview(const TrackInfo* info, float maxHeight, const ImVec2* pos
     return image.size.x;
 }
 
+TrackPreviewImage LoadCharacterPreview(int character, float maxHeight, float maxWidth) {
+    TrackPreviewImage result;
+    if (character < 0 || character >= kNumCharacters || maxHeight <= 0.0f) {
+        return result;
+    }
+
+    auto context = Ship::Context::GetRawInstance();
+    if (context == nullptr || context->GetResourceManager() == nullptr) {
+        return result;
+    }
+    auto fast3dGui = std::dynamic_pointer_cast<Fast::Fast3dGui>(context->GetWindow()->GetGui());
+    if (fast3dGui == nullptr) {
+        return result;
+    }
+
+    const std::string cacheName = "character-preview:" + std::to_string(character);
+    if (!fast3dGui->HasTextureByName(cacheName)) {
+        const char* portrait = reinterpret_cast<const char*>(gPortraitTextures[character]);
+        const char* palette = reinterpret_cast<const char*>(gPortraitTLUTs[character]);
+        if (portrait == nullptr || palette == nullptr) {
+            return result;
+        }
+        auto texture = std::dynamic_pointer_cast<Fast::Texture>(
+            context->GetResourceManager()->LoadResource(portrait, true));
+        if (texture != nullptr) {
+            fast3dGui->LoadGuiTexture(cacheName, *texture, palette);
+        }
+    }
+
+    if (!fast3dGui->HasTextureByName(cacheName)) {
+        return result;
+    }
+    result.texture = fast3dGui->GetTextureByName(cacheName);
+    result.size = fast3dGui->GetTextureSize(cacheName);
+    if (result.texture == 0 || result.size.x <= 0.0f || result.size.y <= 0.0f) {
+        return TrackPreviewImage{};
+    }
+    float scale = maxHeight / result.size.y;
+    if (maxWidth > 0.0f) {
+        scale = std::min(scale, maxWidth / result.size.x);
+    }
+    result.size = ImVec2(result.size.x * scale, result.size.y * scale);
+    return result;
+}
+
 char sPlayerName[kMaxNameLen] = "Player";
 char sHostIp[64] = "127.0.0.1";
 int sPort = (int) kDefaultPort;
 
 // Grand Prix setup lives in the same config file as the rest of this page
 // (spaghettify.cfg.json): the track list as gMultiplayer.GpTrack0..7 plus the
-// finish-line timer. The list is stored positionally and sorted alphabetically.
+// finish-line timer. Slots preserve the host's selection and reordering sequence.
 std::string GpTrackKey(size_t index) {
     return std::string("gMultiplayer.GpTrack") + std::to_string(index);
 }
@@ -190,16 +239,6 @@ void SaveGpTrackList(const std::vector<uint32_t>& tracks) {
     CVarSave();
 }
 
-std::string TrackNameForHash(uint32_t hash);
-
-void SortGpTrackList(std::vector<uint32_t>& tracks) {
-    std::sort(tracks.begin(), tracks.end(), [](uint32_t a, uint32_t b) {
-        const std::string nameA = TrackNameForHash(a);
-        const std::string nameB = TrackNameForHash(b);
-        return nameA != nameB ? nameA < nameB : a < b;
-    });
-}
-
 // Reads the positional slots back in order. Hashes are stored as signed integers
 // (the CVar bridge has no unsigned type); the round trip preserves the bit pattern.
 std::vector<uint32_t> LoadGpTrackList() {
@@ -210,7 +249,6 @@ std::vector<uint32_t> LoadGpTrackList() {
             tracks.push_back((uint32_t) hash);
         }
     }
-    SortGpTrackList(tracks);
     return tracks;
 }
 
@@ -354,6 +392,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
         }
         const uint8_t localSlot = net.LocalSlot();
         int localCharacter = 0;
+        const float rosterPortraitSize = 40.0f * ImGui::GetIO().FontGlobalScale;
         for (uint8_t i = 0; i < kMaxPlayers; i++) {
             const auto& slot = net.Slot(i);
             if (!slot.used) {
@@ -362,7 +401,15 @@ void DrawSessionWidgets(WidgetInfo& info) {
             if (i == localSlot) {
                 localCharacter = slot.character;
             }
-            ImGui::Text("  %s - %s%s", slot.name, CharacterName(slot.character),
+            const TrackPreviewImage portrait = LoadCharacterPreview(slot.character, rosterPortraitSize, rosterPortraitSize);
+            if (portrait.texture != 0) {
+                ImGui::Image(portrait.texture, portrait.size);
+                ImGui::SameLine();
+            } else {
+                ImGui::Text("  ");
+                ImGui::SameLine();
+            }
+            ImGui::Text("%s - %s%s", slot.name, CharacterName(slot.character),
                         i == localSlot ? "  (you)" : "");
         }
         ImGui::TextUnformatted(net.StatusMessage());
@@ -405,14 +452,19 @@ void DrawSessionWidgets(WidgetInfo& info) {
             }
             if (!sCharRestored) {
                 sCharRestored = true;
-                const int saved = (int) CVarGetInteger("gMultiplayer.Character", -1);
-                if (saved >= 0 && saved < kNumCharacters &&
-                    !net.IsCharacterTaken((uint8_t) saved, localSlot)) {
-                    net.SetCharacter((uint8_t) saved);
+                // Clients request their saved character in HandleWelcome after
+                // the host assigns the slot. The host still restores its own pick
+                // here; doing both on clients would duplicate the rejoin request.
+                if (net.GetRole() == Role::Host) {
+                    const int saved = (int) CVarGetInteger("gMultiplayer.Character", -1);
+                    if (saved >= 0 && saved < kNumCharacters &&
+                        !net.IsCharacterTaken((uint8_t) saved, localSlot)) {
+                        net.SetCharacter((uint8_t) saved);
+                    }
                 }
             }
-            // Character combo: entries other players hold are disabled, so two
-            // players can never race as the same character.
+            // Character tiles: entries other players hold stay disabled, and the
+            // lobby keeps its single-choice character selection.
             bool taken[kNumCharacters];
             for (int c = 0; c < kNumCharacters; c++) {
                 taken[c] = net.IsCharacterTaken((uint8_t) c, localSlot);
@@ -424,22 +476,56 @@ void DrawSessionWidgets(WidgetInfo& info) {
             if (!anyAvailable) {
                 ImGui::TextDisabled("All characters are taken");
             } else {
-                const std::string preview = CharacterName((uint8_t) localCharacter);
-                if (ImGui::BeginCombo("Character", preview.c_str())) {
-                    for (int c = 0; c < kNumCharacters; c++) {
-                        ImGui::BeginDisabled(taken[c]);
-                        if (ImGui::Selectable(kCharacters[c], c == localCharacter)) {
-                            net.SetCharacter((uint8_t) c);
-                            CVarSetInteger("gMultiplayer.Character", c);
-                            CVarSave();
+                if (ImGui::Button("Choose character")) {
+                    ImGui::OpenPopup("Character tiles");
+                }
+                if (ImGui::BeginPopup("Character tiles")) {
+                    const float tileWidth = 140.0f * ImGui::GetIO().FontGlobalScale;
+                    const float imageHeight = 96.0f * ImGui::GetIO().FontGlobalScale;
+                    const float tileHeight = imageHeight + ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f;
+                    if (ImGui::BeginTable("CharacterTiles", 4)) {
+                        for (int c = 0; c < kNumCharacters; c++) {
+                            if (!ImGui::TableNextColumn()) {
+                                continue;
+                            }
+                            const bool selected = c == localCharacter;
+                            const std::string label = std::string(kCharacters[c]) + (taken[c] ? " [taken]" : "");
+                            ImGui::PushID(c);
+                            ImGui::BeginDisabled(taken[c]);
+                            if (ImGui::Selectable("##character", selected, ImGuiSelectableFlags_NoAutoClosePopups,
+                                                  ImVec2(tileWidth, tileHeight))) {
+                                if (net.SetCharacter((uint8_t) c)) {
+                                    CVarSetInteger("gMultiplayer.Character", c);
+                                    CVarSave();
+                                }
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s", taken[c] ? "Taken by another player" : kCharacters[c]);
+                            }
+                            const ImVec2 tileMin = ImGui::GetItemRectMin();
+                            const ImVec2 tileMax = ImGui::GetItemRectMax();
+                            const TrackPreviewImage preview = LoadCharacterPreview(c, imageHeight, tileWidth);
+                            if (preview.texture != 0) {
+                                const float imageX = tileMin.x + (tileWidth - preview.size.x) * 0.5f;
+                                ImGui::GetWindowDrawList()->AddImage(
+                                    preview.texture, ImVec2(imageX, tileMin.y),
+                                    ImVec2(imageX + preview.size.x, tileMin.y + preview.size.y));
+                            }
+                            ImGui::GetWindowDrawList()->AddText(
+                                ImGui::GetFont(), ImGui::GetFontSize(),
+                                ImVec2(tileMin.x, tileMin.y + imageHeight), ImGui::GetColorU32(ImGuiCol_Text),
+                                label.c_str(), label.c_str() + label.size(), tileWidth);
+                            if (selected) {
+                                ImGui::GetWindowDrawList()->AddRect(
+                                    tileMin, tileMax, ImGui::GetColorU32(ImGuiCol_ButtonActive), 0.0f, 0,
+                                    3.0f * ImGui::GetIO().FontGlobalScale);
+                            }
+                            ImGui::PopID();
                         }
-                        if (taken[c]) {
-                            ImGui::SameLine(140);
-                            ImGui::TextDisabled("taken");
-                        }
-                        ImGui::EndDisabled();
+                        ImGui::EndTable();
                     }
-                    ImGui::EndCombo();
+                    ImGui::EndPopup();
                 }
             }
 
@@ -543,7 +629,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                             net.CcSpeed() > 150.0f ? " [experimental]" : "");
             }
 
-            // Grand Prix map list: host builds up to kMaxGpTracks alphabetically.
+            // Grand Prix map list: host preserves selection order up to kMaxGpTracks.
             // Guests get the frozen sequence with GpStart, so it is host-only UI here.
             if (net.GetRole() == Role::Host) {
                 static std::vector<uint32_t> sGpTracks;
@@ -586,6 +672,26 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                     ImGui::TextUnformatted(rowLabel);
                     ImGui::SameLine();
+                    ImGui::BeginDisabled(i == 0);
+                    if (ImGui::SmallButton("Up")) {
+                        std::swap(sGpTracks[i - 1], sGpTracks[i]);
+                        SaveGpTrackList(sGpTracks);
+                        ImGui::EndDisabled();
+                        ImGui::PopID();
+                        break;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(i + 1 >= sGpTracks.size());
+                    if (ImGui::SmallButton("Down")) {
+                        std::swap(sGpTracks[i], sGpTracks[i + 1]);
+                        SaveGpTrackList(sGpTracks);
+                        ImGui::EndDisabled();
+                        ImGui::PopID();
+                        break;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
                     if (ImGui::SmallButton("X")) {
                         sGpTracks.erase(sGpTracks.begin() + i);
                         SaveGpTrackList(sGpTracks);
@@ -594,10 +700,11 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                     ImGui::PopID();
                 }
-                if ((int) sGpTracks.size() < kMaxGpTracks) {
-                    if (ImGui::BeginCombo("Add track", "+")) {
-                        // Keep the picker and the selected list alphabetized, with
-                        // Battle maps visibly tagged in both.
+                {
+                    if (ImGui::Button("Add tracks")) {
+                        ImGui::OpenPopup("Track tiles");
+                    }
+                    if (ImGui::BeginPopup("Track tiles")) {
                         std::vector<const TrackInfo*> choices;
                         for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
                             if (info && info->ResourceName != "mk:podium_ceremony") {
@@ -607,29 +714,62 @@ void DrawSessionWidgets(WidgetInfo& info) {
                         std::sort(choices.begin(), choices.end(), [](const TrackInfo* a, const TrackInfo* b) {
                             return a->Name < b->Name;
                         });
-                        for (const TrackInfo* info : choices) {
-                            std::string label = info->Name + (info->Battle ? " [battle]" : "");
-                            const uint32_t hash = Fnv1a(info->ResourceName.c_str());
-                            ImGui::PushID(info->ResourceName.c_str());
-                            const TrackPreviewImage preview = LoadTrackPreview(info, previewHeight, previewMaxWidth);
-                            const float gap = preview.texture != 0 ? 8.0f : 0.0f;
-                            const float buttonWidth = std::max(1.0f, contentWidth - preview.size.x - gap);
-                            // Keep the label on the selectable itself. The preview is
-                            // placed to its right so it cannot hide or cover the text.
-                            const bool selected = ImGui::Selectable(label.c_str(), false, 0,
-                                                                    ImVec2(buttonWidth, previewHeight));
-                            if (preview.texture != 0) {
-                                ImGui::SameLine();
-                                ImGui::Image(preview.texture, preview.size);
+                        const float tileWidth = 180.0f * ImGui::GetIO().FontGlobalScale;
+                        const float imageHeight = 100.0f * ImGui::GetIO().FontGlobalScale;
+                        const float tileHeight = imageHeight + ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f;
+                        const int columns = 4;
+                        if (ImGui::BeginTable("TrackTiles", columns)) {
+                            for (const TrackInfo* info : choices) {
+                                if (!ImGui::TableNextColumn()) {
+                                    continue;
+                                }
+                                const uint32_t hash = Fnv1a(info->ResourceName.c_str());
+                                const bool selected = std::find(sGpTracks.begin(), sGpTracks.end(), hash) != sGpTracks.end();
+                                const std::string label = info->Name + (info->Battle ? " [battle]" : "");
+                                ImGui::PushID(info->ResourceName.c_str());
+                                ImGui::BeginDisabled(!selected && (int) sGpTracks.size() >= kMaxGpTracks);
+                                if (ImGui::Selectable("##tile", selected, ImGuiSelectableFlags_NoAutoClosePopups,
+                                                      ImVec2(tileWidth, tileHeight))) {
+                                    bool changed = false;
+                                    if (selected) {
+                                        sGpTracks.erase(std::remove(sGpTracks.begin(), sGpTracks.end(), hash), sGpTracks.end());
+                                        changed = true;
+                                    } else if ((int) sGpTracks.size() < kMaxGpTracks &&
+                                               std::find(sGpTracks.begin(), sGpTracks.end(), hash) == sGpTracks.end()) {
+                                        sGpTracks.push_back(hash);
+                                        changed = true;
+                                    }
+                                    if (changed) {
+                                        SaveGpTrackList(sGpTracks);
+                                    }
+                                }
+                                ImGui::EndDisabled();
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("%s", info->Name.c_str());
+                                }
+                                const ImVec2 tileMin = ImGui::GetItemRectMin();
+                                const ImVec2 tileMax = ImGui::GetItemRectMax();
+                                const TrackPreviewImage preview = LoadTrackPreview(info, imageHeight, tileWidth);
+                                if (preview.texture != 0) {
+                                    ImGui::GetWindowDrawList()->AddImage(
+                                        preview.texture, tileMin,
+                                        ImVec2(tileMin.x + preview.size.x, tileMin.y + preview.size.y));
+                                }
+                                ImGui::GetWindowDrawList()->AddText(
+                                    ImGui::GetFont(), ImGui::GetFontSize(),
+                                    ImVec2(tileMin.x, tileMin.y + imageHeight), ImGui::GetColorU32(ImGuiCol_Text),
+                                    label.c_str(), label.c_str() + label.size(), tileWidth);
+                                if (selected) {
+                                    const float borderWidth = 3.0f * ImGui::GetIO().FontGlobalScale;
+                                    ImGui::GetWindowDrawList()->AddRect(
+                                        tileMin, tileMax, ImGui::GetColorU32(ImGuiCol_ButtonActive), 0.0f, 0,
+                                        borderWidth);
+                                }
+                                ImGui::PopID();
                             }
-                            ImGui::PopID();
-                            if (selected) {
-                                sGpTracks.push_back(hash);
-                                SortGpTrackList(sGpTracks);
-                                SaveGpTrackList(sGpTracks);
-                            }
+                            ImGui::EndTable();
                         }
-                        ImGui::EndCombo();
+                        ImGui::EndPopup();
                     }
                 }
                 // Normal races keep the finish-line window. Battle entries use
