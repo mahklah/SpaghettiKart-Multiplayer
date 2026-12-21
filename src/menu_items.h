@@ -797,7 +797,7 @@ extern MenuTexture* D_800E7D0C[];
 extern MkAnimation* D_800E7D34[];
 extern MenuTexture* gMenuTexturesBackground[];
 extern MenuTexture* D_800E7D54[];
-extern MenuTexture* D_800E7D74[];
+extern MenuTexture* D_800E7D74[20];
 extern MenuTexture* D_800E7DC4[];
 extern MkAnimation* D_800E7E14[];
 extern MkAnimation* D_800E7E20[];

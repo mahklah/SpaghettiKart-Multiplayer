@@ -9,8 +9,14 @@
 #include <string>
 #include <vector>
 
+#include <fast/Fast3dGui.h>
+#include <ship/Context.h>
+#include <ship/resource/ResourceManager.h>
+#include <ship/window/gui/resource/GuiTexture.h>
+
 #include "engine/network/NetProtocol.h"
 #include "engine/network/NetSession.h"
+#include "menu_items.h"
 #include "port/Game.h" // gTrackRegistry
 #include "port/ui/PortMenu.h"
 
@@ -35,6 +41,129 @@ using SK::Net::Role;
 using SK::Net::SessionState;
 using SK::Net::GameMode;
 using SK::Net::IsBattleArenaHash;
+
+const char* TrackPreviewResource(const TrackInfo* info) {
+    // Built-in tracks are registered in the same order as the original menu's
+    // preview table. Custom tracks receive later IDs and use minimap.png instead.
+    constexpr uint32_t kOriginalPreviewCount = 20;
+    if (info == nullptr || info->Id >= kOriginalPreviewCount ||
+        info->ResourceName.rfind("mk:", 0) != 0) {
+        return nullptr;
+    }
+    const MenuTexture* preview = D_800E7D74[info->Id];
+    if (preview == nullptr || preview->textureData == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<const char*>(preview->textureData);
+}
+
+const TrackInfo* FindTrackInfo(uint32_t hash) {
+    for (const TrackInfo* info : gTrackRegistry.GetAllInfo()) {
+        if (info != nullptr && Fnv1a(info->ResourceName.c_str()) == hash) {
+            return info;
+        }
+    }
+    return nullptr;
+}
+
+struct TrackPreviewImage {
+    ImTextureID texture = 0;
+    ImVec2 size = ImVec2(0.0f, 0.0f);
+};
+
+TrackPreviewImage LoadTrackPreview(const TrackInfo* info, float maxHeight, float maxWidth = 0.0f) {
+    TrackPreviewImage result;
+    if (info == nullptr || maxHeight <= 0.0f) {
+        return result;
+    }
+
+    auto context = Ship::Context::GetRawInstance();
+    if (context == nullptr) {
+        return result;
+    }
+    auto gui = context->GetWindow()->GetGui();
+    auto fast3dGui = std::dynamic_pointer_cast<Fast::Fast3dGui>(gui);
+    if (fast3dGui == nullptr) {
+        return result;
+    }
+    auto resources = context->GetResourceManager();
+    if (resources == nullptr) {
+        return result;
+    }
+
+    const char* preview = TrackPreviewResource(info);
+    std::string cacheName;
+    if (preview != nullptr) {
+        cacheName = std::string("track-preview:") + preview;
+    } else if (!info->Path.empty()) {
+        cacheName = "track-preview:" + info->Path + "/minimap.png";
+    } else {
+        return result;
+    }
+
+    // Avoid resource work on every frame once the GUI texture is cached.
+    if (!fast3dGui->HasTextureByName(cacheName)) {
+        if (preview != nullptr) {
+            auto texture = std::dynamic_pointer_cast<Fast::Texture>(resources->LoadResource(preview, true));
+            if (texture != nullptr) {
+                fast3dGui->LoadGuiTexture(cacheName, *texture);
+            }
+        } else {
+            const std::string imagePath = info->Path + "/minimap.png";
+            auto archives = resources->GetArchiveManager();
+            if (archives != nullptr && archives->HasFile(imagePath)) {
+                auto archive = archives->GetArchiveFromFile(imagePath);
+                if (archive != nullptr) {
+                    auto initData = std::make_shared<Ship::ResourceInitData>();
+                    initData->Parent = archive;
+                    initData->Format = RESOURCE_FORMAT_BINARY;
+                    initData->Type = RESOURCE_TYPE_GUI_TEXTURE;
+                    initData->ResourceVersion = 0;
+                    initData->Path = imagePath;
+                    auto image = std::dynamic_pointer_cast<Ship::GuiTexture>(
+                        resources->LoadResource(imagePath, true, initData));
+                    if (image != nullptr && image->Data != nullptr && image->Metadata.Width > 0 &&
+                        image->Metadata.Height > 0) {
+                        fast3dGui->LoadTextureFromResource(cacheName, image);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!fast3dGui->HasTextureByName(cacheName)) {
+        return result;
+    }
+    result.texture = fast3dGui->GetTextureByName(cacheName);
+    if (result.texture == 0) {
+        return TrackPreviewImage{};
+    }
+    result.size = fast3dGui->GetTextureSize(cacheName);
+    if (result.size.x <= 0.0f || result.size.y <= 0.0f) {
+        result.size = ImVec2(128.0f, 78.0f);
+    }
+    float scale = maxHeight / result.size.y;
+    if (maxWidth > 0.0f) {
+        scale = std::min(scale, maxWidth / result.size.x);
+    }
+    result.size = ImVec2(result.size.x * scale, result.size.y * scale);
+    return result;
+}
+
+float DrawTrackPreview(const TrackInfo* info, float maxHeight, const ImVec2* position = nullptr,
+                       float maxWidth = 0.0f) {
+    const TrackPreviewImage image = LoadTrackPreview(info, maxHeight, maxWidth);
+    if (image.texture == 0) {
+        return 0.0f;
+    }
+    if (position != nullptr) {
+        ImGui::GetWindowDrawList()->AddImage(image.texture, *position,
+                                             ImVec2(position->x + image.size.x, position->y + image.size.y));
+    } else {
+        ImGui::Image(image.texture, image.size);
+    }
+    return image.size.x;
+}
 
 char sPlayerName[kMaxNameLen] = "Player";
 char sHostIp[64] = "127.0.0.1";
@@ -149,8 +278,28 @@ uint32_t FirstTrackHashForMode(bool battle) {
     return 0;
 }
 
+bool DrawCompactSlider(const char* label, int32_t* value, int32_t min, int32_t max, const char* format) {
+    ImGui::PushID(label);
+    const int32_t previousValue = *value;
+    char valueText[64];
+    snprintf(valueText, sizeof(valueText), format, *value);
+    char labelText[128];
+    snprintf(labelText, sizeof(labelText), "%s: %s", label, valueText);
+    const float availableWidth = ImGui::GetContentRegionAvail().x;
+    const float labelWidth = ImGui::CalcTextSize(labelText).x;
+    const float sliderWidth = std::min(420.0f * ImGui::GetIO().FontGlobalScale,
+                                       std::max(120.0f, availableWidth - labelWidth - 16.0f));
+    ImGui::TextUnformatted(labelText);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(sliderWidth);
+    const bool changed = ImGui::SliderInt("##slider", value, min, max, "");
+    ImGui::PopID();
+    return changed || *value != previousValue;
+}
+
 void DrawSessionWidgets(WidgetInfo& info) {
     NetSession& net = NetSession::Instance();
+    const float contentWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     ImGuiIO& io = ImGui::GetIO();
     ImGui::PushItemWidth(250.0f * io.FontGlobalScale);
     LoadPersistentFields();
@@ -340,7 +489,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     cpus = freeRows;
                 }
                 ImGui::BeginDisabled(freeRows <= 0);
-                if (ImGui::SliderInt("CPU opponents", &cpus, 0, freeRows > 0 ? freeRows : 0)) {
+                if (DrawCompactSlider("CPU opponents", &cpus, 0, freeRows > 0 ? freeRows : 0, "%d")) {
                     net.SetCpuCount((uint8_t) cpus);
                     CVarSetInteger("gMultiplayer.CpuCount", cpus);
                     CVarSave();
@@ -417,6 +566,8 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                 }
                 ImGui::SeparatorText("Grand Prix");
+                const float previewHeight = std::max(32.0f, ImGui::GetFontSize() * 2.5f);
+                const float previewMaxWidth = std::max(32.0f, contentWidth * 0.20f);
                 // Iterate by index and break after the first removal: erasing shifts
                 // every later entry down into the slot still being visited, so the
                 // old loop skipped a row and drew ImGui::PopID without its PushID.
@@ -426,7 +577,14 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     if (IsBattleArenaHash(sGpTracks[i])) {
                         trackLabel += " [battle]";
                     }
-                    ImGui::Text("%d. %s", (int) i + 1, trackLabel.c_str());
+                    char rowLabel[128];
+                    snprintf(rowLabel, sizeof(rowLabel), "%d. %s", (int) i + 1, trackLabel.c_str());
+                    const float previewWidth = DrawTrackPreview(FindTrackInfo(sGpTracks[i]), previewHeight, nullptr,
+                                                                previewMaxWidth);
+                    if (previewWidth > 0.0f) {
+                        ImGui::SameLine();
+                    }
+                    ImGui::TextUnformatted(rowLabel);
                     ImGui::SameLine();
                     if (ImGui::SmallButton("X")) {
                         sGpTracks.erase(sGpTracks.begin() + i);
@@ -452,7 +610,20 @@ void DrawSessionWidgets(WidgetInfo& info) {
                         for (const TrackInfo* info : choices) {
                             std::string label = info->Name + (info->Battle ? " [battle]" : "");
                             const uint32_t hash = Fnv1a(info->ResourceName.c_str());
-                            if (ImGui::Selectable(label.c_str())) {
+                            ImGui::PushID(info->ResourceName.c_str());
+                            const TrackPreviewImage preview = LoadTrackPreview(info, previewHeight, previewMaxWidth);
+                            const float gap = preview.texture != 0 ? 8.0f : 0.0f;
+                            const float buttonWidth = std::max(1.0f, contentWidth - preview.size.x - gap);
+                            // Keep the label on the selectable itself. The preview is
+                            // placed to its right so it cannot hide or cover the text.
+                            const bool selected = ImGui::Selectable(label.c_str(), false, 0,
+                                                                    ImVec2(buttonWidth, previewHeight));
+                            if (preview.texture != 0) {
+                                ImGui::SameLine();
+                                ImGui::Image(preview.texture, preview.size);
+                            }
+                            ImGui::PopID();
+                            if (selected) {
                                 sGpTracks.push_back(hash);
                                 SortGpTrackList(sGpTracks);
                                 SaveGpTrackList(sGpTracks);
@@ -464,13 +635,13 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 // Normal races keep the finish-line window. Battle entries use
                 // this independent match clock instead.
                 int closeSecs = net.GpCloseSeconds();
-                if (ImGui::SliderInt("Finish-line timer (s)", &closeSecs, 30, 300, "%d s")) {
+                if (DrawCompactSlider("Finish-line timer", &closeSecs, 30, 300, "%d s")) {
                     net.SetGpCloseSeconds((uint16_t) closeSecs);
                     CVarSetInteger("gMultiplayer.GpCloseSeconds", closeSecs);
                     CVarSave();
                 }
                 int battleSecs = net.BattleSeconds();
-                if (ImGui::SliderInt("Battle timer (s)", &battleSecs, 30, 600, "%d s")) {
+                if (DrawCompactSlider("Battle timer", &battleSecs, 30, 600, "%d s")) {
                     net.SetBattleSeconds((uint16_t) battleSecs);
                     CVarSetInteger("gMultiplayer.BattleSeconds", battleSecs);
                     CVarSave();

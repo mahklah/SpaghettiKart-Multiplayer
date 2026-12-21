@@ -473,13 +473,18 @@ void Menu::Draw() {
 }
 
 void Menu::DrawElement() {
+    ImGuiStyle& style = ImGui::GetStyle();
+    const ImGuiStyle previousStyle = style;
+    const float previousFontGlobalScale = ImGui::GetIO().FontGlobalScale;
+
     for (auto& [reason, info] : disabledMap) {
         info.active = info.evaluation(info);
     }
     auto menuThemeIndex = static_cast<UIWidgets::Colors>(CVarGetInteger("gSettings.Menu.Theme", defaultThemeIndex));
 
-    windowHeight = ImGui::GetMainViewport()->WorkSize.y;
-    windowWidth = ImGui::GetMainViewport()->WorkSize.x;
+    auto applicationWindow = Ship::Context::GetRawInstance()->GetWindow();
+    windowHeight = static_cast<float>(applicationWindow->GetHeight());
+    windowWidth = static_cast<float>(applicationWindow->GetWidth());
     auto windowFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
     bool popout = CVarGetInteger("gSettings.Menu.Popout", 0) && allowPopout;
     if (popout) {
@@ -510,6 +515,8 @@ void Menu::DrawElement() {
             ImGui::PopStyleVar();
         }
         ImGui::End();
+        style = previousStyle;
+        ImGui::GetIO().FontGlobalScale = previousFontGlobalScale;
         return;
     }
     if (popped != popout) {
@@ -523,25 +530,33 @@ void Menu::DrawElement() {
         CVarSetFloat("gSettings.Menu.PoppedPos.y", poppedSize.y);
         CVarSave();
         ImGui::End();
+        style = previousStyle;
+        ImGui::GetIO().FontGlobalScale = previousFontGlobalScale;
         return;
     }
-    ImGui::PushFont(GameEngine::Instance->fontStandardLargest);
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = g.CurrentWindow;
-    ImGuiStyle& style = ImGui::GetStyle();
     windowHeight = window->WorkRect.GetHeight();
     windowWidth = window->WorkRect.GetWidth();
+    // Use 1280x720 as the design reference so larger displays get a visibly
+    // larger UI, not just a larger container. Keep small displays usable.
+    const float resolutionScale =
+        std::fmaxf(1.0f, std::fminf(windowWidth / 1280.0f, windowHeight / 720.0f));
+    uiScale = resolutionScale * CVarGetFloat("gSettings.Menu.Scale", 1.0f);
+    style.ScaleAllSizes(uiScale);
+    ImGui::GetIO().FontGlobalScale = uiScale;
+    ImGui::PushFont(GameEngine::Instance->fontStandardLargest);
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, style.FramePadding);
     const char* headerCvar = "gSettings.Menu.ActiveHeader";
     std::string headerIndex = CVarGetString(headerCvar, "Settings");
     ImVec2 pos = window->DC.CursorPos;
-    float centerX = pos.x + windowWidth / 2 - (style.ItemSpacing.x * (menuEntries.size() + 1));
+    float centerX = window->WorkRect.GetCenter().x - (style.ItemSpacing.x * (menuEntries.size() + 1));
     std::vector<ImVec2> headerSizes;
     float headerWidth = style.ItemSpacing.x;
     bool headerSearch = !CVarGetInteger("gSettings.Menu.SidebarSearch", 0);
     if (headerSearch) {
-        headerWidth += 200.0f + style.ItemSpacing.x + style.FramePadding.x;
+        headerWidth += 200.0f * uiScale + style.ItemSpacing.x + style.FramePadding.x;
     }
     for (auto& label : menuOrder) {
         ImVec2 size = ImGui::CalcTextSize(label.c_str());
@@ -552,24 +567,11 @@ void Menu::DrawElement() {
         }
     }
 
-    ImVec2 menuSize = { std::fminf(1280, windowWidth), std::fminf(800, windowHeight) };
-    UIWidgets::MenuExtent menuExtent = static_cast<UIWidgets::MenuExtent>(
-        CVarGetInteger("gSettings.Menu.Extent", UIWidgets::MenuExtent::Condensed)
-    );
-
-    if (menuExtent == UIWidgets::MenuExtent::Stretched) {
-        menuSize = { 0.9f * windowWidth, 0.9f * windowHeight };
-        uiScale = CVarGetFloat("gSettings.Menu.Scale", 1.0f);
-    } else {
-        uiScale = 1.0f; // Scaling doesn't play nice with condensed menu
-    }
-    ImGuiIO& io = ImGui::GetIO();
-    io.FontGlobalScale = uiScale;
-
-    pos += window->WorkRect.GetSize() / 2 - menuSize / 2;
+    // Fill the actual overlay viewport while the complete UI uses the same scale.
+    ImVec2 menuSize = window->WorkRect.GetSize();
+    pos = window->WorkRect.Min;
     ImGui::SetNextWindowPos(pos);
-    ImGui::BeginChild("Menu Block", menuSize,
-                      ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
+    ImGui::BeginChild("Menu Block", menuSize, ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar);
 
     std::unordered_map<std::string, SidebarEntry>* sidebar;
@@ -646,11 +648,11 @@ void Menu::DrawElement() {
         auto color = UIWidgets::ColorValues.at(menuThemeIndex);
         color.w = 0.2f;
         ImGui::PushStyleColor(ImGuiCol_FrameBg, color);
-        menuSearch.Draw("##search", 200.0f);
+        menuSearch.Draw("##search", 200.0f * uiScale);
         menuSearchText = menuSearch.InputBuf;
         menuSearchText.erase(std::remove(menuSearchText.begin(), menuSearchText.end(), ' '), menuSearchText.end());
         if (menuSearchText.length() < 1) {
-            ImGui::SameLine(headerWidth - 200.0f + style.ItemSpacing.x);
+            ImGui::SameLine(headerWidth - 200.0f * uiScale + style.ItemSpacing.x);
             ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 0.4f), "Search...");
         }
         ImGui::PopStyleColor();
@@ -696,8 +698,8 @@ void Menu::DrawElement() {
     float sectionCenterX = pos.x + (sidebarWidth / 2);
     float topY = pos.y;
     ImGui::SetNextWindowSizeConstraints({ sidebarWidth, 0 }, { sidebarWidth, columnHeight });
-    ImGui::BeginChild((menuEntries.at(headerIndex).label + " Section").c_str(), { sidebarWidth, columnHeight * 3 },
-                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize, ImGuiWindowFlags_NoTitleBar);
+    ImGui::BeginChild((menuEntries.at(headerIndex).label + " Section").c_str(), { sidebarWidth, columnHeight },
+                      ImGuiChildFlags_None, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysVerticalScrollbar);
     for (auto& sidebarLabel : menuEntries.at(headerIndex).sidebarOrder) {
         std::string nextIndex = "";
         UIWidgets::PushStyleButton(menuThemeIndex);
@@ -740,8 +742,8 @@ void Menu::DrawElement() {
     if (!useColumns || (headerSearch && menuSearchText.length() > 0)) {
         ImGui::SameLine();
         ImGui::SetNextWindowSizeConstraints({ sectionWidth, 0 }, { sectionWidth, columnHeight });
-        ImGui::BeginChild(sectionMenuId.c_str(), { sectionWidth, windowHeight * 4 }, ImGuiChildFlags_AutoResizeY,
-                          ImGuiWindowFlags_NoTitleBar);
+        ImGui::BeginChild(sectionMenuId.c_str(), { sectionWidth, columnHeight }, ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysVerticalScrollbar);
     }
     if (headerSearch && menuSearchText.length() > 0) {
         uint32_t searchCount = DrawSearchResults(menuSearchText);
@@ -772,15 +774,15 @@ void Menu::DrawElement() {
             std::string sectionId = fmt::format("{} Column {}", sectionMenuId, i);
             if (useColumns) {
                 ImGui::SetNextWindowSizeConstraints({ columnWidth, 0 }, { columnWidth, columnHeight });
-                ImGui::BeginChild(sectionId.c_str(), { columnWidth, windowHeight * 4 }, ImGuiChildFlags_AutoResizeY,
-                                  ImGuiWindowFlags_NoTitleBar);
+                ImGui::BeginChild(sectionId.c_str(), { columnWidth, columnHeight }, ImGuiChildFlags_None,
+                                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysVerticalScrollbar);
             }
             // for (auto& entryName : sidebar->at(sectionIndex).sidebarOrder) {
-            style.ItemSpacing.y = 12;
+            style.ItemSpacing.y = 12.0f * uiScale;
             for (auto& entry : sidebar->at(sectionIndex).columnWidgets.at(i)) {
                 MenuDrawItem(entry, 90 / sidebar->at(sectionIndex).columnCount, menuThemeIndex);
             }
-            style.ItemSpacing.y = 4; // original height
+            style.ItemSpacing.y = 4.0f * uiScale; // original height
             //}
             if (useColumns) {
                 ImGui::EndChild();
@@ -805,5 +807,8 @@ void Menu::DrawElement() {
         poppedPos = ImGui::GetWindowPos();
     }
     ImGui::End();
+    // Restore the prior style so this never accumulates frame over frame.
+    style = previousStyle;
+    ImGui::GetIO().FontGlobalScale = previousFontGlobalScale;
 }
 } // namespace Ship
