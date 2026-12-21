@@ -51,6 +51,16 @@ static void TestRoundTrips() {
     assert(UnpackPayload(selectBytes.data() + kHeaderSize, selectHeader.len, select2));
     assert(select2.character == 6);
 
+    // Running-game rejoin chooses a takeover row through the existing packet.
+    TakeoverPayload takeover{ 5 };
+    auto takeoverBytes = Pack(PacketType::Takeover, takeover);
+    FrameHeader takeoverHeader{};
+    assert(ParseHeader(takeoverBytes.data(), takeoverBytes.size(), takeoverHeader));
+    assert(takeoverHeader.type == PacketType::Takeover);
+    TakeoverPayload takeover2{};
+    assert(UnpackPayload(takeoverBytes.data() + kHeaderSize, takeoverHeader.len, takeover2));
+    assert(takeover2.slot == 5);
+
     StatePayload s{ 3, 2, 7, 0b101, 0x2A, 0x60, -12345, 18000, -7, ToFix16(-314.15f), ToFix16(25.5f),
                     ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x03, 0x09, 4, -7000, -900, 2, 0x64, 4096 };
     auto sb = Pack(PacketType::State, s);

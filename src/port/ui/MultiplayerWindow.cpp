@@ -335,6 +335,85 @@ bool DrawCompactSlider(const char* label, int32_t* value, int32_t min, int32_t m
     return changed || *value != previousValue;
 }
 
+int DrawCharacterPicker(NetSession& net, int localCharacter, const bool disabled[kNumCharacters],
+                        const uint8_t* takeoverSlots, const char* emptyMessage) {
+    bool anyAvailable = false;
+    for (int c = 0; c < kNumCharacters; c++) {
+        anyAvailable |= !disabled[c];
+    }
+    if (!anyAvailable) {
+        ImGui::TextDisabled("%s", emptyMessage);
+        return localCharacter;
+    }
+    const TrackPreviewImage selectedPreview =
+        LoadCharacterPreview(localCharacter, 64.0f * ImGui::GetIO().FontGlobalScale,
+                             64.0f * ImGui::GetIO().FontGlobalScale);
+    if (selectedPreview.texture != 0) {
+        ImGui::Image(selectedPreview.texture, selectedPreview.size);
+        ImGui::SameLine();
+    }
+    ImGui::Text("%s selected", kCharacters[localCharacter]);
+    if (ImGui::Button("Choose character")) {
+        ImGui::OpenPopup("Character tiles");
+    }
+    if (!ImGui::BeginPopup("Character tiles")) {
+        return localCharacter;
+    }
+    const float tileWidth = 140.0f * ImGui::GetIO().FontGlobalScale;
+    const float imageHeight = 96.0f * ImGui::GetIO().FontGlobalScale;
+    const float tileHeight = imageHeight + ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f;
+    if (ImGui::BeginTable("CharacterTiles", 4)) {
+        for (int c = 0; c < kNumCharacters; c++) {
+            if (!ImGui::TableNextColumn()) {
+                continue;
+            }
+            const bool selected = c == localCharacter;
+            const std::string label = std::string(kCharacters[c]) + (disabled[c] ? " [taken]" : "");
+            ImGui::PushID(c);
+            ImGui::BeginDisabled(disabled[c]);
+            if (ImGui::Selectable("##character", selected, ImGuiSelectableFlags_NoAutoClosePopups,
+                                  ImVec2(tileWidth, tileHeight))) {
+                localCharacter = c;
+                if (takeoverSlots == nullptr) {
+                    if (net.SetCharacter((uint8_t) c)) {
+                        CVarSetInteger("gMultiplayer.Character", c);
+                        CVarSave();
+                    }
+                } else {
+                    CVarSetInteger("gMultiplayer.Character", c);
+                    CVarSave();
+                }
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", disabled[c] ? "Taken by another player" : kCharacters[c]);
+            }
+            const ImVec2 tileMin = ImGui::GetItemRectMin();
+            const ImVec2 tileMax = ImGui::GetItemRectMax();
+            const TrackPreviewImage preview = LoadCharacterPreview(c, imageHeight, tileWidth);
+            if (preview.texture != 0) {
+                const float imageX = tileMin.x + (tileWidth - preview.size.x) * 0.5f;
+                ImGui::GetWindowDrawList()->AddImage(
+                    preview.texture, ImVec2(imageX, tileMin.y),
+                    ImVec2(imageX + preview.size.x, tileMin.y + preview.size.y));
+            }
+            ImGui::GetWindowDrawList()->AddText(
+                ImGui::GetFont(), ImGui::GetFontSize(),
+                ImVec2(tileMin.x, tileMin.y + imageHeight), ImGui::GetColorU32(ImGuiCol_Text),
+                label.c_str(), label.c_str() + label.size(), tileWidth);
+            if (selected) {
+                ImGui::GetWindowDrawList()->AddRect(
+                    tileMin, tileMax, ImGui::GetColorU32(ImGuiCol_ButtonActive), 0.0f, 0,
+                    3.0f * ImGui::GetIO().FontGlobalScale);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndPopup();
+    return localCharacter;
+}
+
 void DrawSessionWidgets(WidgetInfo& info) {
     NetSession& net = NetSession::Instance();
     const float contentWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -415,30 +494,39 @@ void DrawSessionWidgets(WidgetInfo& info) {
         ImGui::TextUnformatted(net.StatusMessage());
 
         if (net.IsSpectator()) {
-            // v10: we joined while a race was running. The roster above shows
-            // who is driving what; these are the AI karts the host will hand
-            // over. Picking one commits: the host replies with the same
-            // Welcome+Start+Handoff a mid-race joiner gets and our scene builds
-            // mid-field, already racing.
-            ImGui::TextUnformatted("A race is running. Take over a kart to join it:");
-            bool anyTakeable = false;
-            for (int i = 0; i < kMaxPlayers; i++) {
-                const auto& slot = net.Slot((uint8_t) i);
-                if (slot.used || !slot.takeable) {
-                    continue;
-                }
-                anyTakeable = true;
-                // ID keyed by the row, not the label: two rows showing the same
-                // character must never collide in this scope's ID stack.
-                ImGui::PushID(i);
-                char label[64];
-                snprintf(label, sizeof(label), "Take over %s", CharacterName(slot.character));
-                if (ImGui::Button(label)) {
-                    net.RequestTakeover((uint8_t) i);
-                }
-                ImGui::PopID();
+            bool disabled[kNumCharacters];
+            uint8_t takeoverSlots[kNumCharacters];
+            for (int c = 0; c < kNumCharacters; c++) {
+                disabled[c] = true;
+                takeoverSlots[c] = SK::Net::kNoSlot;
             }
-            if (!anyTakeable) {
+            for (uint8_t i = 0; i < kMaxPlayers; i++) {
+                const auto& slot = net.Slot(i);
+                if (!slot.used && slot.takeable && slot.character < kNumCharacters &&
+                    takeoverSlots[slot.character] == SK::Net::kNoSlot) {
+                    takeoverSlots[slot.character] = i;
+                    disabled[slot.character] = false;
+                }
+            }
+            int displayCharacter = (int) CVarGetInteger("gMultiplayer.Character", -1);
+            if (displayCharacter < 0 || displayCharacter >= kNumCharacters || disabled[displayCharacter]) {
+                displayCharacter = kNumCharacters;
+                for (int c = 0; c < kNumCharacters; c++) {
+                    if (!disabled[c]) {
+                        displayCharacter = c;
+                        break;
+                    }
+                }
+            }
+            if (displayCharacter < kNumCharacters) {
+                ImGui::TextUnformatted("Optional character selection:");
+                displayCharacter = DrawCharacterPicker(net, displayCharacter, disabled, takeoverSlots,
+                                                       "No karts available right now");
+                if (takeoverSlots[displayCharacter] != SK::Net::kNoSlot &&
+                    ImGui::Button("Rejoin race")) {
+                    net.RequestTakeover(takeoverSlots[displayCharacter]);
+                }
+            } else {
                 ImGui::TextDisabled("No karts available right now");
             }
         } else if (net.GetState() == SessionState::Lobby || net.BattleResultHold()) {
@@ -469,65 +557,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
             for (int c = 0; c < kNumCharacters; c++) {
                 taken[c] = net.IsCharacterTaken((uint8_t) c, localSlot);
             }
-            bool anyAvailable = false;
-            for (int c = 0; c < kNumCharacters; c++) {
-                anyAvailable |= !taken[c];
-            }
-            if (!anyAvailable) {
-                ImGui::TextDisabled("All characters are taken");
-            } else {
-                if (ImGui::Button("Choose character")) {
-                    ImGui::OpenPopup("Character tiles");
-                }
-                if (ImGui::BeginPopup("Character tiles")) {
-                    const float tileWidth = 140.0f * ImGui::GetIO().FontGlobalScale;
-                    const float imageHeight = 96.0f * ImGui::GetIO().FontGlobalScale;
-                    const float tileHeight = imageHeight + ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f;
-                    if (ImGui::BeginTable("CharacterTiles", 4)) {
-                        for (int c = 0; c < kNumCharacters; c++) {
-                            if (!ImGui::TableNextColumn()) {
-                                continue;
-                            }
-                            const bool selected = c == localCharacter;
-                            const std::string label = std::string(kCharacters[c]) + (taken[c] ? " [taken]" : "");
-                            ImGui::PushID(c);
-                            ImGui::BeginDisabled(taken[c]);
-                            if (ImGui::Selectable("##character", selected, ImGuiSelectableFlags_NoAutoClosePopups,
-                                                  ImVec2(tileWidth, tileHeight))) {
-                                if (net.SetCharacter((uint8_t) c)) {
-                                    CVarSetInteger("gMultiplayer.Character", c);
-                                    CVarSave();
-                                }
-                            }
-                            ImGui::EndDisabled();
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("%s", taken[c] ? "Taken by another player" : kCharacters[c]);
-                            }
-                            const ImVec2 tileMin = ImGui::GetItemRectMin();
-                            const ImVec2 tileMax = ImGui::GetItemRectMax();
-                            const TrackPreviewImage preview = LoadCharacterPreview(c, imageHeight, tileWidth);
-                            if (preview.texture != 0) {
-                                const float imageX = tileMin.x + (tileWidth - preview.size.x) * 0.5f;
-                                ImGui::GetWindowDrawList()->AddImage(
-                                    preview.texture, ImVec2(imageX, tileMin.y),
-                                    ImVec2(imageX + preview.size.x, tileMin.y + preview.size.y));
-                            }
-                            ImGui::GetWindowDrawList()->AddText(
-                                ImGui::GetFont(), ImGui::GetFontSize(),
-                                ImVec2(tileMin.x, tileMin.y + imageHeight), ImGui::GetColorU32(ImGuiCol_Text),
-                                label.c_str(), label.c_str() + label.size(), tileWidth);
-                            if (selected) {
-                                ImGui::GetWindowDrawList()->AddRect(
-                                    tileMin, tileMax, ImGui::GetColorU32(ImGuiCol_ButtonActive), 0.0f, 0,
-                                    3.0f * ImGui::GetIO().FontGlobalScale);
-                            }
-                            ImGui::PopID();
-                        }
-                        ImGui::EndTable();
-                    }
-                    ImGui::EndPopup();
-                }
-            }
+            DrawCharacterPicker(net, localCharacter, taken, nullptr, "All characters are taken");
 
             if (net.GetRole() == Role::Host) {
                 // AI opponents fill the grid rows nobody has joined, from the

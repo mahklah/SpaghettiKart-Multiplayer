@@ -1307,15 +1307,17 @@ void NetSession::HandleWelcome(const WelcomePayload& p) {
         Leave();
         return;
     }
+    const bool rejoinedAsSpectator = mSpectating;
     mLocalSlot = p.slot;
     mSpectating = false;
-    // Ask for the previous character only after the host has assigned our slot.
-    // HandleSelect remains authoritative: a taken character is rejected and the
-    // host's first-free fallback stays in place. CPU characters are eligible
-    // because only occupied human slots participate in IsCharacterTaken.
-    const int savedCharacter = (int) CVarGetInteger("gMultiplayer.Character", -1);
-    if (savedCharacter >= 0 && savedCharacter < (int) kNumCharacters) {
-        SetCharacter((uint8_t) savedCharacter);
+    if (!rejoinedAsSpectator) {
+        // A normal rejoin requests the previous character after the host assigns
+        // our slot. A takeover already supplied the running kart's character via
+        // Handoff, so sending Select here would change it mid-race.
+        const int savedCharacter = (int) CVarGetInteger("gMultiplayer.Character", -1);
+        if (savedCharacter >= 0 && savedCharacter < (int) kNumCharacters) {
+            SetCharacter((uint8_t) savedCharacter);
+        }
     }
     SetStatus("Joined lobby");
 }
