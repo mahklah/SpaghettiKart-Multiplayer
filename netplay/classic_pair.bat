@@ -1,11 +1,8 @@
 @echo off
 rem ============================================================================
-rem One click: HOST + CLIENT, both in CLASSIC mode, both on THIS machine.xxx
-rem This is the pairing to use for feel: each machine simulates its own kart at
-rem full framerate, so steering is local, and the host stays authoritative only
-rem for items, ranks and race end. (client-server mode instead puts every kart's
-rem physics on the host PC, which costs a guest a full round trip on its own
-rem steering - see plans\netcode-architecture.md.)
+rem One click: HOST + CLIENT, both in classic mode, both on THIS machine.
+rem Each machine simulates its own kart at full framerate, so steering is local,
+rem and the host stays authoritative only for items, ranks and race end.
 rem
 rem Each game opens its own window (Mario = host, Luigi = client). The host is
 rem started first and given a few seconds to bind its port before the client

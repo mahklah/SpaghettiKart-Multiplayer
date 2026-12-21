@@ -108,24 +108,6 @@ void NetReportItemHit(struct Actor* actor);
 // 1 with *outItem = the game ITEM_* id. 0 => no candidate, empty grant
 // (NetPuppet.cpp).
 int NetBooStealTarget(s32 playerId, s32* outItem);
-// Client-server Phase 1 (host drives guest physics): write each owned guest slot's
-// freshest input onto its gControllers pad, called from read_controllers() after the
-// physical pads refresh. Self-gated - a no-op unless gNetClientServer is on and this
-// machine is the host (NetPuppet.cpp).
-void NetApplyRemotePads(void);
-// Client-server: note the button/stick EDGES on our own pad for the ~30 Hz Input
-// packet. Must run right after the pads refresh and before the sim consumes them
-// (item use clears buttonPressed when it fires). No-op offline (NetPuppet.cpp).
-void NetRecordLocalEdges(void);
-// Non-zero when playerId is a GUEST kart the host simulates (PLAYER_HUMAN only for
-// its input path, no human at this machine). Vanilla "local human" machinery -
-// race finish, hot-seat pause - must treat these karts as non-human. (NetPuppet.cpp)
-int NetHostGuestKart(s32 playerId);
-// Non-zero for playerId 0 on a client-server CLIENT, whose own kart is a puppet of
-// the host and therefore lacks PLAYER_HUMAN. The race-finish cascade is exactly the
-// machinery that ENDS the race on that machine, so it must run for this kart as if
-// it were human (the inverse of NetHostGuestKart). (NetPuppet.cpp)
-int NetCsClientOwnKart(s32 playerId);
 // Netplay battle diagnostic (implemented in NetPuppet.cpp): zero-cost guard so
 // callers only format/snprintf a line when the gNetBattleDebug cvar is on.
 int NetBattleDebugEnabled(void);

@@ -1,5 +1,8 @@
 # Classic contact track: measure the pose, fix it, then share the bump
 
+> **Historical note (2026-12-21):** the client-server implementation referenced below was
+> removed. See [`plans/remove-client-server.md`](remove-client-server.md).
+
 Owner decision 2026-12-02. Classic is the shipping mode. The kart offset dilutes the
 head-to-head racing, client-server is exact but feels wrong for the guest, and Phase 4
 is a project rather than the next spend. So we work classic in three steps, each one

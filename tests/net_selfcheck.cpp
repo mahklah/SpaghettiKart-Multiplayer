@@ -1,7 +1,7 @@
 // Standalone self-check for the multiplayer wire protocol.
-// Build & run (from a VS dev prompt):
-//   cl /EHsc /std:c++17 tests/net_selfcheck.cpp && net_selfcheck.exe
-// No game headers required — NetProtocol.h is pure std.
+// Build & run from the VS dev prompt:
+//   cl /EHsc /std:c++17 tests/net_selfcheck.cpp src/engine/network/NetFeed.cpp && net_selfcheck.exe
+// No game headers required.
 
 #include <cassert>
 #include <cstdio>
@@ -99,31 +99,6 @@ static void TestRoundTrips() {
     // v24 engine-sound input: the audio engine reads unk_098 as an f32 scale
     // (0..~4100 on a 150cc kart), so the wire holds the rounded value as u16.
     assert(s2.enginePitch == 4096);
-
-    // v16 Input packet (client-server Phase 0). The signed stick values are the
-    // ones worth pinning: they travel as u16 and are re-read as int16, so a
-    // left/down stick must survive the trip as a NEGATIVE value. Get that wrong and
-    // every client's steering/brake input inverts once Phase 1 consumes it - which
-    // no amount of play-testing on the host alone would ever reveal.
-    InputPayload in{};
-    in.slot = 5;
-    in.rawStickX = (uint16_t) (int16_t) -12345; // full left
-    in.rawStickY = (uint16_t) (int16_t) -800;   // brake
-    in.button = 0x0021;
-    in.buttonPressed = 0x8000;
-    in.buttonDepressed = 0x0002;
-    in.stickDirection = 0x0004;
-    in.stickPressed = 0x0010;
-    in.seq = 0xDEADBEEF;
-    auto inb = Pack(PacketType::Input, in);
-    InputPayload in2{};
-    assert(ParseHeader(inb.data(), inb.size(), fh));
-    assert(fh.type == PacketType::Input);
-    assert(UnpackPayload(inb.data() + kHeaderSize, fh.len, in2));
-    assert(in2.slot == 5 && in2.seq == 0xDEADBEEF);
-    assert((int16_t) in2.rawStickX == -12345 && (int16_t) in2.rawStickY == -800);
-    assert(in2.button == 0x0021 && in2.buttonPressed == 0x8000 && in2.buttonDepressed == 0x0002);
-    assert(in2.stickDirection == 0x0004 && in2.stickPressed == 0x0010);
 
     LobbyPayload l{};
     l.numSlots = kMaxPlayers;
@@ -270,21 +245,8 @@ static void TestRoundTrips() {
     assert(st92.startMask == 0b00010011 && st92.cpuCount == 5 && st92.trackId == 0xABCDEF01);
     assert(kProtocolVersion >= 9); // v9: mid-race join (Handoff packet + startMask)
 
-    // v17 client-server Phase 2: the host declares its authoritative mode in the
-    // packet that arms the race, because a client cannot infer it from traffic (the
-    // host normally relays a guest's own State back to it). A host that did NOT
-    // opt in must round-trip 0, or a puppet-mode client would reconcile toward a
-    // host that is not simulating its kart at all.
-    StartPayload st17{};
-    st17.trackId = 0xFEEDFACE;
-    st17.clientServer = 1;
-    auto st17b = Pack(PacketType::Start, st17);
-    StartPayload st172{};
-    assert(ParseHeader(st17b.data(), st17b.size(), fh));
-    assert(UnpackPayload(st17b.data() + kHeaderSize, fh.len, st172));
-    assert(st172.clientServer == 1 && st172.trackId == 0xFEEDFACE);
-    assert(st2.clientServer == 0); // old-style Start still means "puppet mode"
-    assert(kProtocolVersion >= 17);
+    // v34: classic-only wire format; older peers are rejected by the protocol handshake.
+    assert(kProtocolVersion >= 34);
 
     // v23 CC speed: host-authoritative CC value rides on StartPayload so every
     // machine races at the same speed. 0 means "not stamped" -> consumer treats
@@ -321,33 +283,6 @@ static void TestRoundTrips() {
     assert(ParseHeader(l27b.data(), l27b.size(), fh));
     assert(UnpackPayload(l27b.data() + kHeaderSize, fh.len, l272));
     assert(l272.battleHitLog == 1 && l272.numSlots == kMaxPlayers);
-
-    // Edge accumulation (client-server item fix): the sim runs at 60 Hz while Input
-    // ships at ~30, and item use is edge-only, so a press that lives entirely
-    // between two sends must still reach the host. Pins the three properties the
-    // fix depends on: presses accumulate across frames, a take drains them exactly
-    // once, and an idle stretch adds nothing.
-    // Bit values are arbitrary here (this file deliberately includes no game
-    // headers); only the accumulate/drain behaviour is under test.
-    constexpr uint16_t kItem = 1u << 3;
-    constexpr uint16_t kAccel = 1u << 15;
-    InputEdgeLatch latch{};
-    latch.Accumulate(kItem, 0, 0);  // frame 1: press
-    latch.Accumulate(0, kItem, 0);  // frame 2: release, no new sample yet
-    uint16_t pressed = 0xFFFF;
-    uint16_t depressed = 0xFFFF;
-    uint16_t stick = 0xFFFF;
-    latch.Take(pressed, depressed, stick);
-    assert(pressed == kItem && depressed == kItem && stick == 0);
-    latch.Take(pressed, depressed, stick); // nothing new since
-    assert(pressed == 0 && depressed == 0 && stick == 0);
-    // Two different buttons pressed on separate frames OR together into one
-    // packet, and the stick channel stays separate from the button channel.
-    latch.Accumulate(kAccel, 0, 0);
-    latch.Accumulate(kItem, 0, kAccel);
-    latch.Take(pressed, depressed, stick);
-    assert(pressed == (uint16_t) (kAccel | kItem) && depressed == 0 && stick == kAccel);
-    assert(kProtocolVersion >= 17);
 
     // v9 HandoffPayload: the joiner's briefing. Position/speed are 16.16, so
     // pin the fixed-point conversion alongside the character/lap/window bytes.

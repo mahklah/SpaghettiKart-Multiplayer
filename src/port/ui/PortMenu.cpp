@@ -518,11 +518,9 @@ void PortMenu::AddDevTools() {
             "camera heading, its height relative to the camera, how far it still has to interpolate, the age of its "
             "last snapshot in ms, and whether the render pass currently has it inside the camera cull cone. Diagnoses "
             "a remote kart dropping out of view during an overtake."));
-    // FIXED multiplayer ruleset: classic netplay is the shipping mode; the
-    // client-server experiment is only reachable through the explicit launcher
-    // --cs test override, not a menu toggle. The puppet follow constants (75 %
-    // remote, 60 % client-server own) and the puppet model refresh are constants
-    // in NetPuppet.cpp so no per-machine slider can change a race's trajectory.
+    // Classic netplay is the only multiplayer model. The remote puppet follow
+    // constant and puppet model refresh are fixed in NetPuppet.cpp so no
+    // per-machine slider can change a race's trajectory.
     AddWidget(path, "Netplay Audio Debug", WIDGET_CVAR_CHECKBOX)
         .CVar("gNetAudioDebug")
         .Options(CheckboxOptions().Tooltip(

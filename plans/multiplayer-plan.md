@@ -19,12 +19,11 @@ Both are now hardwired in code, not configurable:
   `gNetNetplay60Hz` and the "Netplay Race Frame Rate" checkbox are gone; the
   `--60hz`/`--no60hz` launcher flags are accepted but inert.
 - **FIXED multiplayer feel constants.** Remote puppet follow is a constant 75 %;
-  client-server own-kart follow is a constant 60 %; the puppet model-refresh
-  request is unconditional. Those Developer sliders and the remote-follow A/B
-  watchdog are gone.
-- **FIXED mode choice.** Classic netplay is the shipping mode; the experimental
-  client-server path is reachable only via the explicit launcher `--cs` flag.
-  `gNetClientServer` is pinned on every launch (no menu checkbox).
+  the puppet model-refresh request is unconditional. Those Developer sliders and
+  the remote-follow A/B watchdog are gone.
+- **ONLY multiplayer model (owner decision 2026-12-21).** Classic netplay is the
+  only model. The client-server implementation, `--cs` flag, launchers and wire
+  fields were removed; the protocol is version 34.
 - **FIXED gameplay ruleset in a net session.** Per-machine gameplay toggles that
   would spawn/alter shared world content are ignored while `NetplaySessionActive()`:
   item boxes always on, thwomps never marty, bomb karts never chase, no harder CPU
@@ -154,13 +153,16 @@ from the bats, the name now sticks.
 
 ## Launcher scripts no longer force a player name (owner report 2026-12-12)
 
-The four netplay launcher bats hardcoded `--name Mario` / `--name Luigi`.
+The original four netplay launcher bats hardcoded `--name Mario` / `--name Luigi`.
 `ApplyNetLaunchArgs` lets a command-line `--name` override the saved
 `gMultiplayer.Name` and then writes it back to the config, so every launch from a
 bat reset the player's chosen name to Mario/Luigi. Fix: all four bats
-(`host_cs.bat`, `client_cs.bat`, `host_classic.bat`, `client_classic.bat`) now drop
+(`host_cs.bat`, `client_cs.bat`, `host_classic.bat`, `client_classic.bat`) dropped
 the `--name` flag, so the saved name from the Multiplayer menu is used. An explicit
 `--name` on the command line still overrides, for anyone who wants it.
+
+The two client-server bats named above were removed on 2026-12-21; only the classic
+bats remain.
 
 ## Debug lap-skip cheats inert during netplay (owner request 2026-12-12)
 

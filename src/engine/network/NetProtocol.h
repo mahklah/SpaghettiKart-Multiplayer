@@ -44,7 +44,8 @@ constexpr uint16_t kDefaultPort = 23516;
 // v31: BattleOverPayload also carries remaining balloons for each result card.
 // v32: mixed Grand Prix entries carry Battle timer and result-entry metadata.
 // v33: GP results carry per-character lap times and Battle statistics.
-constexpr uint8_t kProtocolVersion = 33;
+// v34: classic-only wire format; retired the alternate simulation path.
+constexpr uint8_t kProtocolVersion = 34;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -281,11 +282,6 @@ enum class PacketType : uint8_t {
     GpOver = 15,  // host -> all: the GP ended (final totals -> podium/scoreboard)
     GpClose = 16, // host -> all: first kart finished, closing timer running
     GpFinish = 17, // host -> all: one more kart crossed the line
-    Input = 18, // client -> host: this slot's raw controller state (client-server).
-                // Phase 0: sent by every client, host LOGS only. The authoritative
-                // sim does not read it yet, so this changes no gameplay - it exists
-                // to prove input reaches the host, in order, tagged with the right
-                // slot, before Phases 1+ depend on it.
     Rename = 19, // client -> host: rename this slot (lobby name edit). The host
                  // updates the slot's roster name and rebroadcasts the Lobby, so
                  // every machine sees the new name without a rejoin.
@@ -518,13 +514,6 @@ struct StartPayload {
     // board was stuck reading "race 1/N" for the whole event, and a mid-session
     // joiner had nothing to learn it from at all.
     uint8_t gpRaceIndex;
-    // v17 client-server: 1 when the HOST declared this race authoritative (it owns
-    // every kart's physics and broadcasts the field; guests send input and are
-    // reconciled toward the host's pose). Declared rather than inferred because a
-    // client cannot tell the two apart from traffic alone: the host normally
-    // RELAYS a guest's own State back to it (that echo is how a client learns its
-    // own rank), so "I see a packet for my slot" is true in both modes.
-    uint8_t clientServer;
     // v23 CC speed: host-chosen CC value (50..1000, tenths, 0 = unset -> 150).
     // The host owns this per race; every machine adopts it so the whole field
     // races at the same speed. Appended at the end so old aggregate initialisers
@@ -595,8 +584,8 @@ struct StatePayload {
     // 2+ orange) and how long it has been drifting (player->driftDuration, capped
     // at 0x64 by vanilla so it fits a byte). Both are written only inside the
     // movement path (func_8002A8A4 via :3870, func_8002C11C via :1864), which a
-    // puppet never runs, so a client's own kart could never show more than white
-    // smoke no matter how long it drifted - and the mini-turbo boost it announces
+    // puppet never runs, so a remote kart could never show more than white smoke
+    // no matter how long it drifted - and the mini-turbo boost it announces
     // was invisible for the same reason. The particle colour itself is chosen at
     // spawn time from player->driftState (set_drift_particles) and the 32x32
     // texture from driftDuration >= 0x32 (render_player_drift_particles), so
@@ -692,58 +681,6 @@ struct PausePayload {
 // and drop the roster entry without waiting for the disconnect event.
 struct ByePayload {
     char reason[kMaxNameLen];
-};
-
-// A client's raw controller state, one per snapshot tick. The fields mirror the
-// subset of struct Controller the race driver path reads (steer stick, the held /
-// edge-triggered button words, and the stick-press word that carries accelerate on
-// some control setups), so Phase 1 can write them straight onto the host's
-// gControllers slot without a second protocol bump. seq is a client-local counter
-// the host uses to detect dropped / out-of-order input (and, later, to time-align).
-struct InputPayload {
-    uint8_t slot;
-    uint16_t rawStickX;
-    uint16_t rawStickY;
-    uint16_t button;         // held
-    uint16_t buttonPressed;  // edge(s) since the last packet, not one tick
-    uint16_t buttonDepressed;
-    uint16_t stickDirection;
-    uint16_t stickPressed;
-    uint32_t seq;
-};
-
-// Accumulates controller EDGES between two network samples so a press that starts
-// and ends inside one sample interval still reaches the host. Needed because the
-// sim advances per LOGIC tick while a packet leaves per SAMPLE: at the pacing net
-// races use (60 fps x 1 tick, 16 ms send interval) the two line up, but the
-// default 30 fps x 2 ticks runs the sim 60x/s against a 30 Hz feed, and reading
-// buttonPressed instantaneously at send time then drops every press that both
-// starts and ends between two sends. The item-use path fires on that rising edge
-// (use_triple_shell_item spends one shell per press), so the host would
-// legitimately fire fewer items than the player saw - observed as the host holding
-// no shells while the client still showed one.
-// ponytail: OR-ing edges collapses TWO presses of the SAME button inside one
-// sample window into one, so a double-tap faster than the interval still
-// under-fires. Ceiling is one sample of input resolution; the upgrade path is a
-// per-press event queue with a repeat count, which costs a variable-length packet
-// for a case faster than the game's own item-use cooldown.
-struct InputEdgeLatch {
-    uint16_t pressed = 0;
-    uint16_t depressed = 0;
-    uint16_t stickPressed = 0;
-
-    void Accumulate(uint16_t btnPressed, uint16_t btnDepressed, uint16_t stickDown) {
-        pressed |= btnPressed;
-        depressed |= btnDepressed;
-        stickPressed |= stickDown;
-    }
-    // Hand the accumulated edges to the packet and start collecting again.
-    void Take(uint16_t& btnPressed, uint16_t& btnDepressed, uint16_t& stickDown) {
-        btnPressed = pressed;
-        btnDepressed = depressed;
-        stickDown = stickPressed;
-        pressed = depressed = stickPressed = 0;
-    }
 };
 
 struct ResultPayload {
@@ -1259,7 +1196,6 @@ inline void Write(ByteWriter& w, const StartPayload& p) {
     w.u8(p.cpuCount);
     w.u8(p.startMask);
     w.u8(p.gpRaceIndex);
-    w.u8(p.clientServer);
     w.u16(p.ccSpeedTenths);
     w.u8(p.battleHitLog);
     w.u16(p.battleSeconds);
@@ -1271,7 +1207,6 @@ inline void Read(ByteReader& r, StartPayload& p) {
     p.cpuCount = r.u8();
     p.startMask = r.u8();
     p.gpRaceIndex = r.u8();
-    p.clientServer = r.u8();
     p.ccSpeedTenths = r.u16();
     p.battleHitLog = r.u8();
     p.battleSeconds = r.u16();
@@ -1404,29 +1339,6 @@ inline void Read(ByteReader& r, PausePayload& p) { p.paused = r.u8(); }
 
 inline void Write(ByteWriter& w, const ByePayload& p) { w.str(p.reason, kMaxNameLen); }
 inline void Read(ByteReader& r, ByePayload& p) { r.str(p.reason, kMaxNameLen); }
-
-inline void Write(ByteWriter& w, const InputPayload& p) {
-    w.u8(p.slot);
-    w.u16(p.rawStickX);
-    w.u16(p.rawStickY);
-    w.u16(p.button);
-    w.u16(p.buttonPressed);
-    w.u16(p.buttonDepressed);
-    w.u16(p.stickDirection);
-    w.u16(p.stickPressed);
-    w.u32(p.seq);
-}
-inline void Read(ByteReader& r, InputPayload& p) {
-    p.slot = r.u8();
-    p.rawStickX = r.u16();
-    p.rawStickY = r.u16();
-    p.button = r.u16();
-    p.buttonPressed = r.u16();
-    p.buttonDepressed = r.u16();
-    p.stickDirection = r.u16();
-    p.stickPressed = r.u16();
-    p.seq = r.u32();
-}
 
 inline void Write(ByteWriter& w, const ResultPayload& p) {
     for (uint8_t i = 0; i < kMaxPlayers; i++) {

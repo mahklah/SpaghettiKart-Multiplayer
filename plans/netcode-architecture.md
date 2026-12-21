@@ -1,5 +1,8 @@
 # Why client-server feels bad, how modern racers solve it, and the version that fits this engine
 
+> **Retired 2026-12-21:** This document is historical. The client-server model was
+> removed in favor of classic netplay; see [`plans/remove-client-server.md`](remove-client-server.md).
+
 Written after run 10, when drift smoke finally escalated white -> yellow -> red and the
 cost of the current architecture became undeniable: massive rubber-banding, the kart
 sinking into the ground, and control delay on the guest's OWN kart.

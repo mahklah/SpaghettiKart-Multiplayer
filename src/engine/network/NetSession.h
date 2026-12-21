@@ -338,25 +338,6 @@ public:
     bool ConsumeItemEvent(RemoteItemEvent& out);
     void BroadcastItemEvent(const EventPayload& ev); // client -> host (host relays)
 
-    // Client-server Phase 0: the game registers a provider that snapshots THIS
-    // machine's controller state, and the session ships it to the host at the same
-    // cadence as State. Host logs it only for now (mInputProvider is never read on
-    // the host send path); the authoritative sim starts consuming it in Phase 1.
-    // Kept on the same ~33 Hz seam as State so the two align and Phase 1 is a
-    // read-site change, not a new transport path.
-    void SetInputProvider(std::function<InputPayload()> fn) { mInputProvider = std::move(fn); }
-    // Host, client-server Phase 1: the freshest InputPayload received for a slot, or
-    // nullptr until the first packet lands. Non-consuming (NetApplyRemotePads reads it
-    // every frame to replay held input). Slot must be < kMaxPlayers.
-    const InputPayload* LatestInput(uint8_t slot) const {
-        return (slot < kMaxPlayers && mInputHas[slot]) ? &mInputBySlot[slot] : nullptr;
-    }
-    // True once at least one Input packet has arrived for a slot AND the pad is not a
-    // stale idle (the driver is present enough to hand physics to). Phase 1 keys the
-    // host's "stop puppeting, drive from the pad" decision on this, so a slot with a
-    // driver who has not sent input yet is still puppeted/owned as before.
-    bool HasLiveInput(uint8_t slot) const { return slot < kMaxPlayers && mInputHas[slot]; }
-
     // Pause is host-authoritative: the host calls BroadcastPause() when its own
     // gIsGamePaused flips; guests consume mPendingPause in their tick glue and
     // mirror it. Guests cannot pause locally (input guard in race_logic.c).
@@ -411,16 +392,6 @@ public:
     uint64_t LastStateMs(uint8_t slot) const {
         return slot < kMaxPlayers ? mRemote[slot].lastUpdateMs : 0;
     }
-    // Client-server Phase 2: whether the CURRENT race is host-authoritative. The
-    // host sets this before StartRace (it owns every kart's physics and broadcasts
-    // the field); a client adopts it from the Start packet. Declared rather than
-    // inferred because a client cannot tell the two modes from traffic: the host
-    // normally relays a guest's own State back to it, so "I have a pose for my
-    // slot" is true either way - only the stamp says whether that pose is
-    // authoritative. Offline / puppet mode / pre-start it is false.
-    bool ClientServerRace() const { return mClientServerRace; }
-    void SetClientServerMode(bool on) { mClientServerRace = on; }
-
     // Free rows the host can hand to a spectator right now (v10). Host answers
     // by probing its own karts; clients answer from the takeable flags that ride
     // in the roster feed. Also what the host stamps into each Lobby snapshot.
@@ -469,10 +440,6 @@ private:
     void HandleHandoff(const HandoffPayload& p);
     void AdmitSpectator(int peer, const HelloPayload& p); // v10: no slot until they pick
     void HandleTakeover(int peer, const TakeoverPayload& p);
-    // Host: log one client's controller packet. Phase 0 is deliberately a no-op on
-    // gameplay; it attributes the packet to the SENDER's slot (never the slot the
-    // packet claims), which is the validation Phase 1 will depend on.
-    void HandleInput(int peer, const InputPayload& p);
     void HandleGpStart(const GpStartPayload& p);
     void HandleResult(const ResultPayload& p);
     void HandleGpOver(const GpOverPayload& p);
@@ -482,7 +449,7 @@ private:
     void HandleBattleTimer(const BattleTimerPayload& p);
     void HandleBattleGhost(const BattleGhostPayload& p, int peer);
     // Host: common Start-payload builder shared by StartRace and StartBattle
-    // (grid freeze, seed, CPU clamp, CC speed/client-server stamps, StartSeq).
+    // (grid freeze, seed, CPU clamp, CC speed stamps, StartSeq).
     void ArmRaceHost(GameMode mode);
     // Store a BattleOver result on either machine and arm the exit seam.
     void ApplyBattleOver(const BattleOverPayload& p);
@@ -529,20 +496,6 @@ private:
     uint8_t mRaceCpuCount = kMaxPlayers - 1;
     float mCcSpeed = 150.0f; // v23: host-chosen CC speed for the current race
     uint64_t mLastStateSendMs = 0;
-    uint64_t mLastInputSendMs = 0; // client: cadence of the Input packet (Phase 0)
-    bool mClientServerRace = false; // this race is host-authoritative (Phase 2)
-    // Host, Phase 0 diagnostics: per-slot last sequence number and packet count, so
-    // the log can show arrival order and drop gaps without a separate tool.
-    uint32_t mInputLastSeq[kMaxPlayers] = { 0 };
-    uint32_t mInputCount[kMaxPlayers] = { 0 };
-    std::function<InputPayload()> mInputProvider; // client, filled by NetPuppet
-    // Host, client-server Phase 1: the freshest InputPayload per slot, replayed
-    // onto gControllers every pad-refresh until a newer packet lands (held input
-    // such as accelerate must persist across the frames between packets). NetPuppet
-    // reads these in NetApplyRemotePads; unused entirely while gNetClientServer is
-    // off, so the shipped puppet path is untouched.
-    InputPayload mInputBySlot[kMaxPlayers];
-    bool mInputHas[kMaxPlayers] = { false };
     bool mSoloTest = false;
     bool mHasPendingPause = false;
     uint8_t mPendingPaused = 0;

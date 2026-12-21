@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================================
-rem Shared launcher logic for the four mode bats. Not meant to be double-clicked.
+rem Shared launcher logic for the two classic netplay bats. Not meant to be double-clicked.
 rem
 rem   call common.bat sync <instanceDir>
 rem
@@ -11,8 +11,7 @@ rem    libultraship/src/ship/Context.cpp), i.e. assets and settings are resolved
 rem    from the CURRENT WORKING DIRECTORY, not from the exe's folder. Run the exe
 rem    from anywhere else and it reports "Main OTR file not found" even though the
 rem    .o2r files exist. Hence every launcher pushd's into the instance folder.
-rem  - separate folders keep each instance's own config.yml / save files, so one
-rem    machine's --cs/--classic pin can never leak into the other's settings.
+rem  - separate folders keep each instance's own config.yml / save files.
 rem
 rem sync refreshes only what changed (robocopy /XO): the ~18 MB exe after a
 rem rebuild, the .o2r archives after an asset build. First run copies everything.
@@ -43,7 +42,7 @@ robocopy "%SK_ROOT%\meta" "%SK_DIR%\meta" /E /XO /NFL /NDL /NJH /NJS /NP >nul
 
 rem config.yml only on first run: after that it is the instance's OWN settings
 rem file (the game rewrites it), and overwriting it would undo a machine's
-rem keybindings. The launch mode itself is pinned on the command line anyway.
+rem keybindings.
 if not exist "%SK_DIR%\config.yml" copy /y "%SK_ROOT%\config.yml" "%SK_DIR%\config.yml" >nul
 
 set "SK_DIR_EXE=%SK_DIR%\Spaghettify.exe"

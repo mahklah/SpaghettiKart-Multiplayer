@@ -4435,29 +4435,9 @@ void handle_a_press_for_all_players_during_race(void) {
                 // v25 net Battle: netplay runs BATTLE mode on a 1P screen, but
                 // vanilla battle only ever ran split-screen (menus.c forces 2P for
                 // Battle), so this 1P branch had no BATTLE case and the human's
-                // input never reached the kart. Share the netplay/VERSUS dispatch
-                // (incl. the per-pid ghost-aware loop below). Offline Battle never
-                // uses 1P, so offline behaviour is unchanged.
+                // input never reached the kart. Offline Battle never uses 1P.
                 case BATTLE:
                     handle_a_press_for_player_during_race(gPlayerOne, gControllerOne, 0);
-                    // Netplay client-server (host side): vanilla dispatches pad input to
-                    // exactly ONE kart in this screen mode, and everything else on the
-                    // engine's "who may be driven" list stays CPU. A guest kart the host
-                    // took over is PLAYER_HUMAN (NetApplyRemotePads flips it and writes
-                    // that guest's pad into gControllers[pid]), but nothing ever hands
-                    // that pad to the steering/acceleration path - so the host flagged the
-                    // kart as driven, fed it input, and then never delivered it: the guest
-                    // sat at speed 0 with its stick values arriving on the wire. Observed
-                    // directly ("stick=(84,0) x9" logged while the kart never moved).
-                    // This is also why classic netplay worked: there each machine's own
-                    // kart is always pid 0, the one kart this case covers.
-                    // Every other player is gated inside handle_a_press_for_player_during_race
-                    // on (PLAYER_HUMAN && !PLAYER_CPU), so offline (all CPU) and on a
-                    // client-server CLIENT (own kart deliberately puppeted, i.e. stripped)
-                    // this loop selects nothing and changes nothing.
-                    for (s32 netPid = 1; netPid < NUM_PLAYERS; netPid++) {
-                        handle_a_press_for_player_during_race(&gPlayers[netPid], &gControllers[netPid], (s8) netPid);
-                    }
                     return;
                 case TIME_TRIALS:
                     if (D_8015F890 != 1) {

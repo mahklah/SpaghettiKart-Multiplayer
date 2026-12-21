@@ -994,14 +994,9 @@ void check_player_use_item(void) {
     struct Controller* controller;
     struct Controller* loopController;
 
-    // v17-era limit was 4 pads because vanilla's 1P/VS grid never makes more than
-    // four karts PLAYER_HUMAN. Client-server netplay does: the host drives every
-    // guest kart and a guest with 5+ karts on the grid lands on pid 4..7, whose pad
-    // (gControllers[pid], written by NetApplyRemotePads) nothing ever inspected -
-    // so such a guest could steer and accelerate but its Z press was simply never
-    // read, i.e. "items don't work". Iterating all 8 costs nothing offline: the
-    // PLAYER_HUMAN test below still rejects every CPU filler kart.
-    for (player = &gPlayers[0], loopController = &gControllers[0], target = &gControllers[NUM_PLAYERS];
+    // Vanilla's 1P/VS grid has at most four local human pads. Ghost pads are
+    // remapped below; CPU filler karts are rejected by the PLAYER_HUMAN test.
+    for (player = &gPlayers[0], loopController = &gControllers[0], target = &gControllers[4];
          loopController != target; player++, loopController++) {
         controller = loopController;
         if (prevent_item_use(player) == false) {

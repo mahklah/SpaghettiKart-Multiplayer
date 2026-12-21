@@ -41,7 +41,7 @@ uint32_t LocalModsetHash() {
 // reckoning lead is measured from consecutive packet deltas, so it shortens
 // automatically with this number; nothing else keys off the cadence (no
 // staleness/timeout threshold does).
-// Race feed: pose snapshots AND client input share this interval. 33 ms (30 Hz)
+// Race feed: pose snapshots use this interval. 33 ms (30 Hz)
 // matched the N64 frame rate, but it is the number that decides two things players
 // complain about: how stale a remote kart looks, and how wrong the overlap is when
 // two karts separate themselves (each machine measures the OTHER kart one interval
@@ -49,7 +49,7 @@ uint32_t LocalModsetHash() {
 // Halving it costs ~1 extra small packet per kart per 33 ms, which is noise on a LAN.
 // Ceiling to know about: NetSession::Tick runs once per rendered frame, so on a
 // machine holding 30 fps the real interval is still ~33 ms regardless of this value.
-constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots and input
+constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots
 constexpr uint64_t kLobbyIntervalMs = 250; // lobby heartbeat
 constexpr uint64_t kGpIntermissionMs = 10000; // per-track score screen before the next GP race
 
@@ -210,7 +210,6 @@ void NetSession::Leave() {
     mAwaitHandoff = false;
     mMidRaceJoin = false;
     mSentRealState = false;
-    mClientServerRace = false; // next session re-declares it at StartRace
     mSpectating = false;
     mSpectatorNames.clear();
     mHandoffProvider = nullptr;
@@ -260,10 +259,9 @@ void NetSession::StartRace() {
 }
 
 // Shared host Start sender for both race kinds (v25). Freezes the grid mask,
-// seed, CPU count, CC speed and client-server stamp, bumps StartSeq and
-// broadcasts. The mode stamp is what lets every machine pick the same engine
-// gModeSelection before the scene is built - a Battle is just a Versus-shaped
-// Start carrying gameMode = Battle.
+// seed, CPU count and CC speed, bumps StartSeq and broadcasts. The mode stamp
+// is what lets every machine pick the same engine gModeSelection before the
+// scene is built - a Battle is just a Versus-shaped Start carrying gameMode = Battle.
 void NetSession::ArmRaceHost(GameMode mode) {
     // A GP advance re-arms Start from GpIntermission: the machines are still
     // sitting in a race scene, which is exactly the case NetPuppet's hot-swap
@@ -306,9 +304,6 @@ void NetSession::ArmRaceHost(GameMode mode) {
     mRaceSeed = start.seed;
     // Tell every machine which GP race it is arming (kNoSlot for a plain race).
     start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
-    // Phase 2: stamp the mode this host was put into by the game layer
-    // (SetClientServerMode, driven from the gNetClientServer cvar in NetPuppet).
-    start.clientServer = mClientServerRace ? 1 : 0;
     // v23: stamp the host's CC speed. Tenths, clamped; 0 means "unset" and the
     // consumer treats it as 150 (vanilla CC_150).
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
@@ -758,12 +753,6 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     start.cpuCount = mRaceCpuCount;
     start.startMask = mStartMask;
     start.gpRaceIndex = mGpActive ? mGpRace : kNoSlot;
-    // Phase 2: replay the mode too. A joiner arriving mid-race must adopt whatever
-    // this race already is; omitting it would hand a client-server race's newcomer
-    // puppet-mode instructions, so it would drive its own physics and broadcast
-    // poses the host promptly drops - a kart that looks fine to him and frozen to
-    // everyone else.
-    start.clientServer = mClientServerRace ? 1 : 0;
     // v23: stamp the CC speed too, so a mid-race joiner races at the same speed
     // as everyone else instead of whatever its local config happens to say.
     start.ccSpeedTenths = (uint16_t)(mCcSpeed * 10.0f);
@@ -779,44 +768,6 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     SendBattleTimerSnapshot(peer);
     SendLobbySnapshot(); // names/characters for the roster (and name tags)
     SetStatus("Player took over a kart mid-race");
-}
-
-// Client-server Phase 0. Deliberately does nothing to the simulation: it proves the
-// input path carries a packet from a client pad to the host, attributed to the
-// SENDER's slot rather than whatever slot the packet claims (a client must not be
-// able to drive someone else's kart by lying about the slot - Phase 1 inherits this
-// guard). The log line is the Phase 0 acceptance test: while a guest holds a
-// direction, the host log shows its slot's stick moving and seq advancing by ~1 per
-// packet (a jump = loss, a repeat = a stall worth knowing about before Phase 1).
-void NetSession::HandleInput(int peer, const InputPayload& p) {
-    const int8_t slot = SlotOfPeer(peer);
-    if (slot < 0 || slot >= kMaxPlayers) {
-        return; // not a connection we assigned a kart to
-    }
-    const uint32_t prevSeq = mInputLastSeq[slot];
-    mInputLastSeq[slot] = p.seq;
-    mInputCount[slot]++;
-    // Client-server Phase 1: keep the freshest packet per slot. Always stored (it
-    // is cheap and side-effect-free) so the session layer needs no knowledge of the
-    // gNetClientServer cvar; only NetApplyRemotePads reads it, and only when that
-    // flag is on. Replayed onto gControllers every pad-refresh until a newer packet
-    // lands, so held input (accelerate/steer) persists across the idle frames
-    // between packets.
-    mInputBySlot[slot] = p;
-    mInputHas[slot] = true;
-    // One line per packet at 30 Hz per client is too loud to read, so report only
-    // when something changed on the pad or the sequence skipped a value.
-    const bool padActive = p.button != 0 || p.rawStickX != 0 || p.rawStickY != 0 || p.stickPressed != 0;
-    // Forward skips only. A client that restarted its process runs its seq from 0
-    // again while our baseline is still high: "!= prev + 1" would call that a gap and
-    // print an unsigned-wrapped nonsense size. Ignoring backward jumps also ignores a
-    // duplicate/out-of-order packet, which TCP cannot deliver anyway.
-    const bool seqGap = mInputCount[slot] > 1 && p.seq > prevSeq + 1;
-    if (padActive || seqGap) {
-        SPDLOG_INFO("[NetInput] slot={} seq={} gap={} stick=({},{}) btn=0x{:04X}/0x{:04X} stickBtn=0x{:04X} n={}",
-                    (int) slot, p.seq, seqGap ? (int) (p.seq - prevSeq - 1) : 0, (int16_t) p.rawStickX,
-                    (int16_t) p.rawStickY, p.button, p.buttonPressed, p.stickPressed, mInputCount[slot]);
-    }
 }
 
 // One bit per free row that currently holds a handable kart. The host reads
@@ -901,29 +852,7 @@ void NetSession::Tick() {
         rs.valid = true;
     }
 
-    // Client-server Phase 0: ship our controller state to the host on the same
-    // ~33 Hz seam as State. Client only - the host drives its own kart from its own
-    // pad and would log nothing from itself. Deliberately ordered BEFORE the State
-    // emit: that block bails out of Tick early in two places (a kart that has not
-    // spawned yet, and a guest in a client-server race), and the pad stream a guest
-    // depends on must survive both. Phase 1 has no other source of guest input.
-    if (mRole == Role::Client && mState == SessionState::Racing && mInputProvider &&
-        now - mLastInputSendMs >= kStateIntervalMs) {
-        mLastInputSendMs = now;
-        InputPayload in = mInputProvider();
-        in.slot = mLocalSlot; // authoritative attribution is the SENDER's slot
-        SendPacket(mHostPeer, PacketType::Input, in);
-    }
-
-    // Client-server Phase 2: a guest's pose is produced by the host, so broadcasting
-    // our own is not just redundant - the host would relay our stale view back to
-    // the OTHER guests as authoritative. Skipping the emit is expressed as a
-    // condition rather than an early return precisely so it cannot take the pad send
-    // above (or anything added after it) down with it. mSentRealState stays false:
-    // it gates the mid-race-join stand-in path, and a CS client must keep accepting
-    // the host's poses for its own slot for the whole race.
-    if (mState == SessionState::Racing && mStateProvider &&
-        !(mRole == Role::Client && mClientServerRace) && now - mLastStateSendMs >= kStateIntervalMs) {
+    if (mState == SessionState::Racing && mStateProvider && now - mLastStateSendMs >= kStateIntervalMs) {
         mLastStateSendMs = now;
         StatePayload p = mStateProvider();
         if (p.slot == kNoSlot) {
@@ -1147,13 +1076,6 @@ void NetSession::HandleEvent(NetEvent& ev) {
                     RenamePayload p{};
                     if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
                         HandleRename(ev.peer, p);
-                    }
-                    break;
-                }
-                case PacketType::Input: {
-                    InputPayload p{};
-                    if (mRole == Role::Host && UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
-                        HandleInput(ev.peer, p); // Phase 0: log only
                     }
                     break;
                 }
@@ -1385,11 +1307,6 @@ void NetSession::HandleStart(const StartPayload& p) {
     mBattleTimerDurationSeconds = p.battleSeconds != 0 ? p.battleSeconds : kBattleDefaultSeconds;
     mBattleTimerSeconds = mBattleTimerDurationSeconds;
     mStartMask = p.startMask; // v9: every machine must spawn the frozen grid
-    // Phase 2: adopt the host's mode declaration for THIS race. The local cvar is
-    // irrelevant from here on: the host's physics is the truth whether or not this
-    // machine asked for it (a client whose cvar is off still reconciles, or its
-    // puppet would fight a host it cannot see).
-    mClientServerRace = p.clientServer != 0;
     // v23: adopt the host's CC speed. 0 means "not stamped" -> 150 (vanilla).
     // Clamped to the wire range so a malformed packet cannot hand physics a
     // nonsensical value.
@@ -1914,14 +1831,6 @@ void NetSession::HandleState(const StatePayload& p) {
     if (p.slot >= kMaxPlayers) {
         return;
     }
-    // Client-server Phase 2: on an authoritative host every kart's pose is produced
-    // HERE, so any State a client sends is stale by definition - storing it would
-    // feed the host a guest's divergent view, and relaying it would spread that view
-    // to every other client as gospel. Dropped before store and before relay.
-    // (The host's own karts never come through this door: Tick sends them directly.)
-    if (mRole == Role::Host && mClientServerRace) {
-        return;
-    }
     // A client records the host's stamp from every packet it sees - including
     // the echo of its own kart (the host broadcasts relays to all peers), which
     // is how a client learns ITS OWN rank. The host records through
@@ -1930,21 +1839,10 @@ void NetSession::HandleState(const StatePayload& p) {
         mStampedRank[p.slot] = ClampRank(p.rank);
     }
     if (p.slot == mLocalSlot) {
-        // v9 mid-race join: the host keeps driving the AI kart we are about to
-        // take over and broadcasts it tagged with OUR slot until our first real
-        // snapshot lands. Keep the freshest one so the drop-in lands where
-        // that kart actually is by the time our track finished loading, not
-        // where it stood when we said Hello.
-        // Phase 2: in a client-server race this packet is the host's pose for OUR
-        // slot rather than a stand-in, and we are not broadcasting our own, so it
-        // keeps being stored. Nothing reconciles our kart toward it any more (the
-        // Phase 2 "leash" was removed in rig run 3 - see NetPuppet::UpdatePuppets);
-        // what still needs it is ApplyPendingHandoff, which places a mid-race
-        // joiner on the host's live pose for the kart it is taking over.
-        // mSentRealState stays false on a CS client, which would otherwise latch
-        // this path shut after the first join.
-        if ((!mMidRaceJoin || mSentRealState) && !mClientServerRace) {
-            return; // never puppet ourselves
+        // During a mid-race join, accept the host's stand-in until our first
+        // real snapshot has been sent; afterwards, never puppet our own kart.
+        if (!mMidRaceJoin || mSentRealState) {
+            return;
         }
         RemoteState& rs = mRemote[p.slot];
         rs.snap = p;

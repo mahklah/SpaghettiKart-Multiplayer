@@ -632,59 +632,6 @@ int8_t PlayerIdForSlot(uint8_t slot, uint8_t localSlot) {
     return (int8_t) (slot < localSlot ? slot + 1 : slot);
 }
 
-// ---- Client-server Phase 1 (host drives guest physics from received input) ----
-// Last InputPayload sequence already applied to a slot's pad, so an edge (item
-// press / release) fires once instead of on every replayed frame between packets.
-static uint32_t sAppliedInputSeq[kMaxPlayers] = { 0 };
-
-// Non-zero when the experimental client-server path is live for THIS host: the
-// owner cvar is on AND we are hosting. Guests return 0 - they still run their own
-// physics until a later phase, so both screens are expected to diverge during
-// Phase 1 testing. Reads the cvar each call; toggling mid-race is undefined.
-extern "C" int NetClientServerHostActive(void) {
-    if (CVarGetInteger("gNetClientServer", 0) == 0) {
-        return 0;
-    }
-    return SK::Net::NetSession::Instance().GetRole() == SK::Net::Role::Host ? 1 : 0;
-}
-
-// Button EDGES seen on our own pad since the last Input packet. Accumulated once
-// per engine frame in NetRecordLocalEdges and drained by the Input provider below.
-static SK::Net::InputEdgeLatch sLocalEdges;
-
-// Called from read_controllers() (main.c) right after the pads are refreshed, and
-// therefore BEFORE the simulation consumes any of them - check_player_use_item
-// clears buttonPressed's Z_TRIG bit the moment it fires an item, so sampling the
-// edge later would miss it outright. OR-ing makes this idempotent, which matters
-// because read_controllers runs twice on a pause frame.
-extern "C" void NetRecordLocalEdges(void) {
-    const struct Controller& pad = gControllers[0];
-    sLocalEdges.Accumulate(pad.buttonPressed, pad.buttonDepressed, pad.stickPressed);
-}
-
-// 1 when playerId is a guest kart THIS HOST simulates from network input - i.e. a
-// kart Phase 1 deliberately flipped to PLAYER_HUMAN so the pad drives its physics.
-// Vanilla contains a handful of "every PLAYER_HUMAN is a human sitting at THIS
-// machine" assumptions - the race-finish cascade in func_8028EF28 (race end,
-// retire, spin-out the runner-up) and the hot-seat pause/camera loop in
-// func_8028F970 - that a guest kart must keep NOT matching, exactly as puppets
-// (type-stripped) never matched them. First rig run proved it: a leading guest
-// finishing on the host took the human-finisher path and froze the field
-// (owner: "Luigi suddenly stopped"). GATE new human-gated vanilla code on this.
-extern "C" int NetHostGuestKart(s32 playerId) {
-    if (playerId <= 0 || playerId >= NUM_PLAYERS) {
-        return 0; // 0 is the host's own human; nothing above 7 is a guest row
-    }
-    auto& net = SK::Net::NetSession::Instance();
-    if (net.GetRole() != SK::Net::Role::Host || !net.ClientServerRace()) {
-        return 0;
-    }
-    // PLAYER_HUMAN is the marker that separates host-driven guest karts from the
-    // CPU filler karts sharing the same rows; HandLostKartToAI restores PLAYER_CPU
-    // on a driver drop, which un-marks the kart here automatically.
-    return (gPlayers[playerId].type & PLAYER_HUMAN) != 0 ? 1 : 0;
-}
-
 // Movement achieved per frame by a puppet, for kart-vs-kart contact. See the
 // declaration in racing/race_logic.h for the contract; the reason it exists at
 // all is that a puppet's pl->velocity stays 0 (writing it would feed vanilla's
@@ -704,88 +651,8 @@ extern "C" int NetKartVelocity(s32 playerId, f32 out[3]) {
     return 1;
 }
 
-// 1 for the kart THIS machine's human owns on a client-server CLIENT (always
-// playerId 0 - see PlayerIdForSlot). Under full host authority that kart is a
-// PUPPET: the host simulates it and this machine only draws it, so locally it has
-// no PLAYER_HUMAN and the engine's human-keyed paths would skip it. Vanilla's
-// human-finisher branch in func_8028EF28 is precisely what ENDS a versus race on
-// every machine, so race_logic.c must treat this kart as "a human that finished"
-// again - it is the local player's kart, merely drawn from someone else's sim.
-// Role+flag only, deliberately NOT sPuppetMask-gated: before the first puppet
-// tick (and during a mid-race handoff) the kart is still PLAYER_HUMAN anyway, so
-// the vanilla condition already covers those frames.
-extern "C" int NetCsClientOwnKart(s32 playerId) {
-    if (playerId != 0) {
-        return 0;
-    }
-    auto& net = SK::Net::NetSession::Instance();
-    return (net.GetRole() == SK::Net::Role::Client && net.ClientServerRace()) ? 1 : 0;
-}
-
 // (NetAuthoritativeSimPlayer is gone with the camera-cull gate itself: no culling
 // on PC means every kart's physics runs every frame on every machine.)
-
-// Called at the tail of read_controllers() (main.c), after the four physical pads
-// have been refreshed, so a guest mapped onto gControllers[1..3] is not clobbered
-// by update_controller for the rest of the frame. For every guest slot the host now
-// owns (used + has live input), mark its kart PLAYER_HUMAN (clearing PLAYER_CPU) so
-// the engine's human path reads the pad and steers off the kart's own heading - the
-// exact mechanism the staff ghost uses (replays.c writes gControllerEight each frame
-// to drive a PLAYER_HUMAN kart). Then copy the freshest InputPayload onto that pad:
-// held fields (stick / held buttons) replay every frame so accelerate persists
-// between packets; edge fields (pressed / depressed) are written only on a new
-// sequence number, so an item press is not re-fired on the idle frames in between.
-extern "C" void NetApplyRemotePads(void) {
-    auto& net = SK::Net::NetSession::Instance();
-    // Phase 2: keyed on the FROZEN per-race flag the host stamped into Start, not
-    // the live cvar - the guests adopted that declaration, so the host must keep
-    // driving their karts for the whole race even if the checkbox is flipped now.
-    if (net.GetRole() != SK::Net::Role::Host || !net.ClientServerRace() ||
-        net.GetState() != SK::Net::SessionState::Racing) {
-        return;
-    }
-    const uint8_t localSlot = net.LocalSlot();
-    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
-        if (slot == localSlot || !net.Slot(slot).used || !net.HasLiveInput(slot)) {
-            continue;
-        }
-        const int8_t pid = PlayerIdForSlot(slot, localSlot);
-        if (pid <= 0 || pid >= NUM_PLAYERS) {
-            continue; // pid 0 is the host's own human; no kart above 7 to drive
-        }
-        Player* pl = &gPlayers[pid];
-        if (!(pl->type & PLAYER_EXISTS) || (pl->type & PLAYER_INACTIVE)) {
-            continue; // not spawned yet / finished-and-removed
-        }
-        // Own its physics: human path runs, AI path does not. Flip from whatever the
-        // layer left it (CPU at spawn; HandLostKartToAI restores CPU on a driver
-        // drop) to HUMAN, and drop the puppet bit so item/thunder ownership follows
-        // the sim to this host. Idempotent bit ops; safe every frame.
-        if (!(pl->type & PLAYER_HUMAN)) {
-            pl->type = (uint16_t) ((pl->type & ~PLAYER_CPU) | PLAYER_HUMAN);
-        }
-        sPuppetMask &= ~(1u << pid);
-        const SK::Net::InputPayload* in = net.LatestInput(slot);
-        if (in == nullptr) {
-            continue;
-        }
-        struct Controller& c = gControllers[pid];
-        c.rawStickX = (s16) in->rawStickX;
-        c.rawStickY = (s16) in->rawStickY;
-        c.button = in->button;
-        c.stickDirection = in->stickDirection;
-        if (in->seq != sAppliedInputSeq[slot]) {
-            c.buttonPressed = in->buttonPressed;
-            c.buttonDepressed = in->buttonDepressed;
-            c.stickPressed = in->stickPressed;
-            sAppliedInputSeq[slot] = in->seq;
-        } else {
-            c.buttonPressed = 0;
-            c.buttonDepressed = 0;
-            c.stickPressed = 0;
-        }
-    }
-}
 
 // Phase C (protocol v21): one window table for BOTH the emitter and the receiver,
 // keyed by wire slots. Sharing it is what makes the echo filter free - a pair that
@@ -806,7 +673,7 @@ static uint8_t BumpSlotForPid(s32 pid) {
 static bool BumpClassicPeer() {
     using namespace SK::Net;
     NetSession& net = NetSession::Instance();
-    return net.GetState() == SessionState::Racing && !net.ClientServerRace() && !net.IsSoloTest();
+    return net.GetState() == SessionState::Racing && !net.IsSoloTest();
 }
 
 static bool BumpPairOpen(uint8_t a, uint8_t b) {
@@ -912,12 +779,8 @@ extern "C" void NetLogKartContact(s32 idOne, s32 idTwo, f32 dist, f32 contactDis
     SPDLOG_WARN("{}", line);
 }
 
-// Shortest-arc lerp on binary angles (uint16 wraps at 2pi). The alpha is a
-// parameter (defaulting to the remote-puppet constant) so the client-server
-// CLIENT's own puppet kart, which has no local sim to fight, can track its yaw
-// at the same tight rate as its position - see the followAlpha comment in
-// UpdatePuppets. Without this the kart's POSITION snaps in ahead of its FACING
-// and a steering input reads as the kart sliding straight before turning.
+// Shortest-arc lerp on binary angles (uint16 wraps at 2pi). The alpha parameter
+// lets the remote follow use the same easing for yaw and slide angle.
 uint16_t LerpAngle(uint16_t from, uint16_t to, float alpha = kFollowAlpha) {
     int16_t delta = (int16_t) (to - from);
     return (uint16_t) ((int32_t) from + (int32_t) ((float) delta * alpha));
@@ -989,8 +852,8 @@ StatePayload SnapshotKart(Player* pl) {
     // v20: drift charge. driftState is the tier the particle colour is picked
     // from when a smoke puff spawns, driftDuration the counter that promotes the
     // puff to the bigger 32x32 sprite. Both live only in the movement path on the
-    // machine simulating the kart, so peers (and a client driving its own puppet)
-    // would otherwise never see past white smoke. driftDuration is clamped to 0x64
+    // machine simulating the kart, so remote puppets would otherwise never see past
+    // white smoke. driftDuration is clamped to 0x64
     // by vanilla (func_8002C11C), so it fits a byte.
     p.driftState = (uint8_t) (pl->driftState > 3 ? 3 : pl->driftState);
     p.driftTimer = (uint8_t) (pl->driftDuration > 0x64 ? 0x64 : (pl->driftDuration < 0 ? 0 : pl->driftDuration));
@@ -1316,16 +1179,6 @@ void NetPuppet::Tick() {
         // was armed on the same frame as the hold. Wait for it.
     }
 
-    // Client-server Phase 2: while no race is live the host publishes its cvar
-    // choice into the session, where StartRace freezes it into the Start packet.
-    // From then on EVERY decision below reads the frozen session flag, never the
-    // cvar: the clients adopted the host's declaration for this race, so a host
-    // that toggled mid-race would otherwise run physics the guests were never told
-    // about (and stop broadcasting karts they are still puppeting).
-    if (net.GetRole() == Role::Host && !net.RaceSceneLive()) {
-        net.SetClientServerMode(NetClientServerHostActive() != 0);
-    }
-
     // RaceSceneLive() also covers a GP intermission: between Grand Prix races the
     // scene stays loaded (the next track is hot-swapped underneath it), so the
     // puppet layer and the state emitter must not tear down and rebuild.
@@ -1498,10 +1351,7 @@ void NetPuppet::Tick() {
         UpdatePuppets(net);
         DrainBattleGhost(net); // v25 Battle: peer ghost-bomb resets -> clear puppet state
         ApplyPendingHandoff(net); // mid-race join: our own kart takes over a CPU's spot
-        // (No self-kart reconciliation: see the Phase 2b note in the plan. The
-        // client's own kart is authoritative for its own screen and is NEVER
-        // dragged toward the host - that drag was pushing a locally-simulated kart
-        // into local geometry and hazards, i.e. "stuck + random damage".)
+        // The local kart remains owner-driven; only remote slots are puppets.
         SyncPause(net);
         // Ranks are NOT synced here: the HUD copies the rank arrays earlier in
         // the same frame (func_80059C50 inside thread5_iteration), so a fix
@@ -2297,15 +2147,6 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     sHitInit = false;
     sPuppetMask = 0;
     mPendingHandoff = false;
-    // Drop any edges banked while this machine was in menus or on the previous
-    // race's finish line. The accumulator is a singleton that runs from
-    // read_controllers regardless of session state, and the first Input packet of
-    // a race would otherwise deliver a stale Z press - which the host would read
-    // as an item use the instant the lights go green.
-    {
-        uint16_t discard = 0;
-        sLocalEdges.Take(discard, discard, discard);
-    }
     // A race was armed, but this machine may still be standing in the previous
     // race's scene: nothing counts as finished until the new scene's countdown has
     // run and its karts have been spawned on the grid.
@@ -2358,34 +2199,6 @@ void NetPuppet::OnRaceStart(NetSession& net) {
         return SnapshotKart(&gPlayers[0]);
     });
 
-    // Client-server Phase 0: our raw pad state, sent to the host at State's cadence
-    // and logged there only. Fields are read straight from gControllers[0] - the pad
-    // the sim itself drives our kart from - so what the host sees is exactly what
-    // this machine's physics consumed this tick. The lambda-local counter needs no
-    // reset: NetPuppet is a singleton and seq only has to be monotonic per client
-    // for the host's gap check (the host restarts its per-slot bookkeeping at 0, so
-    // its first packet after any (re)connect never reads as a gap).
-    net.SetInputProvider([]() {
-        static uint32_t sSeq = 0;
-        const struct Controller& pad = gControllers[0];
-        InputPayload in{};
-        in.slot = 0; // the session overwrites with the real local slot
-        in.rawStickX = (uint16_t) pad.rawStickX;
-        in.rawStickY = (uint16_t) pad.rawStickY;
-        in.button = pad.button; // held bits are a level: sample as of now
-        in.stickDirection = pad.stickDirection;
-        // EDGES come from the per-frame accumulator instead of the pad. This packet
-        // leaves on the State send cadence while the sim advances per logic tick, and
-        // an instantaneous read of buttonPressed discards every
-        // press that begins and ends between two sends. Item use is edge-only
-        // (check_player_use_item tests buttonPressed & Z_TRIG and then clears it), so
-        // those lost presses are lost ITEMS: the host fires fewer shells than the
-        // player saw, which is the observed host-0-client-1 shell split.
-        sLocalEdges.Take(in.buttonPressed, in.buttonDepressed, in.stickPressed);
-        in.seq = sSeq++;
-        return in;
-    });
-
     // v11: the host's rank for the kart riding lobby slot `slot` (its own
     // kart's, a filler's, or a puppeted guest's - the host simulates or
     // receives all of them, so its currentRank is the only field-wide truth).
@@ -2415,21 +2228,13 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     // maps to the same playerId on every machine.
     net.SetFillerProvider([&net](std::vector<StatePayload>& out) {
         const uint8_t localSlot = net.LocalSlot();
-        // Client-server Phase 2: an authoritative host broadcasts its ENTIRE field,
-        // not just the AI filler rows - every guest kart is simulated here (driven
-        // from that guest's input) and its pose is the one every machine must draw.
-        // So the occupancy skip that puppet mode needs (a guest streams itself) is
-        // simply not applied. Our own kart is not in this loop: it rides the normal
-        // per-frame State emit as always.
-        const bool broadcastAll = net.GetRole() == Role::Host && net.ClientServerRace();
         for (uint8_t i = 1; i < kMaxPlayers; i++) {
             const uint8_t row = i <= localSlot ? i - 1 : i;
             // A slot taken over mid-race counts as occupied immediately, but
             // this kart must keep broadcasting until the newcomer's own first
             // snapshot lands - otherwise its puppet freezes on every screen
             // for the whole duration of the joiner's track load.
-            if (!broadcastAll && net.Slot(row).used &&
-                !(net.MidRaceAdmitted(row) && net.LastStateMs(row) == 0)) {
+            if (net.Slot(row).used && !(net.MidRaceAdmitted(row) && net.LastStateMs(row) == 0)) {
                 continue;
             }
             Player* pl = &gPlayers[i];
@@ -2815,94 +2620,18 @@ void NetPuppet::ApplyPendingHandoff(NetSession& net) {
     pl->type = (uint16_t) (pl->type & ~(PLAYER_START_SEQUENCE | PLAYER_STAGING));
 }
 
-// (ReconcileSelfKart REMOVED in rig run 3, and deliberately not replaced with a
-// gentler variant. The Phase 2 "leash" assumed the client's world stays close to
-// the host's so drift would stay inside the dead-zone. It does not: item boxes roll
-// from each machine's own RNG from the first box onward, hit resolution is
-// per-machine, and every divergence moves a pose. Once drift crossed the dead-zone
-// the leash dragged a FULLY LOCAL-SIMULATED kart toward a pose from a different
-// world - through the client's own geometry, where the local sim pinned it ("gets
-// stuck after a while"), and into its own hazards ("random damage"). A half puppet
-// is worse than either extreme. Until real client-side prediction with rollback
-// exists (plan Phase 4), the client's own kart is authoritative for its own screen
-// and NOTHING moves it from the outside.)
+// Classic netplay: each machine owns its local kart; remote karts are puppets.
 void NetPuppet::UpdatePuppets(NetSession& net) {
     const uint8_t localSlot = net.LocalSlot();
     constexpr uint32_t kTumbleEffects = HIT_EFFECT | 0x400 | HIT_BY_ITEM_EFFECT | UNKNOWN_EFFECT_0x1000000;
-    // Client-server Phase 1/2: on an authoritative host every occupied guest row
-    // is driven from that guest's pad (NetApplyRemotePads) and its pose broadcast
-    // from here, so the puppet layer must not claim it. Read once for the loop -
-    // and from the FROZEN per-race flag, matching what NetApplyRemotePads does.
-    const bool csHostOwnsGuests = net.GetRole() == Role::Host && net.ClientServerRace();
-
-    // Full host authority (Phase 2b): on a client-server CLIENT our OWN kart is
-    // simulated by the host as well, so this layer must drive it from the wire like
-    // every other kart. That is what makes it ONE simulation per kart - the only
-    // arrangement that cannot desync, and the reason the two-authoritative-copies
-    // hybrid was unplayable. Consequences, all intended: the kart is stripped of
-    // PLAYER_HUMAN/PLAYER_CPU (no local physics, no item-box or hazard collision,
-    // no local item firing - the host does all of that from our forwarded pad), the
-    // camera keeps following it because the view is bound to playerId 0 by INDEX
-    // (skybox_and_splitscreen.c:738, camera.c:347), and the two human-gated engine
-    // paths that must still treat it as "the local player" ask NetCsClientOwnKart.
-    // The one exception is a mid-race handoff, which owns our kart locally until this
-    // machine's green light (see ApplyPendingHandoff).
-    const bool ownKartIsPuppet = net.GetRole() == Role::Client && net.ClientServerRace();
-    const bool puppetOwnSlot = ownKartIsPuppet && !mPendingHandoff;
-
-    // The client-server CLIENT's OWN kart is a puppet too, but a materially different
-    // one from a remote puppet: it resolves NO collisions on this machine (the overlap
-    // test func_802903D8 returns early when neither kart is local, and a CS own-kart is
-    // always flagged puppet), and it is exempt from local box/hazard collision, so there
-    // is no local simulation for a tight follow to fight. That makes the loose
-    // kFollowAlpha unnecessary here, and it is why tightening it does NOT reopen the
-    // "half-puppet fights the local world" failure that forced the leash to be deleted
-    // (plans/client-server-plan.md, run 3): the leash applied an EXTERNAL correction on
-    // TOP of live local physics; a CS own-kart has no local physics to correct.
-    //
-    // It was added for the owner's CS-feel complaint ("delayed, no jumping, stuck into
-    // the ground, drifting delayed, cart animation delayed"). HONEST RESULT, measured
-    // after the fact (plans/client-server-plan.md run 11b): it does remove our own
-    // smoothing - the own kart's pose error against the host's sim drops from ~5 units
-    // to ~1 (median) - but the owner's verdict at the tightest setting was still "it
-    // just doesn't feel like Mario Kart". So this knob fixes pose error, NOT the feel,
-    // and the feel gap is the missing LOCAL MOVEMENT INTEGRATOR (a CS client runs none
-    // for its own kart), which no follow constant can supply. Do not describe this as a
-    // feel fix; it is a pose-accuracy knob and a diagnostic ("is it us or the wire").
-    // Remote puppets and classic mode are unaffected by this particular knob: a classic
-    // own-kart is never a puppet, so this path never touches it.
-    // FIXED at 60% (the shipped, measured default): client-server own-kart follow
-    // is a pose-accuracy calibration, not a user option. No per-machine difference
-    // is allowed to change the puppet trajectory, so this is a constant now.
-    constexpr float ownFollowAlpha = 0.60f;
-    // The same knob for REMOTE karts, i.e. the classic-mode other-kart pose. Measured
-    // reason (netcode-architecture.md 3c + run 11b): a kart following at kFollowAlpha
-    // sits ~5-7 units behind its owner's true pose, while the kart-vs-kart contact test
-    // fires at 6.0 units, so the two machines disagree about a bump roughly half the
-    // time - the "I hit him / he didn't" report, with ~4-6 of those units self-inflicted
-    // by this constant rather than paid to the network. Default 25 % == kFollowAlpha
-    // exactly, so nothing changes until someone asks. Sweep in modest steps: height
-    // shares this constant and 0.8 vertical is what produced "the kart floats down into
-    // the ground", because pos[1] is a raw stale surface altitude, not a smoothed one.
-    // Default 75, measured rather than tuned by feel: an exponentially followed moving
-    // target settles (1/alpha - 1) follow-steps behind it, so 25 % parked every remote
-    // kart 3 steps - about 5 units, a whole contact band - behind its owner, almost all
-    // of it along the direction of travel (plans/client-server-plan.md Run 13: 2 of 38
-    // contacts agreed between machines). 75 % settles at 0.33 steps, under a unit.
-    // Keep this default in step with the PortMenu widget's DefaultValue.
-    // FIXED at 75% (the shipped, measured default): remote puppet follow is part
-    // of the netcode contract, not a per-machine slider. The A/B tuning phase is
-    // over; a live value difference here changed the picture on one screen only.
-    constexpr float remoteFollowAlpha = 0.75f;
+    // Remote puppet follow is fixed at 75% as part of the classic netcode contract.
+    constexpr float followAlpha = 0.75f;
 
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         const auto& info = net.Slot(slot);
-        if (slot == localSlot && !puppetOwnSlot) {
+        if (slot == localSlot) {
             continue;
         }
-        // Tighter follow for THIS client's own puppet kart than for remote ones; both
-        // tunable, remote defaults to the historical constant.
-        const float followAlpha = (slot == localSlot && puppetOwnSlot) ? ownFollowAlpha : remoteFollowAlpha;
         // P4: the driver of a puppeted kart went away mid-race. Arm on the
         // slot's used->unused flip (the session's PeerDisconnected clears the
         // slot the frame the socket dies), then a few frames later hand the
@@ -2932,20 +2661,11 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
                 mAdoptCountdown[slot] = 10; // no kart spawned on that row yet: retry
             }
         }
-        // Guests also puppet the host's AI filler karts for unoccupied slots
-        // (tagged with the slot whose spawn tile they sit on); the host keeps
-        // driving those with its own AI. Same for a slot handed to a mid-race
-        // joiner: the host's CPU stands in until that client's first snapshot
-        // arrives, otherwise its kart would freeze for the whole track load.
-        // On an experimental client-server host, every occupied guest row is driven
-        // from the guest's pad (NetApplyRemotePads) the instant it has input, and
-        // held as a CPU stand-in until then - so the puppet layer must never claim
-        // it. Claiming would strip PLAYER_CPU (so the pad flip below would miss it)
-        // and mirror the guest's own State over the host's authoritative sim.
-        const bool csGuestRow = csHostOwnsGuests && info.used;
-        const bool hostDrivesIt = net.GetRole() == Role::Host &&
-                                  (!info.used || (net.MidRaceAdmitted(slot) && net.LastStateMs(slot) == 0) || csGuestRow);
-        if (hostDrivesIt) {
+        // On the host, unoccupied rows and newly admitted mid-race rows are still
+        // driven by its AI until the guest's first snapshot arrives.
+        const bool hostOwnsFiller = net.GetRole() == Role::Host &&
+                                    (!info.used || (net.MidRaceAdmitted(slot) && net.LastStateMs(slot) == 0));
+        if (hostOwnsFiller) {
             continue;
         }
         const int8_t pid = PlayerIdForSlot(slot, localSlot);
@@ -3014,38 +2734,9 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             mTargetDriftTimer[slot] = rs.snap.driftTimer;
             mTargetEngine[slot] = rs.snap.enginePitch;
             mHasTarget[slot] = true;
-            // Lap counting for OUR own puppet stays LOCAL: gLapCountByPlayerId[0]
-            // advances when the interpolated kart crosses the line (update_player
-            // runs for every kart), and func_8028EF28 converges pl->lapCount from
-            // that. Overwriting lapCount with the host's number would let the two
-            // sources fight - the wire mirror usually wins the race because our
-            // interpolated position LAGS the host's, the first branch would then
-            // undo the local increment, and the client's own finish would only ever
-            // reach the CPU park branch, so its race would never end. Keeping this
-            // local is precisely classic netplay behaviour for the local kart.
-            if (!(slot == localSlot && puppetOwnSlot)) {
-                pl->lapCount = rs.snap.lap;
-            }
-            // Mirror of this kart's item window, authoritative every snapshot:
-            // covers box rolls, hot-air-balloon grants, the host's CPU filler
-            // (its snapshots arrive through the same seam) and steals, with no
-            // bookkeeping of our own. Feeds the Boo steal's victim pool.
-            const uint8_t prevKnownItem = mSlotKnownItem[slot];
+            pl->lapCount = rs.snap.lap;
+            // Mirror the remote kart's item window for HUD, Boo targeting, and events.
             mSlotKnownItem[slot] = rs.snap.windowItem;
-            // Full host authority: OUR own puppet kart. Its HUD item window must
-            // show what the HOST rolled for us - the local window state machine
-            // never advances, because a puppet is exempt from box collision, so
-            // without this the icon would freeze at whatever it held at spawn.
-            // func_8007ABFC re-inits the window object with the host's roll as an
-            // override (the same call the mid-race handoff seam uses); on the
-            // item->empty transition clear it the way a use would.
-            if (slot == localSlot && puppetOwnSlot && rs.snap.windowItem != prevKnownItem) {
-                if (rs.snap.windowItem != 0) {
-                    func_8007ABFC(0, (s32) rs.snap.windowItem);
-                } else {
-                    ClearLocalItem(0, prevKnownItem);
-                }
-            }
             // Puppets skip player physics, so mirror only the tumble states the
             // render path reads. The owner's frame counter drives the tumble
             // texture; yaw spin still arrives via rotation[1] above.
@@ -3092,7 +2783,7 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             // Drift. Bit 0 of `flags` has carried the owner's DRIFTING_EFFECT since
             // v2 and nothing on this side ever read it, so every remote kart looked
             // like it was cornering on rails: no drift smoke, no drift sound, and no
-            // camera drift-swing when it is OUR own puppet being driven by the host.
+            // camera drift-swing on remote puppets.
             // Safe to mirror because the two engine places that would fight it -
             // func_80036C5C (sets it from R/Z presses) and func_80036CB4 (clears it
             // when not PLAYER_HUMAN) - both sit inside the movement path that a
@@ -3589,13 +3280,8 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
         // scene change that starts the race wipes actors; FollowPlayer mode
         // re-reads gPlayers[PlayerIndex].pos every tick, so the tag tracks the
         // puppet for free. AText::Draw hides the tag belonging to the camera's
-        // own player, so the local kart (playerId 0) never gets one.
-        // Never over our own kart: under full host authority our slot goes through
-        // this loop too, and while AText::Draw hides the camera player's tag, the
-        // freecam and any future second view would show it.
-        if (slot == localSlot) {
-            continue;
-        }
+        // own player, so the local kart (playerId 0) never gets one. The local
+        // slot was already skipped at the top of this loop.
         mNameTag[slot] = LiveTag(mNameTag[slot]);
         if (mNameTag[slot] == nullptr && info.name[0] != '\0') {
             mNameTag[slot] = AText::Spawn(info.name, FVector(pl->pos[0], pl->pos[1], pl->pos[2]),
@@ -4376,12 +4062,8 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
             // must remove its copy. But skip our own emission (origin tag):
             // our copy is already mid-death-animation; re-entering would
             // destroy_actor it and cut that animation short. targetSlot is the
-            // EMITTER's slot (see BroadcastFreeConsume), so this stays correct
-            // under full host authority: a Consume the host emits for OUR kart
-            // carries the HOST's slot, so we are not filtered and the replica of
-            // our own puppet's item is cleaned up here as intended. (Checked at
-            // the emit site: an owner-driven predicate here would wrongly re-
-            // apply our own echo when we report a PUPPET's dying replica.)
+            // EMITTER's slot (see BroadcastFreeConsume). Skip the local echo so
+            // the replica is not consumed twice; remote replicas use this event too.
             if (ev.targetSlot == net.LocalSlot()) {
                 continue;
             }
@@ -4397,8 +4079,6 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
             // safety: the victim pressed the button between the pick and the
             // theft arriving, and the item is consumed by the theft either
             // way (the press SFX plays, the item does not survive).
-            const uint8_t localSlot = net.LocalSlot();
-            const uint8_t prevLocalItem = mSlotKnownItem[localSlot];
             if (ev.slot < kMaxPlayers && ev.targetSlot < kMaxPlayers) {
                 mSlotKnownItem[ev.slot] = ev.itemId;
                 mSlotKnownItem[ev.targetSlot] = ITEM_NONE;
@@ -4408,22 +4088,6 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
                 ClearLocalItem(victim, ev.itemId);
             } else {
                 ClearReplicaActors(victim, ev.itemId);
-            }
-            // Full host authority: when OUR puppet kart is the thief or the victim,
-            // nothing else will move its HUD window. The snapshot mirror in
-            // UpdatePuppets cannot fire for this either, because the bookkeeping
-            // above already set mSlotKnownItem[localSlot] to the post-theft value,
-            // so the host's next snapshot reads as "unchanged". ev.itemId is the
-            // stolen item (victim's old = thief's new), so both directions are
-            // fully described by it plus what we held a moment ago.
-            if (net.GetRole() == Role::Client && net.ClientServerRace() &&
-                (ev.slot == localSlot || ev.targetSlot == localSlot)) {
-                if (prevLocalItem != ITEM_NONE) {
-                    ClearLocalItem(0, prevLocalItem);
-                }
-                if (ev.slot == localSlot && ev.itemId != ITEM_NONE) {
-                    func_8007ABFC(0, (s32) ev.itemId);
-                }
             }
             continue;
         }
@@ -4570,7 +4234,6 @@ void NetPuppet::Reset() {
     NetSession::Instance().SetStateProvider(nullptr);
     NetSession::Instance().SetFillerProvider(nullptr);
     NetSession::Instance().SetRankProvider(nullptr);
-    NetSession::Instance().SetInputProvider(nullptr);
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         if (mNameTag[slot] != nullptr) {
             if (LiveTag(mNameTag[slot]) != nullptr) {

@@ -25,7 +25,6 @@ extern "C" {
 #include "code_80005FD0.h"
 #include "math_util_2.h"
 #include "racing/collision.h"
-#include "racing/race_logic.h" // NetHostGuestKart (client-server human-targeting guard)
 #include <assets/models/common_data.h>
 extern s8 gPlayerCount;
 }
@@ -524,16 +523,6 @@ void OBombKart::Waypoint(s32 screenId) {
 Player* OBombKart::FindTarget() {
     for (size_t i = 0; i < NUM_PLAYERS; i++) {
         if ((gPlayers[i].type & PLAYER_HUMAN) == 0) {
-            continue;
-        }
-        // Client-server: PLAYER_HUMAN no longer means "a human sitting at THIS
-        // machine" - a guest kart is marked human on the host purely so its
-        // networked pad drives its physics. This bomb targets humans by design ("so
-        // it doesn't go after AI karts"), so without this the host's bomb starts
-        // hunting guest karts it never used to touch, and its blast applies
-        // VERTICAL_TUMBLE_TRIGGER to anything within 25 units - observed as a guest
-        // kart crashing in lockstep with the local one.
-        if (NetHostGuestKart((s32) i)) {
             continue;
         }
         if (is_within_distance_2d(Pos[0], Pos[2], gPlayers[i].pos[0], gPlayers[i].pos[2], 500)) {

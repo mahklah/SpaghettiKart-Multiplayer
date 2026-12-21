@@ -1,5 +1,8 @@
 # Client-server netplay: host simulates all karts, clients send input
 
+> **Retired 2026-12-21:** This document is historical. The client-server model and
+> its implementation were removed; see [`plans/remove-client-server.md`](remove-client-server.md).
+
 Owner decision 2026-11-30: after the puppet (each-side-authoritative) model kept
 producing "Mario in front on one screen, Luigi in front on the other" and "the bump
 registers for one player and not the other", we move to **full client-server**: the

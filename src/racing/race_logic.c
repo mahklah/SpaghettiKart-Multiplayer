@@ -515,22 +515,7 @@ void func_8028EF28(void) {
         } else if (gLapCountByPlayerId[i] > gPlayers[i].lapCount) {
             gPlayers[i].lapCount++;
 
-            // Netplay client-server: a guest kart is PLAYER_HUMAN on the HOST only so
-            // its networked pad drives its physics - there is no human at this machine
-            // for it. Everything below is vanilla's "a human finished" cascade: it
-            // retires the kart (PLAYER_CINEMATIC_MODE, which update_race_position_data
-            // then skips, so the kart visibly stops) and, in a 2-player race, ends the
-            // race and force-spins-out the runner-up. Reported from the first CS run
-            // ("Luigi suddenly stopped", "Mario got hit and Luigi crashed the same
-            // way"). Excluding these karts restores exactly what puppet mode does,
-            // where they are CPU/stripped and fall through to the CPU lap-3 branch.
-            // The OR is the mirror case: on a client-server CLIENT our OWN kart is a
-            // puppet (stripped of PLAYER_HUMAN, so it cannot match the test above),
-            // yet this cascade is precisely what ENDS the versus race on this machine.
-            // It must still run when the local player's kart finishes, exactly as it
-            // does for the same kart in classic netplay, where it is a real HUMAN.
-            if (((gPlayers[i].type & PLAYER_HUMAN) != 0 && !NetHostGuestKart(i)) ||
-                NetCsClientOwnKart(i)) {
+            if ((gPlayers[i].type & PLAYER_HUMAN) != 0) {
                 if (gPlayers[i].lapCount == 3) {
                     func_8028EEF0(i);
 
@@ -810,16 +795,6 @@ void func_8028F970(void) {
         if (player->type & PLAYER_CPU) {
             continue;
         }
-        // Client-server: this loop hands hot-seat power to every local human - L_TRIG
-        // cycles that player's camera and zeroes his controller, START pauses the game
-        // with THIS controller's index. A guest kart is PLAYER_HUMAN on the host purely
-        // so its networked pad drives its physics, so without this a guest pressing
-        // START would pause the HOST's race (the START guard below only excludes this
-        // machine being a guest, not a guest kart sitting on a host).
-        if (NetHostGuestKart((s32) i)) {
-            continue;
-        }
-
         if (gActiveScreenMode != SCREEN_MODE_3P_4P_SPLITSCREEN) {
             if ((controller->buttonPressed & L_TRIG) && !(controller->button & R_TRIG)) {
                 controller->buttonPressed &= 0xFFDF;

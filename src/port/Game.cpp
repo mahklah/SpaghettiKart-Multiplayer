@@ -1096,7 +1096,7 @@ int ParseNetCharacter(const std::string& s) {
 void ApplyNetLaunchArgs(int argc, char** argv) {
     using namespace SK::Net;
     bool host = false, join = false, gotName = false, gotPort = false;
-    bool csMode = false, classicMode = false, puppetDebug = false, audioDebug = false;
+    bool puppetDebug = false, audioDebug = false;
     std::string ip, name = "Player", track, character;
     uint16_t port = kDefaultPort;
     for (int i = 1; i < argc; i++) {
@@ -1133,10 +1133,8 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             if (const char* v = value("--track")) {
                 track = v;
             }
-        } else if (a == "--cs") {
-            csMode = true;
         } else if (a == "--classic") {
-            classicMode = true;
+            // Accepted for launcher compatibility; classic is the only netplay model.
         } else if (a == "--puppetdebug") {
             puppetDebug = true;
         } else if (a == "--audiodebug") {
@@ -1146,19 +1144,6 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             // fixed (60 logic steps/s) and can no longer be toggled per machine.
             printf("[net] pacing flags are inert: net race pacing is fixed\n");
         }
-    }
-    // FIXED multiplayer model: classic netplay is the shipping mode. The
-    // client-server experiment is reachable ONLY through the explicit --cs
-    // launcher flag, and `gNetClientServer` is pinned on every launch (there is
-    // no menu toggle any more, so a stale 1 left over from a previous --cs run
-    // could never be unticked otherwise). --classic is accepted as an explicit
-    // synonym. A plain double-click launch therefore always means classic.
-    {
-        const int cs = csMode ? 1 : 0;
-        (void) classicMode;
-        CVarSetInteger("gNetClientServer", cs);
-        CVarSave();
-        printf("[net] client-server mode %s (fixed: classic is the shipping mode)\n", cs ? "ON" : "off");
     }
     if (puppetDebug) {
         CVarSetInteger("gNetPuppetDebug", 1);
