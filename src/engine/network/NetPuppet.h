@@ -269,20 +269,10 @@ private:
     uint8_t mPrevFlags[kMaxPlayers] = {}; // effect bits from the last snapshot (squish edge detect)
     bool mRacing = false;
     bool mHostPaused = false; // last pause state the host broadcast
-    // Netplay fixed race pacing: while a race is live, every machine is pinned at
-    // exactly 60 logic ticks per wall-clock second - 60 fps x 1 tick normally, with
-    // a durable 30 fps x 2 tick fallback if the host cannot reach 60 fps. Local
-    // fps/tick settings are saved and restored when the race ends; because the
-    // logic rate is fps x gTickLogic, any per-machine difference desyncs the race.
+    // Save the player's game-speed setting while netplay enforces the normal
+    // two-tick outer-loop cadence, then restore it when the race ends.
     bool mRacePacingOn = false;
-    int mSavedInterpFps = 30;
     int mSavedTickLogic = 2;
-    bool mPaceFallback30 = false; // set once the 60 fps target proved unreachable
-    // Measured rendered frame rate while pacing (logic steps/s are fps x gTickLogic).
-    uint64_t mPaceSinceMs = 0;
-    uint32_t mPaceFrames = 0;
-    int mPaceLowWindows = 0;
-    uint64_t mPaceAppliedMs = 0; // when the current pacing window opened, for the log
     void DisableRacePacing(const char* why);
     AText* mNameTag[kMaxPlayers] = {};
 

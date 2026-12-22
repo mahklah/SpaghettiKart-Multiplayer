@@ -146,6 +146,28 @@ im now mario but in ranking box i'm still bowser"
   5. Updated [`player_select_menu_act()`](src/menus.c:1564) to save the original menu’s character preference only when it changes. [`build_check.bat`](build_check.bat) passed with `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`; runtime retest is still required.
 - **Fix:** host restore, original-menu preference persistence, and live balloon-row identity now use the saved/current character state. Opt-in diagnostics are available through the existing `gNetBattleDebug` setting. The owner’s latest retest passed; countdown, enlarged rank styling, and alive-time runtime verification remain pending.
 
+### Report 7: ranking list keeps stale identities after a new Grand Prix
+
+- Status: implemented; build green, in-game retest pending
+- **Complaint (verbatim):** "after a grandprix, i started a new one, and i was bowser and another player was bowser in the ranking box to the left. i bumped into mario and then bowser in the box lost a balloon. why we still have these problems? can't we reset this list after hosting a new game?"
+- **Expected:** starting a new Grand Prix after hosting resets the left ranking list to the current race’s participants and character identities, without stale Bowser entries or balloon-state carryover.
+- **Actual:** after starting a new Grand Prix, the host and another player are both shown as Bowser in the left ranking box. Bumping Mario then Bowser in the box causes a balloon loss, indicating stale or incorrectly mapped ranking state.
+- **Cause:** confirmed stale balloon-count carryover in [`clear_all_player_balloons()`](src/code_80057C60.c:5884), plus a live-board cache that can bind old karts to a new `StartSeq` before spawn. Duplicate Bowser assignment is not confirmed.
+- **Attempts:**
+  1. Read the latest host/client logs and the host/leave/race-start paths > client2 log shows `p0 balloons=-1` and `p7 balloons=0` during a later `mode=2` race, so battle balloon state is surviving into a new race. No source change yet; inspect spawn initialization and hit handling next.
+  2. Confirmed [`clear_all_player_balloons()`](src/code_80057C60.c:5878) resets only the three status entries and never resets `gPlayerBalloonCount`; [`SnapshotKart()`](src/engine/network/NetPuppet.cpp:874) then replicates that stale count. This is a shared reset defect, not merely a ranking display issue.
+  3. Traced the original ranking update in [`func_8005C980()`](src/code_80057C60.c:2259): `D_8018CF28[temp_v1] = &gPlayerOne[sp0]` runs before `sp0` is assigned from [`gGPCurrentRacePlayerIdByRank`](src/code_80057C60.c:2283), so it writes a stale player pointer. The initialization in [`code_8006E9C0.c`](src/code_8006E9C0.c:456) assigns player pointers by player ID, confirming the intended mapping.
+  4. Checked historical source and available readers > the pointer array semantics are not established by current C callers; the proposed edit was speculative and was reverted. No ranking-pointer change retained.
+  5. Log timeline confirms [`DrawBattleLiveBox()`](src/port/ui/NetOverlay.cpp:904) runs after `StartSeq` changes but before [`NetPuppet::OnRaceStart()`](src/engine/network/NetPuppet.cpp:2142) and before the new karts spawn. It resets `sBattlePart` and immediately caches old `PLAYER_EXISTS` rows with the new race ID. The host log shows `rosterCharacter=7`, `engineCharacter=6`, and `rowCharacter=7` immediately before `OnRaceStart`.
+  6. Confirmed the overlay’s old-field cache can occur before `OnRaceStart`; the engine’s race-state boundary is `RACE_INIT` after `setup_race()` spawns the new grid. No live-list edit was retained.
+  7. Ran [`build_check.bat`](build_check.bat) after the balloon reset > `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`; no in-game verification was performed. Stopped further source edits because the duplicate Bowser entries and the exact left-hand renderer are not established by the current evidence.
+  7. Ran [`build_check.bat`](build_check.bat) after the balloon reset > `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`; no in-game verification was performed.
+  8. Owner clarified the affected display: "The custom netplay overlay: rows with character names, player names/CPU labels, and balloon counts." This is [`DrawBattleLiveBox()`](src/port/ui/NetOverlay.cpp:904), not the original N64 portrait HUD. Its `StartSeq` reset and first-sighting cache remain the relevant path.
+  9. Owner confirmed the custom overlay. Traced the actual ordering: `StartSeq` changes and the GUI can draw before `OnRaceStart()` and `setup_race()` spawn the new grid. A spawn-ready sequence is the reliable boundary; `RACE_*` states alone can still contain the old field.
+  10. Added the spawn-ready sequence and first-sighting diagnostics, corrected cache initialization, and ran [`build_check.bat`](build_check.bat) > `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`. No in-game verification was performed.
+- **Fix:** [`clear_all_player_balloons()`](src/code_80057C60.c:5878) resets `gPlayerBalloonCount`. [`NetplayGridSpawnSeq()`](src/spawn_players.h:12) increments after each netplay grid spawn, and [`DrawBattleLiveBox()`](src/port/ui/NetOverlay.cpp:907) now waits for that new spawn before caching participants. First-sighting diagnostics include PID, slot, roster/engine/row character, race state, `StartSeq`, and spawn sequence. Build is green; in-game retest is pending.
+- **Next evidence needed:** runtime retest of Battle -> new Grand Prix, checking that no old rows appear during track loading and that the new overlay rows use the new roster characters.
+
 ### Report 2: client kart is labeled CPU after elimination
 
 - Status: closed — not reproducible; no fix applied

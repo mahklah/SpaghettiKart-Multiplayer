@@ -7,6 +7,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Monotonic counter incremented after every netplay grid spawn. The overlay uses
+// it to avoid caching the previous race's karts under a newly armed StartSeq.
+uint32_t NetplayGridSpawnSeq(void);
 // Spawn row for grid index i during a net race (= the lobby slot driving it);
 // -1 offline. Defined with C linkage in engine/network/NetPuppet.cpp.
 int NetplayRowForGridIndex(int gridIndex);

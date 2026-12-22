@@ -11,11 +11,11 @@ Both are now hardwired in code, not configurable:
   every existing kart/object/actor is always enqueued/visible; the hardware
   frustum still clips what is genuinely off screen (far plane fixed at 10000 in
   `guPerspectiveF.c`). Highest-detail models are unconditional.
-- **FIXED race pacing.** A live net race pins every machine to exactly 60 logic
-  steps per wall-clock second: normally 60 fps x 1 tick, with a durable
-  30 fps x 2 ticks fallback (still 60/s) if the machine cannot hold 60 fps. Local
-  FPS, Match Refresh Rate, vsync and the Tools Game Speed buttons cannot change
-  the sim rate while racing; the local dials are saved and restored at race end.
+- **FIXED race pacing (2026-12-22):** a live net race uses two logic ticks per nominal
+  30 Hz outer-loop iteration (60 logic steps/s at nominal cadence). The renderer FPS
+  override and incorrect 30 fps fallback were removed; the graphics FPS setting now
+  controls presentation independently. The saved game-speed setting is restored at
+  race end.
   `gNetNetplay60Hz` and the "Netplay Race Frame Rate" checkbox are gone; the
   `--60hz`/`--no60hz` launcher flags are accepted but inert.
 - **FIXED multiplayer feel constants.** Remote puppet follow is a constant 75 %;

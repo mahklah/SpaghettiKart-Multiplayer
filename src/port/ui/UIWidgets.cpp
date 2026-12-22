@@ -1,4 +1,5 @@
 #include "UIWidgets.h"
+#include <algorithm>
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include <imgui_internal.h>
 #include <sstream>
@@ -348,6 +349,11 @@ void PopStyleSlider() {
 
 bool SliderInt(const char* label, int32_t* value, const IntSliderOptions& options) {
     bool dirty = false;
+    const int32_t clamped = std::clamp(*value, options.min, options.max);
+    if (clamped != *value) {
+        *value = clamped;
+        dirty = true;
+    }
     std::string invisibleLabelStr = "##" + std::string(label);
     const char* invisibleLabel = invisibleLabelStr.c_str();
     ImGui::PushID(label);

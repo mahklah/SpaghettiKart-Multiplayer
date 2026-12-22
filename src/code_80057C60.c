@@ -5876,6 +5876,7 @@ void init_all_player_balloons(Player* player, s8 arg1) {
 }
 
 void clear_all_player_balloons(UNUSED Player* player, s8 playerIndex) {
+    gPlayerBalloonCount[playerIndex] = 0;
     gPlayerBalloonStatus[playerIndex][0] = BALLOON_STATUS_GONE;
     gPlayerBalloonStatus[playerIndex][1] = BALLOON_STATUS_GONE;
     gPlayerBalloonStatus[playerIndex][2] = BALLOON_STATUS_GONE;

@@ -1,4 +1,5 @@
 #include "ResolutionEditor.h"
+#include <algorithm>
 #include <imgui.h>
 #include <libultraship/libultraship.h>
 
@@ -538,7 +539,7 @@ void UpdateResolutionVars() {
 bool IsDroppingFrames() {
     // a rather imprecise way of checking for frame drops.
     // but it's mostly there to inform the player of large drops.
-    const short targetFPS = CVarGetInteger("gInterpolationFPS", 30);
+    const short targetFPS = std::max(60, CVarGetInteger("gInterpolationFPS", 60));
     const float threshold = targetFPS / 20.0f + 4.1f;
     return ImGui::GetIO().Framerate < targetFPS - threshold;
 }

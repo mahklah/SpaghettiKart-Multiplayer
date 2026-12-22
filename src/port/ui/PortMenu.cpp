@@ -1,12 +1,10 @@
 #include "PortMenu.h"
 #include "UIWidgets.h"
 #include "port/Game.h"
-#include "port/Engine.h" // GameEngine::NetplayFpsOverride (frame-rate label)
 #include "ship/window/gui/GuiMenuBar.h"
 #include "ship/window/gui/GuiElement.h"
 #include <variant>
 #include "ship/utils/StringHelper.h"
-#include <spdlog/fmt/fmt.h>
 #include <variant>
 #include <tuple>
 #include "ResolutionEditor.h"
@@ -281,35 +279,10 @@ void PortMenu::AddSettings() {
             }
         })
         .PreFunc([](WidgetInfo& info) {
-            // Label rebuilt every frame, because a live net race raises the frame
-            // rate WITHOUT touching this setting (GameEngine::NetplayFpsOverride, so
-            // it can never leak into config.yml). Left as-is, the menu would read
-            // "Current FPS: Original (30)" while the race was genuinely running 60
-            // and look like the netplay change had not taken effect.
-            // Exactly ONE %d must survive: UIWidgets renders this string with
-            // ImGui::Text(label, *value), i.e. one argument, and that argument is the
-            // saved cvar the slider thumb sits on - so %d stays the saved number and
-            // the boosted one is folded in as literal text by fmt, which leaves the
-            // %d untouched. Otherwise the label and its own thumb would disagree.
-            const int saved = CVarGetInteger("gInterpolationFPS", 30);
-            const uint32_t boosted = GameEngine::NetplayFpsOverride;
-            // Any non-zero override means a net race is pinning the rate (60, or
-            // the 30 fps x 2-tick fallback), whether it is above or below the
-            // player's own saved setting.
-            if (boosted != 0) {
-                info.name = fmt::format("Current FPS: %d - a net race is running it at {}", saved, boosted);
-            } else {
-                info.name = saved == std::static_pointer_cast<IntSliderOptions>(info.options)->defaultValue
-                                ? "Current FPS: Original (%d)"
-                                : "Current FPS: %d";
-            }
             if (mPortMenu->disabledMap.at(DISABLE_FOR_MATCH_REFRESH_RATE_ON).active)
                 info.activeDisables.push_back(DISABLE_FOR_MATCH_REFRESH_RATE_ON);
         })
-        .Options(IntSliderOptions().Tooltip(tooltip).Min(30).Max(maxFps).DefaultValue(30));
-    // Netplay race pacing is FIXED (not a toggle): a live net race always runs
-    // 60 logic steps per wall-clock second on every machine, ignoring the local
-    // FPS, refresh-rate and vsync settings, so no setting can desync the race.
+        .Options(IntSliderOptions().Tooltip(tooltip).Min(60).Max(maxFps).DefaultValue(60));
     AddWidget(path, "Match Refresh Rate", WIDGET_CVAR_CHECKBOX)
         .CVar("gMatchRefreshRate")
         .Options(CheckboxOptions().Tooltip("Matches interpolation value to the refresh rate of your display."));

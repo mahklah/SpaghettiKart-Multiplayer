@@ -12,7 +12,6 @@
 #include "engine/World.h"
 #include "engine/actors/Text.h"
 #include "port/Game.h"
-#include "port/Engine.h" // GameEngine::NetplayFpsOverride (race frame pacing)
 
 #include <ship/Context.h>
 
@@ -1109,22 +1108,14 @@ uint32_t NetPuppet::PuppetMask() const {
     return sPuppetMask;
 }
 
-// Undo the fixed race pacing, putting back exactly the local values that were in
-// place before the race started. Both dials are restored together: leaving
-// gTickLogic at 1 (or 2) after restoring the player's own fps would change their
-// offline speed forever.
+// Restore the player's game-speed setting when netplay race pacing ends.
 void NetPuppet::DisableRacePacing(const char* why) {
     if (!mRacePacingOn) {
         return;
     }
     mRacePacingOn = false;
-    mPaceFallback30 = false;
-    GameEngine::NetplayFpsOverride = 0; // back to the player's own setting
     gTickLogic = mSavedTickLogic;
-    mPaceFrames = 0;
-    mPaceSinceMs = 0;
-    mPaceLowWindows = 0;
-    SPDLOG_WARN("[Net] netplay pacing off ({}): {} fps x {} ticks", why, mSavedInterpFps, mSavedTickLogic);
+    SPDLOG_WARN("[Net] netplay logic pacing off ({}): restored {} ticks/frame", why, gTickLogic);
 }
 
 void NetPuppet::Tick() {
@@ -1208,75 +1199,19 @@ void NetPuppet::Tick() {
         Reset();
     }
 
-    // Netplay FIXED race pacing. The simulation advances once per RENDERED frame
-    // (`gTickLogic` times), so the logic rate is (achieved fps x gTickLogic). Any
-    // per-machine difference in that product - a local FPS slider, Match Refresh
-    // Rate, vsync clamping, or the Tools Game Speed buttons - diverges the two
-    // machines for the whole race. Therefore a live net race pins the product to
-    // exactly 60 logic steps per wall-clock second for everyone:
-    //   60 fps x 1 tick normally,
-    //   30 fps x 2 ticks as the durable fallback if this machine cannot hold 60.
-    // Both products are 60/s, so a slow machine and a fast one still advance the
-    // simulation at the same fixed rate. The local dials are re-asserted every
-    // frame while racing (so mid-race slider edits are inert) and restored exactly
-    // at race end.
-    // ponytail: frame-rate-based pacing with a fallback is the simplest thing that
-    // keeps both machines at 60 logic/s; an unevenly slow machine (e.g. a steady
-    // 45 fps) is the accepted ceiling until a wall-clock fixed-step accumulator
-    // replaces the per-frame gTickLogic loop. One PC can fall in that gap.
-    {
-        if (!racing) {
-            DisableRacePacing("race over");
-        } else if (!mRacePacingOn) {
+    // Keep the engine's normal two-tick cadence: the outer loop averages 30 Hz and
+    // interpolation submits multiple presents per outer iteration. Do not derive the
+    // logic rate from presented FPS; save and restore the player's game-speed value.
+    if (!racing) {
+        DisableRacePacing("race over");
+    } else {
+        if (!mRacePacingOn) {
             mRacePacingOn = true;
-            mPaceFallback30 = false;
-            mSavedInterpFps = CVarGetInteger("gInterpolationFPS", 30);
             mSavedTickLogic = gTickLogic;
-            // Set through the engine's override, NOT by writing gInterpolationFPS:
-            // that cvar is persisted to config.yml, while gTickLogic is not. A race
-            // cut off by a quit must not leave the next offline launch at the wrong
-            // pacing. See GameEngine::NetplayFpsOverride / GetInterpolationFPS().
-            GameEngine::NetplayFpsOverride = kNetPaceFps;
-            gTickLogic = kNetPaceTicksPerFrame;
-            mPaceFrames = 0;
-            mPaceSinceMs = 0;
-            mPaceLowWindows = 0;
-            mPaceAppliedMs = NowMs();
-            SPDLOG_WARN("[Net] netplay pacing FIXED: {} fps x {} ticks -> {} logic steps/s ({} fps x {} tick)",
-                        mSavedInterpFps, mSavedTickLogic, (unsigned) kNetLogicStepsPerSec, kNetPaceFps,
-                        kNetPaceTicksPerFrame);
-        } else {
-            // Re-assert both dials every frame: no menu slider, cvar, or Tools
-            // button may change the simulation rate mid-race.
-            GameEngine::NetplayFpsOverride = mPaceFallback30 ? kNetFallbackFps : kNetPaceFps;
-            gTickLogic = mPaceFallback30 ? kNetFallbackTicksPerFrame : kNetPaceTicksPerFrame;
-            if (!mPaceFallback30) {
-                // Watchdog: a machine that cannot sustain the 60 fps target would
-                // run 60 x 1 = 60 only if it actually renders 60. Two consecutive
-                // 500 ms windows below 55 fps switch to 30 fps x 2 ticks, which is
-                // still 60 logic steps/s (not the old half-speed restore). Latch for
-                // the rest of the race so the two rates can never flap.
-                mPaceFrames++;
-                if (mPaceSinceMs == 0) {
-                    mPaceSinceMs = NowMs();
-                } else if (const uint64_t span = NowMs() - mPaceSinceMs; span >= 500) {
-                    const int achieved = (int) (mPaceFrames * 1000 / span);
-                    mPaceFrames = 0;
-                    mPaceSinceMs = NowMs();
-                    if (achieved >= 55) {
-                        mPaceLowWindows = 0;
-                    } else if (++mPaceLowWindows >= 2) {
-                        mPaceFallback30 = true;
-                        mPaceFrames = 0;
-                        mPaceSinceMs = 0;
-                        mPaceLowWindows = 0;
-                        SPDLOG_WARN("[Net] pacing fallback after {} ms: only {} fps achieved -> 30 fps x 2 ticks "
-                                    "(still 60 logic steps/s)",
-                                    (unsigned) (NowMs() - mPaceAppliedMs), achieved);
-                    }
-                }
-            }
+            SPDLOG_WARN("[Net] netplay logic pacing FIXED: {} Hz outer loop x {} ticks -> {} logic steps/s",
+                        kNetOuterLoopFps, kNetTicksPerOuterLoop, (unsigned) kNetLogicStepsPerSec);
         }
+        gTickLogic = kNetTicksPerOuterLoop;
     }
 
     // Watchdog: the session still claims a race is live, but THIS machine has
@@ -4208,6 +4143,7 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
 }
 
 void NetPuppet::Reset() {
+    DisableRacePacing("reset");
     mRacing = false;
     memset(mBattleGhostTransition, 0, sizeof(mBattleGhostTransition));
     mBattlePartsKnown = false;

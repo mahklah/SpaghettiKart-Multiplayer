@@ -27,6 +27,8 @@ extern "C" {
 #include "defines.h" // PLAYER_EXISTS, NUM_PLAYERS
 #include "main.h"    // gPlayers, Player
 #include "menu_items.h" // gCharacterCelebrateAnimation, gCharacterDefeatAnimation
+#include "spawn_players.h" // NetplayGridSpawnSeq
+#include "racing/race_logic.h" // gRaceState, RACE_*
 extern s16 gPlayerBalloonCount[]; // v25 net Battle live balloon counts
 }
 
@@ -885,6 +887,7 @@ struct BattleRow {
 // eliminated-but-present and DEAD once vanished.
 struct BattleParticipants {
     uint32_t seq = 0; // StartSeq this record belongs to
+    uint32_t spawnSeq = 0; // grid spawn that produced these participants
     bool seen[kMaxPlayers] = {};
     uint8_t character[kMaxPlayers] = {};
     uint8_t slot[kMaxPlayers] = {};
@@ -906,10 +909,17 @@ void DrawBattleLiveBox(NetSession& net, float win) {
     int rowCount = 0;
     const uint8_t localSlot = net.LocalSlot();
     const uint32_t puppetMask = NetPuppet::Instance().PuppetMask();
-    // Fresh Battle (new StartSeq): forget the previous match's participants.
+    // StartSeq changes while the previous grid is still loaded. Do not bind that
+    // old field to the new race: wait until setup_race() spawns a new grid.
+    const uint32_t spawnSeq = NetplayGridSpawnSeq();
     if (sBattlePart.seq != net.StartSeq()) {
         sBattlePart = BattleParticipants{};
         sBattlePart.seq = net.StartSeq();
+        sBattlePart.spawnSeq = spawnSeq;
+    } else if (sBattlePart.spawnSeq != spawnSeq) {
+        sBattlePart = BattleParticipants{};
+        sBattlePart.seq = net.StartSeq();
+        sBattlePart.spawnSeq = spawnSeq;
     }
     for (int pid = 0; pid < NUM_PLAYERS; pid++) {
         const Player& pl = gPlayers[pid];
@@ -945,10 +955,11 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         row.character = roster.used && roster.character < kNumCharacters
                             ? roster.character
                             : sBattlePart.character[pid];
-        if (NetBattleDebugEnabled() && pid == 0 && firstSighting) {
-            char line[192];
-            snprintf(line, sizeof(line), "LiveRow host pid=%d slot=%d rosterUsed=%d rosterCharacter=%d engineCharacter=%d rowCharacter=%d",
-                     pid, sBattlePart.slot[pid], roster.used ? 1 : 0, roster.character, pl.characterId, row.character);
+        if (NetBattleDebugEnabled() && firstSighting) {
+            char line[224];
+            snprintf(line, sizeof(line), "LiveRow pid=%d slot=%d rosterUsed=%d rosterCharacter=%d engineCharacter=%d rowCharacter=%d raceState=%d startSeq=%u spawnSeq=%u",
+                     pid, sBattlePart.slot[pid], roster.used ? 1 : 0, roster.character, pl.characterId, row.character,
+                     (int) gRaceState, (unsigned) net.StartSeq(), (unsigned) NetplayGridSpawnSeq());
             NetBattleLog(line);
         }
         row.slot = sBattlePart.slot[pid];

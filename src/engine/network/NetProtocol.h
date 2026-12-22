@@ -70,25 +70,15 @@ constexpr uint8_t kBattleHitGhostBomb = 12;
 constexpr uint8_t kBattleHitBump = 13;
 constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
 
-// FIXED net race pacing (2026-12-16). The simulation advances once per rendered
-// frame, gTickLogic times (`push_frame` -> `process_game_tick`), so the logic
-// rate is (achieved fps x gTickLogic). Any per-machine difference in that
-// product - a local FPS slider, Match Refresh Rate, vsync clamping, or the Tools
-// Game Speed buttons - desyncs the race. A live net race therefore pins BOTH
-// machines to exactly kNetLogicStepsPerSec logic steps per wall-clock second:
-//   primary path:  kNetPaceFps x kNetPaceTicksPerFrame  = 60 logic steps/s
-//   fallback path: kNetFallbackFps x kNetFallbackTicks  = 60 logic steps/s
-// The fallback exists only so a machine that cannot hold 60 fps stays at the
-// same 60/s logic rate instead of the old half-speed 30/s. Pinned by
-// TestFixedPaceInvariant in net_selfcheck (the product equality is the whole
-// invariant - a future edit to one dial must not break the other).
-constexpr uint32_t kNetPaceFps = 60;
-constexpr int kNetPaceTicksPerFrame = 1;
-constexpr uint32_t kNetFallbackFps = 30;
-constexpr int kNetFallbackTicksPerFrame = 2;
-constexpr uint32_t kNetLogicStepsPerSec = kNetPaceFps * (uint32_t) kNetPaceTicksPerFrame;
-static_assert(kNetLogicStepsPerSec == kNetFallbackFps * (uint32_t) kNetFallbackTicksPerFrame,
-              "primary and fallback net race pacing must yield the same 60 logic steps/s");
+// Netplay uses the engine's nominal 30 Hz outer-loop cadence: two logic ticks per
+// iteration gives 60 logic steps/s. Interpolation can submit multiple presents per
+// outer iteration, so presented FPS is not the logic rate and must not change it.
+// ponytail: nominal cadence is not a wall-clock fixed-step guarantee under overload;
+// upgrade to a time-based accumulator if slow machines must maintain logic speed.
+constexpr uint32_t kNetOuterLoopFps = 30;
+constexpr int kNetTicksPerOuterLoop = 2;
+constexpr uint32_t kNetLogicStepsPerSec = kNetOuterLoopFps * (uint32_t) kNetTicksPerOuterLoop;
+static_assert(kNetLogicStepsPerSec == 60, "netplay must preserve 60 logic steps/s");
 constexpr uint8_t kNumCharacters = 8; // Mario..Bowser, one per player max
 constexpr size_t kMaxNameLen = 16; // includes null terminator
 

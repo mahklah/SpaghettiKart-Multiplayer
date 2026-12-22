@@ -30,6 +30,12 @@
 #include "port/Game.h"
 #include "racing/race_logic.h" // NetplaySessionActive, NetBattleDebug bridges
 
+static uint32_t gNetGridSpawnSeq = 0;
+
+uint32_t NetplayGridSpawnSeq(void) {
+    return gNetGridSpawnSeq;
+}
+
 f32 D_80165210[8];
 f32 D_80165230[8];
 UNUSED f32 D_80165250[8];
@@ -731,7 +737,14 @@ void spawn_players_netplay_one_player(f32* arg0, f32* arg1, f32 arg2) {
         const s32 row = NetplayRowForGridIndex(i);
         const s32 tile = row >= 0 ? row : i;
         spawn_player(&gPlayers[i], (s8) i, arg0[tile], arg1[tile], arg2, 32768.0f, gCharacterSelections[i], type);
+        if (NetBattleDebugEnabled()) {
+            char line[128];
+            snprintf(line, sizeof(line), "spawn race pid=%d row=%d character=%d type=%04X",
+                     (int) i, (int) tile, (int) gPlayers[i].characterId, (unsigned) gPlayers[i].type);
+            NetBattleLog(line);
+        }
     }
+    gNetGridSpawnSeq++;
     D_80164A28 = 0;
     func_80039AE4();
 }
@@ -793,11 +806,13 @@ void spawn_players_netplay_battle(void) {
         spawn_player(&gPlayers[i], (s8) i, x, z, kBattleSpawnHeight[arena], (f32) yaw, gCharacterSelections[i], type);
         if (NetBattleDebugEnabled()) {
             char line[192];
-            snprintf(line, sizeof(line), "spawn battle pid=%d row=%d arena=%d pos=(%.0f,%.0f) yaw=%d type=%04X",
-                     (int) i, (int) tile, (int) arena, x, z, (int) yaw, (unsigned) gPlayers[i].type);
+            snprintf(line, sizeof(line), "spawn battle pid=%d row=%d arena=%d character=%d pos=(%.0f,%.0f) yaw=%d type=%04X",
+                     (int) i, (int) tile, (int) arena, (int) gPlayers[i].characterId, x, z, (int) yaw,
+                     (unsigned) gPlayers[i].type);
             NetBattleLog(line);
         }
     }
+    gNetGridSpawnSeq++;
     D_80164A28 = 0;
     func_80039AE4();
     if (NetBattleDebugEnabled()) {
