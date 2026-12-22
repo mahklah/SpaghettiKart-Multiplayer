@@ -1,205 +1,72 @@
-# Networked item replication — plan
+# Networked item replication
 
-Build/verify for this and every other netplay change: see **Build + verify**
-at the top of `plans/multiplayer-plan.md` (`build_check.bat` does both gates).
+## Goal and scope
 
-## Track item boxes collect for puppets (owner report 2026-12-12)
+Keep the current classic host/client item model documented without reopening completed implementation work. This plan records source behavior and known ceilings; it is not a runtime sign-off.
 
-A "?" track item box (`ACTOR_ITEM_BOX` / hot-air-balloon box) that a PUPPET drove
-through did not disappear for other players. Root cause: track item boxes are not
-networked (each machine simulates its own), and the collection loop
-`evaluate_collision_for_players_and_actors` ([`actors.c`](../src/racing/actors.c))
-is skipped for puppets entirely - that exemption exists so DAMAGE resolves on the
-owner's machine, but an item box is track geometry, not damage. So a puppet driving
-over a box left it on screen forever for everyone.
+The current wire protocol is 35 in [`NetProtocol.h`](../src/engine/network/NetProtocol.h:50). Build and self-check instructions remain centralized in [`multiplayer-plan.md`](multiplayer-plan.md); [`build_check.bat`](../build_check.bat) is the project gate. No build or runtime verification was run for this documentation-only compaction.
 
-Fix: puppets now run a box-only collection pass - they collect `ACTOR_ITEM_BOX` /
-`ACTOR_HOT_AIR_BALLOON_ITEM_BOX` locally (state 3 = deflate + respawn, same as
-vanilla) while staying exempt from every damage item. The item roll stays on the
-owner's machine; only the box disappearing is mirrored locally.
+## Current behavior and file locations
 
-## LAN bugfix round 2 (2026-11-26, protocol v8)
-Reports: (a) a banana nobody drives over never disappears, on every machine;
-(b) a thrown fake item box is invisible to the other players.
-- Root cause (a): free items (ground banana, rolling shell) that died to a
-  LOCAL collision on machine X were never announced. `ReportItemHit` only
-  forwarded *held* replicas, so the owner's real copy (and third peers'
-  ghosts) survived forever. Fix: new `ItemEvent::Consume` (v8) broadcast from
-  `destroy_destructable_actor`'s report hook whenever the dead state is a
-  hittable free state (`FreeHitState`, incl. landed `BANANA_ON_GROUND`); every
-  machine's consumer kills its own copy via `FindFreeItemActorNear` (owner +
-  type + impact position match — free items carry no instance id, but every
-  machine simulated the same actor from the same Use event). Reentrancy guard
-  `sApplyingRemoteEvents` stops the consumer's own destroys from re-broadcast.
-  The prune path's manual fake-box deflate needed its own emit (it skips
-  destroy_destructable_actor). Shells had the same latent bug (masked by their
-  expiry timer) and ride the same fix.
-- Root cause (b): `Actor::velocity[0..2]` (0x24) aliases
-  `FakeItemBox::playerId/targetY/unk_02C`. The replica-release helper wrote
-  position+velocity over those bytes, so the box lost its owner: the collision
-  self-drop filter then matched wrong karts, the update loop indexed
-  `gPlayers[]` with a speed value, and vanilla's drop `someTimer = 100` was
-  missing (hit window ended instantly). Fix: `ReleaseHeldReplica`'s fake-box
-  branch re-sets `playerId`, `targetY` and `someTimer` after the shared
-  pos/vel copy.
-- Also fixed in the same round: puppet prune only matched `DROPPED_BANANA`,
-  never landed `BANANA_ON_GROUND`, so a puppet could drive over ground bananas
-  forever without consuming them.
-- Follow-up (same day): peer fake boxes clipped halfway into the ground —
-  both replica drop paths hand-copied `targetY = pos[1]` (the held height)
-  while vanilla's release `func_802A1064` seats `targetY = terrain probe +
-  8.66`. Both paths now call the vanilla helper; its `unk30` probe is fresh
-  in each (held replica re-probes per frame; actor_init probes at spawn).
-- Selfcheck pins: `kProtocolVersion >= 8`, `Consume == 7`, Consume round-trip
-  carries x/y/z.
+- [`NetItemForActor()`](../src/engine/network/NetPuppet.cpp:1048) assigns wire ids to bananas, banana bunches, single/triple shells, blue spiny shells, and fake item boxes. [`NetPuppet::SyncItems()`](../src/engine/network/NetPuppet.cpp:3363) watches locally owned actor transitions and emits `Equip`, `Use`, and related item events after the engine update. Parent/child ids preserve triple-shell and banana-bunch releases.
+- [`NetPuppet::SpawnHeldReplica()`](../src/engine/network/NetPuppet.cpp:3527) and [`NetPuppet::ReleaseHeldReplica()`](../src/engine/network/NetPuppet.cpp:3621) create or update peer replicas. [`NetPuppet::ApplyRemoteItems()`](../src/engine/network/NetPuppet.cpp:3911) consumes events and also handles Thunderbolt, `Hit`, `Stow`, `Consume`, and `BooSteal`.
+- [`NetSession::BroadcastItemEvent()`](../src/engine/network/NetSession.cpp:916) relays item events while retaining owner-slot semantics for events reported about another kart. [`NetSession::HandleEventPacket()`](../src/engine/network/NetSession.cpp:1889) validates/relays events, including the special owner-slot cases for free-item consumption and Battle hits.
+- [`NetPuppet::ReportItemHit()`](../src/engine/network/NetPuppet.cpp:3489) reports held-item hits to the owner. The file-local [`BroadcastFreeConsume()`](../src/engine/network/NetPuppet.cpp:3336) reports destruction of a free item; [`NetPuppet::ConsumeFreeItem()`](../src/engine/network/NetPuppet.cpp:3734) removes the matching local copy by owner, type, and approximate impact position.
+- [`evaluate_collision_for_players_and_actors()`](../src/racing/actors.c:2196) keeps general player/actor collision resolution on locally driven karts. Its puppet-only branch collects normal and hot-air-balloon track item boxes locally, while the item roll remains on the owner's machine.
+- The file-local [`PruneItemsInsidePuppets()`](../src/engine/network/NetPuppet.cpp:3238) handles free shells, dropped/landed bananas, and grounded fake boxes overlapping puppets. It also reports Battle hits and applies the local non-Battle tumble behavior.
+- [`SnapshotKart()`](../src/engine/network/NetPuppet.cpp:803) carries item-window, Star, Boo, Thunderbolt, and Battle state in [`StatePayload`](../src/engine/network/NetProtocol.h:521). [`NetPuppet::UpdatePuppets()`](../src/engine/network/NetPuppet.cpp:2560) mirrors the item-window mirror, effect bits, and Battle balloon/ghost state.
+- [`NetPuppet::BooStealGrant()`](../src/engine/network/NetPuppet.cpp:3756) selects a remote item-window victim from the snapshot mirror, preferring occupied lobby slots and using AI fillers as fallback. [`NetPuppet::ClearLocalItem()`](../src/engine/network/NetPuppet.cpp:3809) clears the victim's real window and any still-held actor; [`NetPuppet::ClearReplicaActors()`](../src/engine/network/NetPuppet.cpp:3890) removes peer replicas.
 
-## Boo netplay (2026-11-26)
+Snapshot cadence is configured by [`kStateIntervalMs`](../src/engine/network/NetSession.cpp:52), currently 16 ms. It is a target interval, not a guarantee: [`NetSession::Tick()`](../src/engine/network/NetSession.cpp:818) runs from the rendered-frame path, so actual cadence depends on frame pacing.
 
-Vanilla has TWO Boo halves; both must cross the wire:
-A. Grant/steal: a box roll of ITEM_BOO spins the window, then `func_8007B040`
-   (update_objects.c) picks a random *other local* player with a filled item
-   window, copies the item into the thief's window and clears the victim's.
-   If nobody holds an item → empty grant (file-not-found sound).
-B. Use: `trigger_boo` sets BOO_EFFECT + BECOME_INVISIBLE; `apply_boo_effect`
-   fades `player->alpha` (self) and `gPlayerOtherScreensAlpha` to
-   ALPHA_BOO_EFFECT, self-ending after BOO_EFFECT_DURATION with a fade back.
-   While set, every item-collision case breaks early: Boo passes through
-   bananas/shells/fake boxes (items SURVIVE — unlike Star, which consumes).
+## Coverage and deliberate limitations
 
-Netplay design (as shipped):
-1. Mirror each slot's window item via a new `StatePayload.windowItem` byte
-   (raw game ITEM_* value, read from `player->currentItemCopy`): the window,
-   not the actors, is the inventory between pickup and use (a held actor is
-   only spawned on button press), so this one byte per snapshot covers box
-   rolls, hot-air-balloon grants and the host's CPU filler for free. Fed on
-   every snapshot into `mSlotKnownItem[]`.
-2. Steal: `func_8007B040` calls `NetBooStealTarget` before its local scan for
-   the local human kart (pid 0): pick a random victim from the mirror — lobby
-   humans first, filler rows as fallback — broadcast `BooSteal`
-   (slot=thief, targetSlot=victim, itemId=stolen) and supply the value to the
-   vanilla window machinery (which clears the held copy, shows the icon and
-   runs the steal animation exactly like a local steal). On a miss vanilla's
-   local scan proceeds unchanged (the CPU fallback for a host stealing its own
-   filler; guests see the filler's real contents via the mirror, so their
-   Boo works too). No candidate at all → empty grant, vanilla's
-   nobody-has-an-item case. `BooSteal` consumer: victim machine resets its
-   real window like vanilla's steal path (destroy_destructable_actor on a
-   still-held item as a race safety); peer machines drop any replica.
-3. Invisibility/invulnerability: BOO_EFFECT mirrored via `StatePayload.flags2`
-   bit0 (protocol v7). Rising edge seeds `gPlayerBooEffectStartTime[pid] =
-   gCourseTimer` and clears particlePool0 (mimics trigger_boo's human block);
-   NetPuppet calls `apply_boo_effect` every frame for boo-puppets so the fade
-   in/out runs on every machine (the expiry fade-back is timer-driven in the
-   vanilla function, so it happens even with a late bit-clear). Intangibility:
-   `PruneItemsInsidePuppets` skips ALL hits while the puppet carries
-   BOO_EFFECT — item survives on every screen, matching vanilla on the owner's.
-   (BECOME_INVISIBLE is deliberately NOT mirrored: every reader gates it on
-   PLAYER_HUMAN, which puppets lack.)
+### Actor and event replication
 
-Subtasks (implementation order):
-- [x] Protocol: `NetItem::Boo=11` (0x0B = ITEM_BOO; star 0x0A never crosses the
-      wire), `ItemEvent::BooSteal=6`, `StatePayload.flags2` + `windowItem`, v7 + selfcheck.
-- [x] Window mirror fed from the snapshot `windowItem` byte on every kart (own
-      karts included) + local claim/steal bookkeeping on BooSteal.
-- [x] `func_8007B040` hook (`NetBooStealTarget` extern-C, race_logic.h) before
-      the local scan, humans-first pick, vanilla local scan kept as fallback.
-- [x] `BooSteal` consumer: victim resets its real window (+held-actor safety);
-      peers drop replicas; mirrors updated on all machines.
-- [x] Snapshot flags2 emit + puppet mirror (BOO_EFFECT, timer seed, particle
-      clear, per-frame `apply_boo_effect`).
-- [x] Prune: BOO_EFFECT = full pass-through (no destroy); Star keeps consume-without-tumble.
-- [x] Build + selfcheck green. LAN verification: manual (two instances,
-      protocol v7 both sides).
+- Banana, banana bunch (including per-banana child identity), green shell, triple green shell, red shell, triple red shell, blue spiny shell, and fake item box.
+- Held replicas, release/throw, hit/stow cleanup, and free-item consumption are implemented through the event paths above.
+- Fake-box release restores the aliased owner field and uses the vanilla terrain-seating helper; this preserves the owner/timer/drop-height behavior without adding a second physics simulation.
+- Thunderbolt is event-only, with no actor: [`NetBroadcastThunder()`](../src/engine/network/NetPuppet.cpp:302) sends the use event, receivers apply local strikes, and owner snapshots carry the resulting effects.
 
-## Context (already built, do not redo)
-- `NetProtocol.h`: `EventPayload { type, slot, itemId, targetSlot, x,y,z, vx,vy,vz, extra }` (v2, serialized).
-- `NetSession`: `BroadcastItemEvent(ev)` sends (client→host→relay all); host validates `ev.slot` claim but **overwrites** it with `mLocalSlot` — must change so the host can attribute filler karts (see step 5). `ConsumeItemEvent(out)` drains a deque; host also receives its own relays.
-- `NetPuppet`: runs `Tick()` every frame while racing; knows slot↔playerId map (`PlayerIdForSlot`), puppet set (`mPlayerOfSlot`, `sPuppetMask`), and `NetLocalDrivesPlayer`-style ownership.
-- Hooks declared in `race_logic.h` but unimplemented/uncalled: `NetLocalDrivesPlayer`, `NetBroadcastItemUse`, `NetBroadcastThunder`. `NetIsPuppetPlayer` exists but has no call site yet.
-- `race_logic.c:788` and `menu_items.c` pause guards already reference `NetIsGuestClient` etc. — those compile and link fine today.
+### Snapshot/window/effect replicated, with different presentation limits
 
-## Design: held→free actor watcher (one emit point, not six)
-Every throw/drop path converges on the same engine state within one frame:
-`state: HELD_* → (RELEASED_*) MOVING_SHELL / DROPPED_BANANA / FAKE_ITEM_BOX_ON_GROUND`, with `playerId`, `pos`, `velocity` set before the frame's actor-update pass. The watcher scans the actor list once per frame after the engine updated it and emits an event on any transition it observes for a player this machine drives. No changes to any `update.inc.c`.
+- **Item window:** every snapshot carries the raw window item, used for Boo targeting, CPU-filler visibility, and mid-race handoff. This does not make every item an actor replica.
+- **Star:** owner-authoritative `STAR_EFFECT` is mirrored through snapshot flags. Puppet item pruning consumes items without applying the tumble while Star is active. Star music ducking remains owner-local. The snapshot window means a hit arriving just before the effect bit can still produce a local tumble.
+- **Boo:** window stealing and `BOO_EFFECT` are implemented. The effect bit drives the fade and item pass-through. The separate `BECOME_INVISIBLE` bit is emitted from kart props, but its puppet application is inside the Battle-only branch; do not count that bit as general ordinary-puppet invisibility replication.
+- **Mushroom family:** the window byte can carry a mushroom id for Boo/window purposes, but mushrooms do not have actor `Equip`/`Use` replication in [`NetItemForActor()`](../src/engine/network/NetPuppet.cpp:1048). Owner motion can appear on peers through kart snapshots. There is no dedicated mushroom actor/event path or mirrored `BOOST_EFFECT` field, so held-mushroom icon and boost-flame parity are not established by this path.
+- **Kiwano/POW:** Kiwano actors exist in the engine, but they are not mapped by [`NetItemForActor()`](../src/engine/network/NetPuppet.cpp:1048); POW is not part of this replication coverage. Neither is being added by this documentation task.
+- **Battle balloons:** current source carries balloon count, packed per-balloon status, alpha, and ghost state through [`StatePayload`](../src/engine/network/NetProtocol.h:600). Current two-rig Battle item/pop verification remains pending; do not infer runtime correctness from the fields alone.
 
-## Subtasks
+### Track item boxes
 
-1. **NetPuppet.cpp — ownership + emit**
-   - Implement `extern "C" int NetLocalDrivesPlayer(s32 pid)`: Offline → 1; racing as Host → 1 for every pid except puppet pids; Client → only pid 0 (its own kart).
-   - `SlotForPlayerId(pid)` inverse helper (mirror of `PlayerIdForSlot`, needs `net.LocalSlot()`).
-   - `NetPuppet::SyncItems(net)`: prev-state table `int16_t mPrevItemState[kNumActorSlots]` sized to the max actor list (100; see `gActorList`/`CM_GetActorSize()` — clamp to `CM_GetActorSize()` each frame, actors can grow). Iterate `CM_GetActor(i)`, skip `flags == 0`. For types {BANANA, GREEN_SHELL, RED_SHELL, BLUE_SPINY_SHELL, FAKE_ITEM_BOX}: read `playerId` (per-type offsets: shell `playerId` field, banana `playerId` field, fake box `playerId` f32 field), skip unless `NetLocalDrivesPlayer(pid)` and previous state was HELD_* while current is a free state. Emit `EventPayload{ Use, slot=SlotForPlayerId(pid), itemId=NetItemForActor(type), targetSlot=kNoSlot, pos/vel fix16 }` via `net.BroadcastItemEvent`. Update the table for every actor index each frame.
-   - NetItem ↔ actor type: Banana=1↔ACTOR_BANANA, GreenShell=3↔ACTOR_GREEN_SHELL, RedShell=5↔ACTOR_RED_SHELL, BlueSpinyShell=7↔ACTOR_BLUE_SPINY_SHELL, FakeItemBox=9↔ACTOR_FAKE_ITEM_BOX (values already chosen to equal the game's ITEMS enum, so the "mapping" is a direct cast for these; only the state check filters what gets emitted).
-   - `NetBroadcastThunder(pid)`: emit `EventPayload{ type=Thunder, slot, itemId=Thunderbolt }` (extra=0). `NetBroadcastItemUse(...)`: helper for explicit callers (kept for the already-declared hook; watcher covers the game paths).
-   - Triple shells need no special case: each child carries `playerId` and the held→free transition — the watcher catches children automatically.
+Track item boxes are locally simulated course geometry, not replicated actor instances. The current puppet branch in [`evaluate_collision_for_players_and_actors()`](../src/racing/actors.c:2220) deflates the local box so it respawns like vanilla while preserving the general damage exemption. The item roll is owner-authoritative; the box's visual disappearance/respawn is local. Detonated-ghost puppets are excluded from that collection branch.
 
-2. **NetPuppet.cpp — consume + spawn**
-   - `ApplyRemoteItems(net)` each frame: `while (net.ConsumeItemEvent(ev))`:
-     - `pid = PlayerIdForSlot(ev.slot, net.LocalSlot())`; ignore `ev.slot == net.LocalSlot()` (echo of our own throw — engine already spawned it locally).
-     - Spawn `add_actor_to_empty_slot(Vec3f pos, Vec3s rot{0}, Vec3f vel, actorType)` with `FromFix16` values; then per type set `playerId = pid` and the free state:
-       - banana: `state = DROPPED_BANANA`, `unk_04` = `ev.extra` (settle timer) if non-zero.
-       - green/red/blue shell: `state = MOVING_SHELL`, `someTimer = 30`, `pathIndex` left 0; then `add_green/red/blue_shell_in_unexpired_actor_list(index)` (declared in `code_80005FD0.h`) so the shell despawns like a local one.
-       - fake box: `state = FAKE_ITEM_BOX_ON_GROUND`, `targetY = pos[1]`, `sizeScaling = 1.0`.
-     - thunder (`itemId == 8`): loop players, skip source pid, `gPlayers[i].effects |= LIGHTNING_STRIKE_TRIGGER` and set `gPlayers[i].unk_258`-style timer — copy exactly what `use_thunder_item` (actors_extended.c:903) does to other players, minus the sound/item bookkeeping.
-   - Solo test (`IsSoloTest`): skip both watcher emit and consume (no peers).
+## Completed historical work and owner evidence
 
-3. **Damage guard (one line, shared)** — `actors.c:2186` `evaluate_collision_for_players_and_actors`: add `&& !NetIsPuppetPlayer(i)` to the player-loop condition. Puppets are hit on their owner's machine instead; the effect flows back via their kart snapshot. This is the single shared damage loop, so no other call sites need the guard.
+These are historical implementation records, not new verification claims.
 
-4. **Thunder emit hook** — `use_thunder_item` (actors_extended.c): call `NetBroadcastThunder(player - gPlayers)` before returning (no-op offline via session state).
+- **2026-11-26 free-item reports:** the recorded reports were that a banana nobody drove over never disappeared on every machine and that a thrown fake item box was invisible to other players. `Consume` and fake-box release repairs are implemented in the current paths above. Historical self-check assertions were added; a current build/self-check rerun and same-build two-rig confirmation remain pending.
+- **2026-11-26 Boo work:** window mirroring, `BooSteal`, Boo effect mirroring, and item pass-through were implemented and historical build/self-checks passed. The old LAN note said manual verification was required; it is not evidence of a current passing run. Current Boo steal/fade/pass-through retest remains pending.
+- **2026-12-12 track-box report:** the recorded report was that a puppet driving through a “?” track item box left it on other players' screens; the source comment also records the owner wording “the question box does not disappear for other players.” The puppet-only local collection branch is present. Current visual verification remains pending; retest normal and hot-air-balloon boxes on both machines, including respawn and the detonated-ghost exclusion.
+- **Historical build record:** [`tests/net_selfcheck.cpp`](../tests/net_selfcheck.cpp:64) contains round-trip assertions for state fields, item events, Boo stealing, free-item consumption, and protocol floors. These assertions are source evidence only until [`build_check.bat`](../build_check.bat) is run again.
 
-5. **NetSession.cpp** — `BroadcastItemEvent`: stop overwriting `relay.slot` when `mRole == Role::Host` (host legitimately acts as AI fillers whose slot differs from its own); keep the overwrite for clients (never trust a client's claim).
+## Deliberate ceilings
 
-6. **tests/net_selfcheck.cpp** — extend `TestRoundTrips` EventPayload case: fill all v2 fields (`vx,vy,vz,extra`) and assert they round-trip; add an explicit check that `kProtocolVersion == 2`.
+- Each machine simulates its own free-item copies; projectiles are not deterministically re-simulated from a shared physics timeline. Hits and consumption are reported through events and kart snapshots. **Ceiling:** simultaneous destruction or different expiry frames can leave brief visual divergence. Upgrade path: explicit instance identity and ordered hit/consume events.
+- Free-item `Consume` matching uses owner + type + impact position because free items have no instance id. **Ceiling:** nearby same-type items can be ambiguous after divergence. Upgrade path: add a replicated instance id.
+- The file-local [`PruneItemsInsidePuppets()`](../src/engine/network/NetPuppet.cpp:3238) has no per-kart hit cooldown. **Ceiling:** multiple contacts in one snapshot window can restart a tumble. Upgrade path: mirror a hit id, as the Battle hit path does.
+- Banana hits on puppets consume the item but do not directly apply the puppet-only controller spin animation. The owner's real reaction reaches peers through snapshots. **Ceiling:** the remote banana-spin presentation can differ from the owner's controller animation.
+- Snapshot-driven Star/Boo/Thunder/Battle presentation follows the snapshot cadence and owner simulation. It is not a substitute for owner-side authoritative collision resolution.
+- This compaction does not request new item types, projectile physics re-simulation, or a protocol redesign.
 
-7. **Build + verify** — `cmake --build build` (existing net sources already in CMakeLists), compile `tests/net_selfcheck.cpp` standalone and run it. Two-instance LAN smoke test stays manual (same as previous net milestones).
+## Unresolved verification and next step
 
-## Deliberate cuts (ponytail)
-- No position/velocity re-simulation of projectiles between peers — each machine owns its own copies; hits resolve locally and damage travels through the existing snapshot channel. Ceiling: rare visual disagreement on a shell that dies at different frames.
-- Kiwano fruit (power-proximity item, per-player actor already) and POW/super- mushroom/star items are not in the protocol at all — leave for later milestones.
-- Thunder payload is fire-and-forget (no strike ordering): acceptable since it's an instantaneous effect.
+No current build or runtime result is claimed. After owner review, run [`build_check.bat`](../build_check.bat), then perform a same-build two-rig pass covering:
 
-## Item coverage status (as of 2026-11-26)
+1. Bananas, landed bananas, bunch children, single/triple shells, blue shells, fake boxes, free-item consumption, and simultaneous hits.
+2. Track-box collection/respawn for a puppet, including hot-air-balloon boxes and detonated-ghost exclusion.
+3. Boo steal from human and AI-filler windows, empty-grant behavior, fade, invisibility presentation, and item pass-through.
+4. Star immunity/consumption, Thunderbolt strikes, and mushroom window versus boost/visual limitations.
+5. Battle balloon counts, departing statuses, pops, hit deduplication, and ghost transitions.
 
-Fully networked (held replica + throw + hit effects cross the wire):
-- Banana, Banana bunch (per-banana `bananaId` slots), Green shell, Triple green, Red shell,
-  Triple red, Blue spiny shell, Thunderbolt (flash + shrink + slowdown mirrored on puppets),
-  Fake item box.
-- Mushroom boost: self-effect; the owner's boosted speed/positions flow through the 20 Hz
-  state stream, so it *appears* to work — but no wire id: no exhaust-flame visual and no
-  held-mushroom icon on other machines. Boost is instant so nothing desyncs.
-
-Implemented via state mirror (no wire id, snapshot-driven like tumbles/thunder):
-- Star (2026-11-26): `STAR_EFFECT` = `StatePayload.flags` bit7. Owner's bit is authoritative;
-  the puppet mirror sets/clears it each snapshot (rising edge seeds
-  `gPlayerStarEffectStartTime[pid] = gCourseTimer` so the shimmer + star particles run the
-  right duration on every screen). `PruneShellsInsidePuppets` pops shells without applying
-  the tumble when the puppet carries the bit — the snapshot-channel equivalent of vanilla's
-  per-frame `HIT_TRIGGERS` wipe in `update_player_controller`, which puppets skip. Thunder
-  immunity needs nothing extra: only the owner's own machine strikes its own kart, where the
-  vanilla star filter already applies. Star *music* ducking stays owner-local (audio, no
-  wire). Ceiling: the 20 Hz mirror window means a shell landing in the ~50 ms before the
-  bit arrives can still tumble a freshly-started star.
-
-Not a problem (verified 2026-11-26, was previously listed here as work): item boxes are
-correct by design. Each machine spawns identical boxes from course data and owns its own
-field; the puppet exemption (`!NetIsPuppetPlayer`, actors.c:2196) guarantees every kart's
-box roll happens exactly once, on its owner's machine, and the rolled item reaches everyone
-as the held-actor Equip replica. Respawn is a local timer on an always-present box, so it
-runs normally on every screen. `mRaceSeed` is unused by this design — leave it (harmless)
-or delete it. Only residue is cosmetic: a box a puppet ate is still standing on your screen.
-
-Remaining work:
-1. Mushroom/double/triple/super: give held mushrooms wire coverage (Equip/Hold events + the
-   held-icon HUD + boost flames), if visual parity is wanted beyond the synced speed.
-2. Bananas / fake boxes vs puppets (2026-11-26): `PruneShellsInsidePuppets` became
-   `PruneItemsInsidePuppets` — dropped bananas and grounded fake boxes are now consumed on
-   every screen when a puppet drives over them (fake boxes also get the vertical tumble;
-   bananas are consumed only, since the 0x800 banana-spin animation is driven by the
-   controller path puppets skip and nothing would clear the bit — the owner's kart does
-   spin for real on its own machine and that shows through the position/speed streams).
-   This fixes the observed "bananas removed per-player" desync and the stale-copy
-   double-hit that could spin your own trailing kart.
-3. Boo: no support at all. Needs an item-steal transfer event + invisibility mirror
-   (`BOO_EFFECT` bit + `PLAYER_INVISIBLE_OR_BOMB`) — biggest remaining feature.
-4. Battle balloons: pops run in owner-side effect code; balloon-count mirroring for puppets
-   is unverified (needs LAN test; may already sync via existing paths).
-5. Kiwano / POW: not in the base-NA game set used here — park.
+Until those checks pass, keep implementation status separate from runtime verification. All changes remain uncommitted for owner review.

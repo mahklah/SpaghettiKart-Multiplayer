@@ -215,7 +215,7 @@ TrackPreviewImage LoadCharacterPreview(int character, float maxHeight, float max
 }
 
 char sPlayerName[kMaxNameLen] = "Player";
-char sHostIp[64] = "127.0.0.1";
+char sHostIp[64] = "192.168.1.1";
 int sPort = (int) kDefaultPort;
 
 // Grand Prix setup lives in the same config file as the rest of this page
@@ -264,7 +264,7 @@ void LoadPersistentFields() {
     }
     sLoaded = true;
     snprintf(sPlayerName, sizeof(sPlayerName), "%s", CVarGetString("gMultiplayer.Name", "Player"));
-    snprintf(sHostIp, sizeof(sHostIp), "%s", CVarGetString("gMultiplayer.HostIp", "127.0.0.1"));
+    snprintf(sHostIp, sizeof(sHostIp), "%s", CVarGetString("gMultiplayer.HostIp", "192.168.1.1"));
     sPort = (int) CVarGetInteger("gMultiplayer.Port", (int) kDefaultPort);
     if (sPort < 1 || sPort > 65535) {
         sPort = (int) kDefaultPort;

@@ -1,73 +1,50 @@
-# Plan: Mixed multiplayer Grand Prix
+# Plan: Mixed multiplayer Grand Prix — current status
 
 ## Goal
 
-Simplify the host multiplayer menu into one ordered **Grand Prix** map list. The host can mix normal race tracks and Battle arenas in that list; each entry automatically uses the appropriate rules, and every entry contributes to the same overall championship score.
-
-This is a new feature plan, not a bugfix. No implementation has been changed yet.
-
-Done when:
-
-- The host no longer has separate Mode or single-track controls in this menu.
-- The ordered list is labeled **Grand Prix**, not **Super Grand Prix**.
-- A list such as Mario Raceway followed by Block Fort runs a race and then a Battle.
-- Battle places 1–4 award the same championship points as race places 1–4.
-- Battle uses its own host-authoritative timer, defaulting to five minutes, instead of the race finish-line countdown.
-
-## Owner requirements (2026-12-20)
-
-1. Remove the host Mode option. A normal Versus race is equivalent to a Grand Prix entry with CPU opponents disabled; the existing CPU-opponent control remains available and can be set to zero.
-1a. Remove the standalone Track control for now and focus this host flow on Grand Prix.
-2. Battle is selected automatically when an entry is one of the four Battle maps: Block Fort, Skyscraper (the request’s “skyscrapper” spelling), Double Deck, or Big Donut.
-3. Label the unified list **Grand Prix**, not **Super Grand Prix**.
-4. Allow mixed Grand Prix lists containing normal races and Battle maps, including Mario Raceway and Block Fort in the same list.
-5. Apply overall championship points to Battle as well as races. Places 1–4 use the existing Grand Prix points values; places below fourth receive none.
-6. Battle does not use the finish-line timer. It has a separate timer with a default of 300 seconds.
+Use one ordered **Grand Prix** list for normal race tracks and the four Battle arenas. Each entry automatically uses its map's mode, and every entry contributes to the same character-keyed championship. A list containing Mario Raceway and Block Fort must run a race followed by a Battle; Battle places 1–4 use the existing 9/6/3/1 championship values.
 
 ## Decisions
 
-- Use the existing ordered Grand Prix list as the single host-facing map-selection UI. Remove the Mode combo, standalone Track combo, and standalone Start race/Versus path from this simplified host menu. CPU opponents remain a separate setting.
-- Derive each list entry’s mode from the existing Battle-map classification. Do not add a second mode setting and do not require the host to choose race versus Battle manually.
-- Keep the existing host-authoritative Grand Prix sequence and championship totals. A Battle entry is another scored entry in that sequence, not a separate championship.
-- Reuse the existing per-race Result and Grand Prix scoring path for Battle. Convert the host’s Battle finishing order from lobby slots to character ids before calling the existing scoring logic, and ensure each entry is scored exactly once on host and clients.
-- Keep the race finish-line countdown exclusive to normal race entries. Give Battle a separate host-authoritative match timer, defaulting to 300 seconds, and replicate its remaining time to clients and late joiners.
-- Proposed timeout behavior for review: when the Battle timer reaches zero, the host ends the Battle and ranks survivors by remaining balloons, then by elimination history; that order feeds the Grand Prix points. This tie-break was not explicitly specified in the request.
-- Reuse the existing engine Battle mode selected through Start payloads. Do not introduce a new engine mode or a second championship system.
+- The host uses the unified Grand Prix list; the old separate Mode, standalone Track, and standalone Start race controls are superseded. CPU opponents remain a separate host setting.
+- Battle mode is derived from the map hash. Do not add a second mode setting, engine mode, or championship system.
+- Battle uses the existing per-race result and scoring path. The host converts the final slot order to characters before calling [`NetSession::GpAwardCharOrder()`](../src/engine/network/NetSession.cpp:1556).
+- Normal races keep the finish-line closing timer. Battle entries use the independent host-authoritative match timer, default **300 seconds**, and replicate its remaining time to clients and late joiners.
+- Current timeout implementation: the host ends the Battle at zero. [`BattleTimeoutOrder()`](../src/engine/network/NetProtocol.h:1022) orders survivors by remaining balloons with lowest slot as the tie-break, then eliminated karts in reverse elimination order. Owner confirmation and two-rig verification remain for the intended timeout ordering.
+- The unified list is labeled **Grand Prix**, and Battle maps are tagged `[battle]` in the picker and selected list. The picker choices are alphabetically sorted; the selected sequence remains host-editable with Up/Down controls.
+- Per-entry results include winner/portrait presentation and points, with a configurable results display time. Battle countdown is displayed only when 60 seconds or less remain. Result close uses the mapped **Start OR B** action.
+- The hit feed is always enabled; legacy protocol fields remain only for wire compatibility.
 
 ## Key findings
 
-- [`MultiplayerWindow.cpp`](src/port/ui/MultiplayerWindow.cpp:306) currently contains the host Mode combo and filtered Track combo. The Grand Prix list at [`MultiplayerWindow.cpp`](src/port/ui/MultiplayerWindow.cpp:505) currently excludes Battle arenas and has separate Start Battle and Start race branches.
-- [`NetSession::StartGrandPrix()`](src/engine/network/NetSession.cpp:1331) broadcasts the Grand Prix setup and then starts its first entry through the normal race path. [`NetSession::AdvanceGpRace()`](src/engine/network/NetSession.cpp:1570) also starts subsequent entries through that path, which currently hardcodes the normal race mode. Mixed lists therefore need the current entry’s mode selected when each Start is armed.
-- [`kGpDefaultPoints`](src/engine/network/NetProtocol.h:768) is the existing championship table: 9, 6, 3, 1, then zero. [`NetSession::GpAwardCharOrder()`](src/engine/network/NetSession.cpp:1442) is the shared host/client scoring seam and should remain the single points-awarding path.
-- [`BattleOverPayload`](src/engine/network/NetProtocol.h:826) currently carries the Battle winner and elimination order through a separate result path. [`BattleResultOrder()`](src/engine/network/NetProtocol.h:999) provides a slot-based ordering helper, but Battle scoring still needs the slot-to-character conversion and integration with the Grand Prix Result flow.
-- [`NetSession::HostBeginGpClose()`](src/engine/network/NetSession.cpp:1495), the existing closing-timer state, and [`DrawFinishCountdown()`](src/port/ui/NetOverlay.cpp:1052) belong to normal race entries. Battle currently has no equivalent match countdown in the inspected flow.
-- [`NetPuppet::TickBattle()`](src/engine/network/NetPuppet.cpp:1955) already records eliminations and asks the host to finish a Battle. It is the integration point for the Battle match timer and for ending a timed-out Battle.
-- [`NetSession::SendGpSnapshot()`](src/engine/network/NetSession.cpp:1397) already replays Grand Prix state and the active race closing timer to late joiners. The Battle timer needs equivalent catch-up handling so a joiner does not see a reset or missing deadline.
+- Current protocol version is **35** through [`kProtocolVersion`](../src/engine/network/NetProtocol.h:50); mixed-entry timer/result metadata and later result/countdown fields are in the current payloads.
+- [`MultiplayerWindow.cpp`](../src/port/ui/MultiplayerWindow.cpp:673) contains the unified list, alphabetical picker, Battle tags, finish-line timer, Battle timer, results-time control, and Start Grand Prix action.
+- [`NetSession::StartGrandPrix()`](../src/engine/network/NetSession.cpp:1396) broadcasts the frozen list and starts entry zero. [`NetSession::StartRace()`](../src/engine/network/NetSession.cpp:266) and [`NetSession::AdvanceGpRace()`](../src/engine/network/NetSession.cpp:1728) select the mode from each current map hash.
+- [`NetSession::HostFinishBattle()`](../src/engine/network/NetSession.cpp:429) converts the host's Battle order to a GP result, archives Battle statistics, enters the shared intermission, and broadcasts the result. [`NetPuppet::TickBattle()`](../src/engine/network/NetPuppet.cpp:1887) handles timeout and result ordering.
+- [`NetSession::SendGpSnapshot()`](../src/engine/network/NetSession.cpp:1483) and [`NetSession::SendBattleTimerSnapshot()`](../src/engine/network/NetSession.cpp:1528) replay late-join state. [`NetSession::HandleResult()`](../src/engine/network/NetSession.cpp:1704) rejects stale entries and duplicate awards.
+- [`NetOverlay.cpp`](../src/port/ui/NetOverlay.cpp:907) contains the Battle live board, per-entry result board, championship display, and Battle countdown presentation.
 
-## Tasks
+## Completed work
 
-- [x] 1. Simplify the host menu and label the unified list **Grand Prix** (files: [`MultiplayerWindow.cpp`](src/port/ui/MultiplayerWindow.cpp)). Removed Mode, Track, and standalone Start race controls; race and Battle maps can be mixed; CPU opponents remain configurable.
-- [x] 2. Add per-entry mode selection and Battle timer state to the session/protocol (files: [`NetSession.h`](src/engine/network/NetSession.h), [`NetSession.cpp`](src/engine/network/NetSession.cpp), [`NetProtocol.h`](src/engine/network/NetProtocol.h)). Mode is derived from each map hash; the 300-second default and live Battle deadline are replicated, including late-join snapshots.
-- [x] 3. Add pure Battle-to-Grand-Prix ordering/scoring coverage (files: [`NetProtocol.h`](src/engine/network/NetProtocol.h), [`net_selfcheck.cpp`](tests/net_selfcheck.cpp)). Cover map classification, timer/result serialization, GP entry identity, and timeout ordering.
-- [x] 4. Connect Battle completion to the Grand Prix sequence (files: [`NetSession.cpp`](src/engine/network/NetSession.cpp), [`NetPuppet.cpp`](src/engine/network/NetPuppet.cpp), [`race_logic.c`](src/racing/race_logic.c)). Battle entries use the shared Result/intermission/advance flow; standalone Battle exit is suppressed during a GP.
-- [x] 5. Update the in-race overlay and finale (files: [`NetOverlay.cpp`](src/port/ui/NetOverlay.cpp), [`MultiplayerWindow.cpp`](src/port/ui/MultiplayerWindow.cpp)). Added the Battle countdown, separate Battle timer control, championship display during Battle entries, and explicit host result ordering.
-- [x] 6a. Run build and focused self-checks (files: [`net_selfcheck.cpp`](tests/net_selfcheck.cpp), [`build_check.bat`](build_check.bat)). [`build_check.bat`](build_check.bat) reports `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`.
-- [ ] 6b. Perform the two-rig mixed-list test. Verify Mario Raceway and Block Fort in one list, CPU fillers, Battle timeout and points, finale, and a late joiner. This has not been run in this environment.
+- [x] Unified host list and automatic race/Battle selection.
+- [x] Battle timer, final-order, late-join, and shared GP scoring integration.
+- [x] Focused map-classification, serialization, timeout-ordering, entry-identity, and scoring coverage in [`net_selfcheck.cpp`](../tests/net_selfcheck.cpp).
+- [x] Battle/race result presentation, per-race statistics, finale, and subsequent result/close/feed follow-ups.
+- [x] Historical implementation records report [`build_check.bat`](../build_check.bat) as `BUILD+SELFCHECK OK` and `ALL NET SELF-CHECKS PASSED`.
 
-## Implementation status (2026-12-20)
+## Code, build, and runtime status
 
-- Implemented the unified Grand Prix host list, automatic race/Battle selection, independent Battle timer, shared GP scoring, and Battle HUD/results.
-- Protocol v32 carries the configured Battle duration, remaining timer updates, GP entry index, and explicit final Battle order.
-- Race-start CPU count is frozen for participant/character mapping so mid-race joins do not change result mapping.
-- Late results are rejected when their GP entry index does not match the current entry.
-- Timeout behavior implemented as approved: host ends at zero; survivors rank by remaining balloons, then elimination history, with lowest slot as the deterministic tie-break.
-- [`build_check.bat`](build_check.bat) passes, including the new focused self-checks.
+- **Code:** the unified mixed-list implementation and follow-ups above are present in current source.
+- **Build:** the green results above are historical records, not a new test result. This documentation-only compaction did not run a build or self-check.
+- **Runtime:** the two-rig mixed-list test has **not** been run in this environment and remains pending. It must cover Mario Raceway plus Block Fort, CPU fillers, Battle timeout and points, per-entry results, finale, late joiner, and follow-up UI/feed behavior.
+- Canonical follow-up complaints and their detailed statuses remain in [`bugfixes.md`](bugfixes.md:804) and [`bugfix-client-disconnect-results.md`](bugfix-client-disconnect-results.md:62).
+
+## Open decisions and canonical follow-ups
+
+- Timer expiry ends the Battle in current source. Confirm that the helper's survivor ordering (remaining balloons, then lowest slot) and reverse elimination order for eliminated karts match the intended timeout rule; the earlier plan's “elimination history” wording is not a substitute for runtime verification.
+- Canonical request: "sort the map list alphabetically but put a [battle] tag to the battle maps". The picker is sorted and Battle tags are present, but the current selected-list code retains insertion/Up/Down order; the alphabetical selected-list request remains unresolved pending owner review.
+- Runtime confirmation remains for result timing/readability, close controls, Battle tags/countdown, and Versus hit feed. Canonical complaints and statuses remain in [`bugfixes.md`](bugfixes.md:804) and [`bugfix-client-disconnect-results.md`](bugfix-client-disconnect-results.md:62).
 
 ## Next step
 
-Perform the two-rig manual verification in task 6b. No commit has been made; all changes remain uncommitted for owner review.
-
-## Open questions / blockers
-
-- Confirm that timer expiry should end the Battle, rather than merely display zero. The plan currently assumes it ends the match.
-- Confirm the proposed timeout ordering for multiple survivors: remaining balloons first, then elimination history. No other timeout rule was specified.
+Perform the pending same-build two-rig mixed-list verification in task 6b. No build or runtime verification was performed for this compaction. No commit has been made; all changes remain uncommitted for owner review.

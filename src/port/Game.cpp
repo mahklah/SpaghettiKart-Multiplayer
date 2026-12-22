@@ -1137,10 +1137,6 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
             puppetDebug = true;
         } else if (a == "--audiodebug") {
             audioDebug = true;
-        } else if (a == "--60hz" || a == "--no60hz") {
-            // Accepted for launcher compatibility but INERT: net race pacing is
-            // fixed (60 logic steps/s) and can no longer be toggled per machine.
-            printf("[net] pacing flags are inert: net race pacing is fixed\n");
         }
     }
     if (puppetDebug) {
@@ -1151,29 +1147,18 @@ void ApplyNetLaunchArgs(int argc, char** argv) {
         CVarSetInteger("gNetAudioDebug", 1);
         CVarSave();
     }
-    // Race pacing is fixed on every machine by NetPuppet::Tick while a net race
-    // is live; there is no per-instance pacing toggle to pin any more.
-    // FIX (owner report "it is still Player after restarting"): the config read
-    // for gMultiplayer.Name USED to live inside the (!host && !join) block below,
-    // so it only ran for a parameterless launch. The netplay launchers pass
-    // --host/--join explicitly, which skipped the read entirely: name stayed at
-    // its compiled-in default "Player" and was then written BACK to the config by
-    // this function on every launch - silently destroying the saved name. Read it
-    // here, unconditionally, whenever no --name flag overrode it.
     if (!gotName) {
         name = CVarGetString("gMultiplayer.Name", "Player");
     }
     if (!host && !join) {
-        // No explicit role on the command line: auto-start whatever the
-        // Multiplayer menu last saved (gMultiplayer.LastRole), so the two test
-        // copies launch straight into their roles without any parameters.
+        // Parameterless launches resume the saved role.
         const std::string lastRole = CVarGetString("gMultiplayer.LastRole", "");
         if (lastRole == "host") {
             host = true;
         } else if (lastRole == "join") {
             join = true;
             if (ip.empty()) {
-                ip = CVarGetString("gMultiplayer.HostIp", "127.0.0.1");
+                ip = CVarGetString("gMultiplayer.HostIp", "192.168.1.1");
             }
         } else {
             return;
