@@ -78,6 +78,10 @@ If you're interested in creating and/or packing your own custom asset `.o2r` fil
 
 # Development
 
+### Development notes
+
+This multiplayer update was developed with local AI assistance on my PC; no cloud service was involved. I used Qwen3.8-FN-UD-Q6_K_XL, DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS, Qwen4-35B-A3B-MXFP8, DeepSeek-V4.1-Flash-1214-UD-IQ1_M, and Mistral-5-Nano-Preview-MXFP4. The Mistral model was the most helpful for this work.
+
 ### Building
 
 If you want to manually compile SpaghettiKart, please consult the [building instructions](https://github.com/HarbourMasters/SpaghettiKart/blob/main/docs/BUILDING.md).

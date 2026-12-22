@@ -35,5 +35,7 @@ call "%VCVARS%" >nul || exit /b 2
 
 cl /nologo /EHsc /std:c++17 /Fo"%TEMP%\\" /Fe"%TEMP%\net_selfcheck.exe" tests\net_selfcheck.cpp src\engine\network\NetFeed.cpp || exit /b 1
 "%TEMP%\net_selfcheck.exe" || exit /b 1
+cl /nologo /EHsc /std:c++17 /Fo"%TEMP%\\" /Fe"%TEMP%\tcp_transport_selfcheck.exe" /D_CRT_SECURE_NO_WARNINGS /I src /I src/engine /I vcpkg_installed/x64-windows-static/include tests\tcp_transport_selfcheck.cpp src\engine\network\TcpTransport.cpp /link vcpkg_installed/x64-windows-static/lib/spdlog.lib vcpkg_installed/x64-windows-static/lib/fmt.lib ws2_32.lib || exit /b 1
+"%TEMP%\tcp_transport_selfcheck.exe" || exit /b 1
 echo.
 echo BUILD+SELFCHECK OK

@@ -11,6 +11,7 @@
 #else
 #include <cerrno>
 #include <cstring>
+#include <netdb.h>
 #endif
 
 namespace SK::Net {
@@ -54,19 +55,50 @@ void SetNoDelay(sk_socket_t s) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof(one));
 }
 
-bool SetNonBlockingConnect(sk_socket_t sock, const std::string& ip, uint16_t port, int timeoutMs) {
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-#ifdef _WIN32
-    if (InetPtonA(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
-#else
-    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
-#endif
-    {
+bool ResolveIPv4Addresses(const std::string& host, uint16_t port, std::vector<sockaddr_in>& addresses) {
+    addresses.clear();
+    if (host.empty()) {
         return false;
     }
-    if (connect(sock, (sockaddr*) &addr, sizeof(addr)) == 0) {
+
+    // Numeric IPv4 input stays on the direct path and avoids a DNS lookup.
+    sockaddr_in numeric{};
+#ifdef _WIN32
+    const int parsed = InetPtonA(AF_INET, host.c_str(), &numeric.sin_addr);
+#else
+    const int parsed = inet_pton(AF_INET, host.c_str(), &numeric.sin_addr);
+#endif
+    if (parsed == 1) {
+        numeric.sin_family = AF_INET;
+        numeric.sin_port = htons(port);
+        addresses.push_back(numeric);
+        return true;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* result = nullptr;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0) {
+        SPDLOG_WARN("[Net] Could not resolve host: {}", host);
+        return false;
+    }
+    for (addrinfo* current = result; current != nullptr; current = current->ai_next) {
+        if (current->ai_family != AF_INET || current->ai_addrlen < sizeof(sockaddr_in)) {
+            continue;
+        }
+        sockaddr_in address = *reinterpret_cast<const sockaddr_in*>(current->ai_addr);
+        address.sin_port = htons(port);
+        addresses.push_back(address);
+    }
+    if (result != nullptr) {
+        freeaddrinfo(result);
+    }
+    return !addresses.empty();
+}
+
+bool SetNonBlockingConnect(sk_socket_t sock, const sockaddr_in& address, int timeoutMs) {
+    if (connect(sock, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
         return true;
     }
 #ifdef _WIN32
@@ -143,29 +175,40 @@ bool TcpTransport::ConnectTo(const std::string& ip, uint16_t port) {
     if (mRunning.load()) {
         return false;
     }
-    sk_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == INVALID_SOCKET) {
-        return false;
-    }
-    if (!SetNonBlockingConnect(sock, ip, port, 2000)) {
-        mError = "connect failed";
-        CloseSocket(sock);
-        return false;
-    }
-    SetNoDelay(sock);
-    MakeNonBlocking(sock);
 
-    {
-        std::lock_guard<std::mutex> lock(mMutex);
-        Peer p;
-        p.sock = sock;
-        mPeers[0] = std::move(p);
+    std::vector<sockaddr_in> addresses;
+    if (!ResolveIPv4Addresses(ip, port, addresses)) {
+        mError = "host resolution failed";
+        return false;
     }
-    mClientPeer.store(0);
-    mRunning.store(true);
-    mThread = std::thread(&TcpTransport::IoLoop, this);
-    SPDLOG_INFO("[Net] Connected to {}:{}", ip, port);
-    return true;
+
+    for (const sockaddr_in& address : addresses) {
+        sk_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) {
+            continue;
+        }
+        MakeNonBlocking(sock);
+        if (!SetNonBlockingConnect(sock, address, 2000)) {
+            CloseSocket(sock);
+            continue;
+        }
+        SetNoDelay(sock);
+
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            Peer p;
+            p.sock = sock;
+            mPeers[0] = std::move(p);
+        }
+        mClientPeer.store(0);
+        mRunning.store(true);
+        mThread = std::thread(&TcpTransport::IoLoop, this);
+        SPDLOG_INFO("[Net] Connected to {}:{}", ip, port);
+        return true;
+    }
+
+    mError = "connect failed";
+    return false;
 }
 
 bool TcpTransport::DisconnectFlushed(int timeoutMs) {
