@@ -13,6 +13,9 @@
 #include <ship/Context.h>
 #include <ship/resource/ResourceManager.h>
 #include <ship/window/gui/resource/GuiTexture.h>
+#include <spdlog/spdlog.h>
+
+#include "CharacterPreview.h"
 
 #include "engine/network/NetProtocol.h"
 #include "engine/network/NetSession.h"
@@ -193,7 +196,32 @@ TrackPreviewImage LoadCharacterPreview(int character, float maxHeight, float max
         }
         auto texture = std::dynamic_pointer_cast<Fast::Texture>(
             context->GetResourceManager()->LoadResource(portrait, true));
-        if (texture != nullptr) {
+        auto paletteTexture = std::dynamic_pointer_cast<Fast::Texture>(
+            context->GetResourceManager()->LoadResource(palette, true));
+        if (texture != nullptr && paletteTexture != nullptr &&
+            texture->Type == Fast::TextureType::Palette8bpp) {
+            CharacterPreview::RgbaImage image;
+            if (CharacterPreview::DecodeCi8Rgba(texture->ImageData, texture->ImageDataSize, paletteTexture->ImageData,
+                                                paletteTexture->ImageDataSize, texture->Width, texture->Height,
+                                                image)) {
+                auto pixels = std::make_shared<std::vector<char>>(image.pixels.begin(), image.pixels.end());
+                Fast::Texture converted;
+                converted.Type = Fast::TextureType::RGBA32bpp;
+                converted.Width = image.width;
+                converted.Height = image.height;
+                converted.Flags = 0;
+                converted.HByteScale = 1.0f;
+                converted.VPixelScale = 1.0f;
+                converted.ImageDataSize = static_cast<uint32_t>(pixels->size());
+                converted.mImageBuffer = pixels;
+                converted.ImageData = reinterpret_cast<uint8_t*>(pixels->data());
+                fast3dGui->LoadGuiTexture(cacheName, converted);
+            } else {
+                SPDLOG_WARN("[Multiplayer] Could not decode CI8 portrait for character {}: invalid dimensions or data",
+                            character);
+            }
+        } else if (texture != nullptr) {
+            SPDLOG_WARN("[Multiplayer] Portrait for character {} is not CI8; using existing texture loader", character);
             fast3dGui->LoadGuiTexture(cacheName, *texture, palette);
         }
     }

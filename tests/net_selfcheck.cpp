@@ -9,6 +9,7 @@
 
 #include "../src/engine/network/NetProtocol.h"
 #include "../src/engine/network/NetFeed.h"
+#include "../src/port/ui/CharacterPreview.h"
 
 using namespace SK::Net;
 
@@ -1397,6 +1398,26 @@ static void TestFixedPaceInvariant() {
     printf("fixed pace invariant ok\n");
 }
 
+static void TestCharacterPreview() {
+    const uint8_t indices[] = { 0, 1, 2, 3 };
+    uint8_t palette[512] = {};
+    palette[2] = 0xF8;
+    palette[3] = 0x01;
+    palette[4] = 0x07;
+    palette[5] = 0xC1;
+    palette[7] = 0x3F;
+
+    CharacterPreview::RgbaImage image;
+    assert(CharacterPreview::DecodeCi8Rgba(indices, sizeof(indices), palette, sizeof(palette), 2, 2, image));
+    const uint8_t expected[] = { 0, 0, 0, 0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255 };
+    assert(image.width == 2 && image.height == 2);
+    assert(image.pixels.size() == sizeof(expected));
+    assert(std::memcmp(image.pixels.data(), expected, sizeof(expected)) == 0);
+    assert(!CharacterPreview::DecodeCi8Rgba(indices, 3, palette, sizeof(palette), 2, 2, image));
+    assert(!CharacterPreview::DecodeCi8Rgba(indices, sizeof(indices), palette, 256, 2, 2, image));
+    printf("character preview CI8 decode ok\n");
+}
+
 int main() {
     TestFix16();
     TestRoundTrips();
@@ -1418,6 +1439,7 @@ int main() {
     TestGrandPrixRoundTrips();
     TestGrandPrixTimeFormat();
     TestFovConversion();
+    TestCharacterPreview();
     printf("ALL NET SELF-CHECKS PASSED\n");
     return 0;
 }

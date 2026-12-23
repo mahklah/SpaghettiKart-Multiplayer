@@ -40,13 +40,12 @@ jobs:
           Copy-Item config.yml spaghetti-Release/
           Copy-Item -Recurse yamls, meta spaghetti-Release/
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/master/gamecontrollerdb.txt" -OutFile "spaghetti-Release/gamecontrollerdb.txt"
-          Compress-Archive -Path spaghetti-Release -DestinationPath spaghetti-windows-x64.zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: spaghetti-windows-x64
-          path: spaghetti-windows-x64.zip
+          path: spaghetti-Release/
           if-no-files-found: error
 
       - name: Publish GitHub release
@@ -54,5 +53,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${{ github.ref_name }}" || gh release create "${{ github.ref_name }}" spaghetti-windows-x64.zip --title "SpaghettiKart ${{ github.ref_name }}" --notes "Windows Release x64. No ROM is included; users must generate assets from a supported US Mario Kart 64 ROM."
-          gh release upload "${{ github.ref_name }}" spaghetti-windows-x64.zip --clobber
+          Compress-Archive -Path spaghetti-Release -DestinationPath spaghetti-windows-x64.zip -Force
+          if (gh release view "${{ github.ref_name }}" > $null 2>&1) {
+            gh release upload "${{ github.ref_name }}" spaghetti-windows-x64.zip --clobber
+          } else {
+            gh release create "${{ github.ref_name }}" spaghetti-windows-x64.zip --title "SpaghettiKart ${{ github.ref_name }}" --notes "Windows Release x64. No ROM is included; users must generate assets from a supported US Mario Kart 64 ROM."
+          }
