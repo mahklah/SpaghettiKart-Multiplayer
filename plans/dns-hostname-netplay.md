@@ -20,7 +20,7 @@ Allow the existing client to join with either a numeric IPv4 address or a DNS ho
 - [x] 1. Added cross-platform IPv4 hostname resolution and address iteration in the existing TCP connection path.
 - [x] 2. Preserved numeric IPv4 behavior and added resolution/connection failure logging.
 - [x] 3. Added a small runnable resolver self-check that uses only a loopback listener and does not require an external DNS server or public network.
-- [x] 4. Ran [`build_check.bat`](../build_check.bat) successfully twice, including the installed-library transport test: the game build, all protocol self-checks, and the loopback hostname/numeric IPv4 test passed (`BUILD+SELFCHECK OK`).
+- [x] 4. Ran [`build_check.bat`](../build_check.bat) successfully twice, including the installed-library transport test: the game build, all protocol self-checks, and the loopback hostname/numeric IPv4 test passed (`BUILD+SELFCHECK OK`). The loopback listener accepts each connection before the next test, avoiding a backlog-only false failure.
 - [x] 5. Reviewed the diff and left the change uncommitted; the pre-existing [`libultraship/`](../libultraship) modification was not included.
 
 ## Next step

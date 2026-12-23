@@ -44,6 +44,20 @@ Your ROM needs to be in .z64 format. If it's in .n64 format, use the following t
 * Launch `Spaghettify.exe`
 Congratulations, you are now sailing with SpaghettiKart! Have fun!
 
+## Multiplayer
+
+No ROM is included with the game. Each player needs a supported **US Mario Kart 64 ROM** and must generate the game’s asset files before playing, as described above.
+
+To play together over a LAN:
+
+1. Open **Settings → Enhancements → Multiplayer** on every PC.
+2. The host enters a player name and clicks **Host game**. Keep the default port **23516**, or use the port shown by the game.
+3. On each other PC, enter the host’s LAN IP address in **Host IP** (for example `192.168.1.23`), confirm the same port, and click **Join game**.
+4. On Windows, allow **TCP port 23516** through the host PC’s firewall if joining does not work.
+5. In the lobby, choose a character and track, then start the race from the host PC.
+
+You can also connect over the Internet to a host with a reachable public IP address and port forwarding. This is direct host-to-client multiplayer; no matchmaking service is included.
+
 # Configuration
 
 ### Default controls configuration
