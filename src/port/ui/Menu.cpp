@@ -795,6 +795,9 @@ void Menu::DrawElement() {
     if (!useColumns || menuSearchText.length() > 0) {
         ImGui::EndChild();
     }
+    // PopFont() recalculates the active font size. Restore the global scale
+    // first so the next HUD window does not inherit the menu's zoom.
+    ImGui::GetIO().FontGlobalScale = previousFontGlobalScale;
     ImGui::PopFont();
     ImGui::PopFont();
 
@@ -809,6 +812,5 @@ void Menu::DrawElement() {
     ImGui::End();
     // Restore the prior style so this never accumulates frame over frame.
     style = previousStyle;
-    ImGui::GetIO().FontGlobalScale = previousFontGlobalScale;
 }
 } // namespace Ship

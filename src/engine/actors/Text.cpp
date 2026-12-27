@@ -1,5 +1,6 @@
 #include <libultraship.h>
 #include <libultra/gbi.h>
+#include <algorithm>
 #include <vector>
 
 #include "Text.h"
@@ -162,7 +163,13 @@ void AText::Tick() {
 
 void AText::FollowPlayer() {
     Pos[0] = gPlayers[PlayerIndex].pos[0] + WidthOffset;
-    Pos[1] = gPlayers[PlayerIndex].pos[1] + HeightOffset;
+    // Battle balloons extend roughly 4-11 units above the kart. Keep the name
+    // above them instead of using the default 8-unit offset, which can overlap.
+    const float heightOffset = HeightOffset;
+    Pos[1] = gPlayers[PlayerIndex].pos[1] + heightOffset;
+    if (gModeSelection == BATTLE && heightOffset < 12.0f) {
+        Pos[1] += 12.0f - heightOffset;
+    }
     Pos[2] = gPlayers[PlayerIndex].pos[2];
 
     const bool netplayBomb = NetplaySessionActive() && (gPlayers[PlayerIndex].type & PLAYER_UNKNOWN_0x40) != 0;
@@ -422,12 +429,23 @@ void AText::SetupVtx() {
 
 void AText::DrawText3D(Camera* camera) { // Based on func_80095BD0
     Mat4 mtx;
+    FVector drawScale = Scale;
+
+    if (Mode == FOLLOW_PLAYER) {
+        // Keep follower name tags at a steadier screen size instead of letting
+        // them balloon when their kart is close to the camera. The reference
+        // distance is in world units; clamps avoid unreadable tiny/huge tags.
+        const FVector offset(Pos[0] - camera->pos[0], Pos[1] - camera->pos[1], Pos[2] - camera->pos[2]);
+        const float distance = offset.Magnitude();
+        const float distanceScale = std::clamp(distance / 600.0f, 0.25f, 4.0f);
+        drawScale = drawScale * distanceScale;
+    }
 
     FrameInterpolation_RecordOpenChild("actor_text", (_idx << 4) | camera->cameraId);
     if (FaceCamera) {
-        ApplySphericalBillBoard(mtx, *(FVector*)Pos, Scale, camera->cameraId);
+        ApplySphericalBillBoard(mtx, *(FVector*)Pos, drawScale, camera->cameraId);
     } else {
-        ApplyMatrixTransformations(mtx, *(FVector*)Pos, *(IRotator*)Rot, Scale);
+        ApplyMatrixTransformations(mtx, *(FVector*)Pos, *(IRotator*)Rot, drawScale);
     }
 
     AddObjectMatrix(mtx, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);

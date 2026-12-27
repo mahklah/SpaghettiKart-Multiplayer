@@ -909,7 +909,6 @@ s32 use_banana_item(Player* player) {
  */
 void use_thunder_item(Player* player) {
     s32 index;
-    Player* otherPlayer;
 
     func_8009E5BC();
     if ((player->type & PLAYER_HUMAN) != 0) {
@@ -921,11 +920,13 @@ void use_thunder_item(Player* player) {
     NetBroadcastThunder(player - gPlayerOne);
 
     for (index = 0; index < NUM_PLAYERS; index++) {
-        otherPlayer = &gPlayers[index];
-        if (player != otherPlayer) {
-            otherPlayer->triggers |= LIGHTNING_STRIKE_TRIGGER;
+        Player* otherPlayer = &gPlayers[index];
+        if (player != otherPlayer && (otherPlayer->type & PLAYER_EXISTS) != 0) {
+            otherPlayer->thunderCountdown = THUNDER_COUNTDOWN_TICKS;
         }
     }
+    LUSLOG_DEBUG("[actors_extended] use_thunder_item player=%d countdown=%d", (int) (player - gPlayerOne),
+                 THUNDER_COUNTDOWN_TICKS);
 }
 
 // Handles item use
@@ -993,6 +994,20 @@ void check_player_use_item(void) {
     struct Controller* target;
     struct Controller* controller;
     struct Controller* loopController;
+
+    // Every machine counts down the same warning; only the kart's owner releases
+    // the actual hit. This keeps remote thunder on the same timeline as local use.
+    for (s32 index = 0; index < NUM_PLAYERS; index++) {
+        player = &gPlayers[index];
+        if ((player->type & PLAYER_EXISTS) == 0 || player->thunderCountdown <= 0) {
+            continue;
+        }
+        player->thunderCountdown--;
+        if (player->thunderCountdown == 0 && NetLocalDrivesPlayer(index)) {
+            player->triggers |= LIGHTNING_STRIKE_TRIGGER;
+            LUSLOG_DEBUG("[actors_extended] thunder strike player=%d", index);
+        }
+    }
 
     // Vanilla's 1P/VS grid has at most four local human pads. Ghost pads are
     // remapped below; CPU filler karts are rejected by the PLAYER_HUMAN test.

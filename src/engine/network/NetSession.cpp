@@ -34,6 +34,12 @@ uint32_t LocalModsetHash() {
     return 0;
 }
 
+WelcomePayload MakeWelcome() {
+    WelcomePayload welcome{};
+    snprintf(welcome.version, sizeof(welcome.version), "%s", SPAGHETTI_VERSION);
+    return welcome;
+}
+
 // Kart pose snapshots. Every field is 1-4 bytes and the payload is ~36 B, so one
 // peer costs ~2 KB/s at this rate and the host's relay of a full 8-kart field
 // stays under 20 KB/s - noise on a LAN, and the whole point is that a peer's pose
@@ -51,6 +57,10 @@ uint32_t LocalModsetHash() {
 // machine holding 30 fps the real interval is still ~33 ms regardless of this value.
 constexpr uint64_t kStateIntervalMs = 16;  // ~60 Hz snapshots
 constexpr uint64_t kLobbyIntervalMs = 250; // lobby heartbeat
+// ponytail: retry window is intentionally short; a client should not remain in
+// a dead race scene indefinitely. Upgrade to transport-level reconnect if needed.
+constexpr uint64_t kReconnectWindowMs = 5000;
+constexpr uint64_t kReconnectIntervalMs = 1000;
 
 // A rank is only meaningful for a live grid row; the provider is allowed to
 // report kNoRank and anything outside 0..7 is normalised to it.
@@ -139,6 +149,11 @@ bool NetSession::JoinGame(const std::string& ip, const std::string& playerName, 
         Leave();
     }
     mPlayerName = playerName;
+    mHostAddress = ip;
+    mHostPort = port;
+    mReconnectAttempts = 0;
+    mReconnectStartedMs = 0;
+    mNextReconnectMs = 0;
     if (!mTransport.ConnectTo(ip, port)) {
         SetStatus("Connection failed");
         return false;
@@ -196,11 +211,13 @@ void NetSession::Leave() {
     mRole = Role::Offline;
     mState = SessionState::Offline;
     mLocalSlot = kNoSlot;
+    snprintf(mServerVersion, sizeof(mServerVersion), "unknown");
     NetFeed::Instance().ResetShadow();
     mSoloTest = false;
     mGhostProvider = nullptr;
     mResultProvider = nullptr;
     mGpActive = false;
+    mLobbyGpTracks.clear();
     mGpTracks.clear();
     mGpRace = 0;
     mGpClosing = false;
@@ -229,6 +246,10 @@ void NetSession::Leave() {
     memset(mRemote, 0, sizeof(mRemote));
     ResetStampedRanks();
     mItemEvents.clear();
+    mReconnectStartedMs = 0;
+    mNextReconnectMs = 0;
+    mReconnectAttempts = 0;
+    mHostAddress.clear();
     SetStatus("Offline");
 }
 
@@ -691,7 +712,7 @@ bool NetSession::ConsumeBattleGhost(uint8_t& outSlot) {
 // per-row "takeable" flags in those snapshots are what its Take-over list
 // shows. Protocol/mod gates are identical to the lobby path.
 void NetSession::AdmitSpectator(int peer, const HelloPayload& p) {
-    WelcomePayload welcome{};
+    WelcomePayload welcome = MakeWelcome();
     welcome.modsetHash = LocalModsetHash();
     welcome.slot = kNoSlot;
     if (p.protocol != kProtocolVersion) {
@@ -747,7 +768,7 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     strncpy(mSlots[slot].name, spectatorName.c_str(), kMaxNameLen - 1);
     mSlots[slot].name[kMaxNameLen - 1] = 0;
     mSlots[slot].character = handoff.character; // they take over that kart, look included
-    WelcomePayload welcome{};
+    WelcomePayload welcome = MakeWelcome();
     welcome.modsetHash = LocalModsetHash();
     welcome.slot = slot; // spectating stays 0: they are a player from here
     SendPacket(peer, PacketType::Welcome, welcome);
@@ -818,6 +839,35 @@ bool NetSession::HasTakeableKart() const {
 void NetSession::Tick() {
     if (mRole == Role::Offline) {
         return;
+    }
+    const uint64_t tickNow = NowMs();
+    if (mRole == Role::Client && mReconnectStartedMs != 0) {
+        if (ReconnectWindowExpired(mReconnectStartedMs, tickNow, kReconnectWindowMs)) {
+            char notice[128];
+            snprintf(notice, sizeof(notice), "Disconnected from host after %u reconnect attempts",
+                     (unsigned) mReconnectAttempts);
+            SetDisconnectNotice(notice);
+            Leave();
+            return;
+        }
+        if (tickNow >= mNextReconnectMs) {
+            if (mTransport.IsClient()) {
+                // A socket without a Welcome response is not a successful rejoin.
+                mTransport.Disconnect();
+            } else {
+                ++mReconnectAttempts;
+                SetStatus("Reconnecting to host...");
+                if (mTransport.ConnectTo(mHostAddress, mHostPort)) {
+                    HelloPayload hello{};
+                    strncpy(hello.name, mPlayerName.c_str(), kMaxNameLen - 1);
+                    hello.protocol = kProtocolVersion;
+                    hello.modsetHash = LocalModsetHash();
+                    SendPacket(mHostPeer, PacketType::Hello, hello);
+                    SetStatus("Reconnected to host, waiting for welcome...");
+                }
+            }
+            mNextReconnectMs = tickNow + kReconnectIntervalMs;
+        }
     }
     if (!mSoloTest) {
         mTransport.Poll(mEventQueue);
@@ -998,19 +1048,19 @@ void NetSession::HandleEvent(NetEvent& ev) {
             SPDLOG_INFO("[Net] Peer {} disconnected", ev.peer);
             int8_t slot = SlotOfPeer(ev.peer);
             if (mRole == Role::Client) {
-                // The host's socket is gone (it Left, or it crashed / the LAN
-                // dropped). Leave() below wipes the status line, so the words go
-                // into the notice that outlives it - see DisconnectNotice().
-                SetDisconnectNotice("Disconnected - the host has left the game");
-                SetStatus("Disconnected from host");
-                Leave();
+                if (mReconnectStartedMs == 0) {
+                    // The old IO thread still has mRunning set after its client
+                    // peer closes. Close it before ConnectTo() can retry.
+                    mTransport.Disconnect();
+                    mReconnectStartedMs = NowMs();
+                    mNextReconnectMs = mReconnectStartedMs + kReconnectIntervalMs;
+                    mReconnectAttempts = 0;
+                    SetStatus("Connection lost; retrying...");
+                }
                 break;
             }
             if (slot != -1) {
-                mSlots[slot].used = false;
-                mSlots[slot].peer = -1;
-                memset(&mRemote[slot], 0, sizeof(mRemote[slot]));
-                SendLobbySnapshot();
+                ReleaseOccupiedSlot((uint8_t) slot);
                 SetStatus("A player left");
             }
             mSpectatorNames.erase(ev.peer); // a spectator that left before picking
@@ -1180,7 +1230,7 @@ void NetSession::HandleEvent(NetEvent& ev) {
 }
 
 void NetSession::HandleHello(int peer, const HelloPayload& p) {
-    WelcomePayload welcome{};
+    WelcomePayload welcome = MakeWelcome();
     welcome.slot = kNoSlot;
     welcome.modsetHash = LocalModsetHash();
     if (p.protocol != kProtocolVersion) {
@@ -1221,6 +1271,9 @@ void NetSession::HandleHello(int peer, const HelloPayload& p) {
 }
 
 void NetSession::HandleWelcome(const WelcomePayload& p) {
+    snprintf(mServerVersion, sizeof(mServerVersion), "%s", p.version[0] != '\0' ? p.version : "unknown");
+    mReconnectStartedMs = 0;
+    mReconnectAttempts = 0;
     if (p.modsetHash != 0 && LocalModsetHash() != 0 && p.modsetHash != LocalModsetHash()) {
         SetDisconnectNotice("Rejected: the host is running a different set of mods");
         SetStatus("Host has different mods");
@@ -1258,6 +1311,13 @@ void NetSession::HandleWelcome(const WelcomePayload& p) {
 
 void NetSession::HandleLobby(const LobbyPayload& p) {
     mTrackHash = p.trackId; // clients learn the host's track pick
+    if (mRole == Role::Client) {
+        mLobbyGpTracks.clear();
+        const uint8_t n = std::min<uint8_t>(p.gpTrackCount, kMaxGpTracks);
+        for (uint8_t i = 0; i < n; i++) {
+            mLobbyGpTracks.push_back(p.gpTrackHashes[i]);
+        }
+    }
     mCpuCount = p.cpuCount <= kMaxPlayers ? p.cpuCount : 0;
     // Legacy peer value ignored: the hit feed is always enabled.
     if (p.gameMode <= (uint8_t) GameMode::Battle) {
@@ -1392,6 +1452,15 @@ void NetSession::SetSelectedTrack(uint32_t trackHash) {
 // inventing a net lobby scene inside it): both machines stay in a race scene and
 // the next track is loaded underneath it by the hot-swap path that mid-race track
 // changes already use. Only the GP finale leaves the scene.
+
+void NetSession::SetLobbyGpTracks(const std::vector<uint32_t>& trackHashes) {
+    if (mRole != Role::Host || mState != SessionState::Lobby) {
+        return;
+    }
+    const size_t count = std::min(trackHashes.size(), static_cast<size_t>(kMaxGpTracks));
+    mLobbyGpTracks.assign(trackHashes.begin(), trackHashes.begin() + count);
+    SendLobbySnapshot();
+}
 
 void NetSession::StartGrandPrix(const std::vector<uint32_t>& trackHashes) {
     if (mRole != Role::Host || (mState != SessionState::Lobby && !BattleResultHold())) {
@@ -1996,12 +2065,23 @@ void NetSession::HandleBye(int peer, const ByePayload& p) {
     if (slot == -1) {
         return; // already gone, or never had a slot (spectator)
     }
+    ReleaseOccupiedSlot((uint8_t) slot);
+    SetStatus("A player left");
+    mSpectatorNames.erase(peer); // a spectator that left before picking
+}
+
+void NetSession::ReleaseOccupiedSlot(uint8_t slot) {
+    if (mRole != Role::Host || slot >= kMaxPlayers || !mSlots[slot].used) {
+        return;
+    }
     mSlots[slot].used = false;
     mSlots[slot].peer = -1;
     memset(&mRemote[slot], 0, sizeof(mRemote[slot]));
+    // A departed human must become an AI filler on the next track, including
+    // when the host originally started an eight-human race with zero fillers.
+    mCpuCount = (uint8_t) std::min<uint8_t>(kMaxPlayers - NumOccupiedSlots(), mCpuCount + 1);
+    LUSLOG_DEBUG("[NetSession] ReleaseOccupiedSlot slot={} cpuCount={}", (int) slot, (int) mCpuCount);
     SendLobbySnapshot();
-    SetStatus("A player left");
-    mSpectatorNames.erase(peer); // a spectator that left before picking
 }
 
 void NetSession::SendLobbySnapshot() {
@@ -2013,6 +2093,10 @@ void NetSession::SendLobbySnapshot() {
     p.gameMode = (uint8_t) mGameMode; // host's lobby intention (Versus/GP vs Battle)
     p.trackId = mTrackHash;
     p.cpuCount = mCpuCount;
+    p.gpTrackCount = (uint8_t) std::min(mLobbyGpTracks.size(), static_cast<size_t>(kMaxGpTracks));
+    for (uint8_t i = 0; i < p.gpTrackCount; i++) {
+        p.gpTrackHashes[i] = mLobbyGpTracks[i];
+    }
     // v27: the Battle hit log is the HOST's setting - publish it so guests
     // Legacy field retained for protocol compatibility.
     p.battleHitLog = 1;

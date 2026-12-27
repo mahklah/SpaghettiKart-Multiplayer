@@ -81,6 +81,9 @@ public:
     // a rejoin. No-op when offline.
     void SetPlayerName(const char* name);
     void StartRace(); // host only
+    // Host lobby map sequence for display on clients; does not start a GP.
+    void SetLobbyGpTracks(const std::vector<uint32_t>& trackHashes);
+    const std::vector<uint32_t>& LobbyGpTracks() const { return mLobbyGpTracks; }
     // Host only: begin a Grand Prix - a fixed sequence of Versus races scored by
     // character (see the GP block in NetProtocol.h). Broadcasts GpStart then
     // starts race 0. The lobby UI owns the track-picker; hashes must be FNV-1a of
@@ -416,6 +419,7 @@ public:
     uint8_t LocalSlot() const { return mLocalSlot; }
     const NetSlot& Slot(uint8_t i) const { return mSlots[i]; }
     const char* StatusMessage() const { return mStatus; }
+    const char* ServerVersion() const { return mServerVersion; }
     // Lost-the-host notice. It deliberately does NOT live in the status line:
     // a client reacts to the dropped connection by calling Leave(), and Leave()
     // overwrites mStatus with "Offline" in the same frame, so the one message
@@ -448,6 +452,9 @@ private:
     // PeerDisconnected path, plus the reason in the log; the kart hand-back to
     // AI rides the existing used->unused flip in NetPuppet::UpdatePuppets.
     void HandleBye(int peer, const ByePayload& p);
+    // Release one occupied host slot and replace it with an AI filler for the
+    // next race. Shared by disconnect and voluntary Bye handling.
+    void ReleaseOccupiedSlot(uint8_t slot);
     void HandleHandoff(const HandoffPayload& p);
     void AdmitSpectator(int peer, const HelloPayload& p); // v10: no slot until they pick
     void HandleTakeover(int peer, const TakeoverPayload& p);
@@ -556,6 +563,9 @@ private:
     uint64_t mGpResultMs = 0;
     ResultPayload mGpCurrentResult{};
     bool mGpHasCurrentResult = false;
+    // Host-selected maps for lobby display only. The active GP sequence remains
+    // in mGpTracks and is never cleared by a lobby snapshot.
+    std::vector<uint32_t> mLobbyGpTracks;
     std::vector<uint32_t> mGpTracks;
     uint8_t mGpRace = 0;
     uint8_t mGpPointsTable[kMaxPlayers] = { 0 };
@@ -602,6 +612,12 @@ private:
     char mDisconnectNotice[128] = "";
     uint64_t mDisconnectNoticeMs = 0; // steady ms when the host link dropped
     std::string mPlayerName = "Player";
+    char mServerVersion[kGameVersionLen] = "unknown";
+    std::string mHostAddress;
+    uint16_t mHostPort = kDefaultPort;
+    uint64_t mReconnectStartedMs = 0;
+    uint64_t mNextReconnectMs = 0;
+    uint8_t mReconnectAttempts = 0;
 };
 
 } // namespace SK::Net

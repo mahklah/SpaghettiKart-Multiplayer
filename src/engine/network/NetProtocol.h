@@ -47,7 +47,9 @@ constexpr uint16_t kDefaultPort = 23516;
 // v34: single-simulation wire format; retired the alternate simulation path.
 // v35: Grand Prix results replicate the remaining time until the next track for
 // the results-screen countdown on clients as well as the host.
-constexpr uint8_t kProtocolVersion = 35;
+// v36: LobbyPayload carries the host's Grand Prix map sequence for lobby display.
+// v37: WelcomePayload carries the server game version for the multiplayer menu.
+constexpr uint8_t kProtocolVersion = 37;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -69,6 +71,11 @@ constexpr uint8_t kBattleHitStar = 10;
 constexpr uint8_t kBattleHitGhostBomb = 12;
 constexpr uint8_t kBattleHitBump = 13;
 constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
+constexpr uint8_t kMaxGpTracks = 8;
+
+inline bool ReconnectWindowExpired(uint64_t startedMs, uint64_t nowMs, uint64_t windowMs) {
+    return startedMs != 0 && nowMs >= startedMs && nowMs - startedMs >= windowMs;
+}
 
 // Netplay uses the engine's nominal 30 Hz outer-loop cadence: two logic ticks per
 // iteration gives 60 logic steps/s. Interpolation can submit multiple presents per
@@ -81,6 +88,7 @@ constexpr uint32_t kNetLogicStepsPerSec = kNetOuterLoopFps * (uint32_t) kNetTick
 static_assert(kNetLogicStepsPerSec == 60, "netplay must preserve 60 logic steps/s");
 constexpr uint8_t kNumCharacters = 8; // Mario..Bowser, one per player max
 constexpr size_t kMaxNameLen = 16; // includes null terminator
+constexpr size_t kGameVersionLen = 32; // includes null terminator
 
 // Display names in engine order (gCharacterSelections indices): the single
 // source for the lobby combo, the takeover list and the race overlay.
@@ -466,6 +474,7 @@ struct WelcomePayload {
     // spectator (slot stays kNoSlot): it gets Lobby snapshots only, browses the
     // takeable grid, and picks a kart with Takeover. No race scene until then.
     uint8_t spectating;
+    char version[kGameVersionLen]; // server game version for the multiplayer menu
 };
 
 struct LobbySlot {
@@ -487,6 +496,10 @@ struct LobbyPayload {
     uint8_t cpuCount; // host's current AI-opponent pick, so guests can display it
     // Legacy v27 field ignored: the hit feed is always enabled.
     uint8_t battleHitLog;
+    // Host's Grand Prix map sequence for lobby display only. This does not
+    // activate a GP; StartGrandPrix() remains the activation seam.
+    uint8_t gpTrackCount;
+    uint32_t gpTrackHashes[kMaxGpTracks];
     LobbySlot slots[kMaxPlayers];
 };
 
@@ -713,8 +726,6 @@ struct ResultPayload {
 // the scoreboard can print a character name without knowing who drove it. The
 // roster is locked for the whole GP (the lobby is only re-entered after the
 // finale), so no two karts ever wear the same character across the sequence.
-constexpr uint8_t kMaxGpTracks = 8;
-
 // Owner's championship distribution: 9/6/3/1 for the first four places and
 // nothing below. Sent inside GpStart so every machine derives identical totals
 // from the same Results.
@@ -1136,11 +1147,13 @@ inline void Write(ByteWriter& w, const WelcomePayload& p) {
     w.u8(p.slot);
     w.u8(p.spectating);
     w.u32(p.modsetHash);
+    w.str(p.version, kGameVersionLen);
 }
 inline void Read(ByteReader& r, WelcomePayload& p) {
     p.slot = r.u8();
     p.spectating = r.u8();
     p.modsetHash = r.u32();
+    r.str(p.version, kGameVersionLen);
 }
 
 inline void Write(ByteWriter& w, const TakeoverPayload& p) { w.u8(p.slot); }
@@ -1169,6 +1182,10 @@ inline void Write(ByteWriter& w, const LobbyPayload& p) {
     w.u32(p.trackId);
     w.u8(p.cpuCount);
     w.u8(p.battleHitLog);
+    w.u8(p.gpTrackCount <= kMaxGpTracks ? p.gpTrackCount : kMaxGpTracks);
+    for (uint8_t i = 0; i < kMaxGpTracks; i++) {
+        w.u32(p.gpTrackHashes[i]);
+    }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Write(w, p.slots[i]);
     }
@@ -1179,6 +1196,11 @@ inline void Read(ByteReader& r, LobbyPayload& p) {
     p.trackId = r.u32();
     p.cpuCount = r.u8();
     p.battleHitLog = r.u8();
+    const uint8_t gpTrackCount = r.u8();
+    p.gpTrackCount = gpTrackCount <= kMaxGpTracks ? gpTrackCount : 0;
+    for (uint8_t i = 0; i < kMaxGpTracks; i++) {
+        p.gpTrackHashes[i] = r.u32();
+    }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Read(r, p.slots[i]);
     }

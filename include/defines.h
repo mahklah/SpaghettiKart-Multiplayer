@@ -427,6 +427,7 @@ player spins. Something  with avoding rollover of aniamation frame data? */
 #define UNUSED_TRIGGER_0x1000        0x1000 // Unused
 #define STAR_TRIGGER                 0x2000 // Starting a star
 #define LIGHTNING_STRIKE_TRIGGER     0x4000 // Struck by lightning
+#define THUNDER_COUNTDOWN_TICKS      180    // Three-second warning at 60 logic ticks/second
 #define BOOST_RAMP_WOOD_TRIGGER      0x8000 // being boosted by a ramp
 #define UNUSED_TRIGGER_0x20000      0x20000 // Unused
 #define DRAG_ITEM_EFFECT            0x40000 // holding a non-shell item behind you

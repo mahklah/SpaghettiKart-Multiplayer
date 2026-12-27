@@ -89,6 +89,39 @@ float LineH(ImFont* font, float fs) {
     return ImGui::GetTextLineHeight();
 }
 
+// Thunder has a real warning before the strike. Keep it independent of the
+// optional ranking overlay so a hidden HUD cannot hide the warning.
+void DrawThunderWarnings() {
+    char text[256] = "";
+    for (s32 pid = 0; pid < NUM_PLAYERS; pid++) {
+        const s16 countdown = gPlayers[pid].thunderCountdown;
+        if (countdown <= 0) {
+            continue;
+        }
+        const size_t used = strlen(text);
+        if (used >= sizeof(text) - 1) {
+            break;
+        }
+        const int seconds = (countdown + 59) / 60;
+        snprintf(text + used, sizeof(text) - used, " P%d:%ds", (int) pid + 1, seconds);
+    }
+    if (text[0] == '\0') {
+        return;
+    }
+
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 textSize = ImGui::CalcTextSize(text);
+    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
+    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
+    const ImVec2 pos(vp.x + (vs.x - textSize.x) * 0.5f - 6.0f, vp.y + 6.0f);
+    const ImVec2 max(pos.x + textSize.x + 6.0f, pos.y + textSize.y + 6.0f);
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    fg->AddRectFilled(pos, max, ImGui::GetColorU32(ImVec4(0.04f, 0.04f, 0.06f, 0.72f)), 4.0f);
+    fg->AddText(font, fs, ImVec2(pos.x + 6.0f, pos.y + 6.0f),
+                ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)), text);
+}
+
 // Show the physical inputs assigned to a logical button in the player's config.
 // Prefer keyboard and gamepad mappings; other input types are not useful here.
 std::string MappedButtonLabel(CONTROLLERBUTTONS_T bitmask, const char* fallback) {
@@ -268,12 +301,15 @@ void DrawDisconnectNotice(NetSession& net) {
 
 void DrawGrandPrixFinale(NetSession& net) {
     static bool sDismissed = false;
+    static float scrollOffset = 0.0f;
     if (net.GetRole() == Role::Offline) {
         sDismissed = false;
+        scrollOffset = 0.0f;
         return;
     }
     if (net.GpActive()) {
         sDismissed = false; // a new Grand Prix is running: the next finale shows again
+        scrollOffset = 0.0f;
         return;             // mid-GP: the points panel lives in the race box instead
     }
     uint8_t order[kNumCharacters];
@@ -401,10 +437,18 @@ void DrawGrandPrixFinale(NetSession& net) {
     const float px = 22.0f * scale;
     const float py = 16.0f * scale;
     const float blockW = widest + 2.0f * px;
-    const float blockH = (float) count * lineH + 2.0f * py;
     const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
     const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
-    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + (vs.y - blockH) * 0.12f);
+    const float scrollableCount = (float) std::max(0, count - 1);
+    const float fullH = scrollableCount * lineH + 2.0f * lineH + 2.0f * py;
+    const float maxBlockH = std::max(2.0f * lineH, vs.y - 2.0f * py);
+    const float blockH = std::min(fullH, maxBlockH);
+    // Reserve one line for the close/header row and one for the fixed hint.
+    const float listH = std::max(0.0f, blockH - 2.0f * lineH - 2.0f * py);
+    const float maxScroll = std::max(0.0f, scrollableCount * lineH - listH);
+    scrollOffset = std::clamp(scrollOffset, 0.0f, maxScroll);
+    const ImU32 hintColor = ImGui::GetColorU32(ImVec4(0.62f, 0.64f, 0.70f, 1.0f));
+    const ImVec2 top(vp.x + (vs.x - blockW) * 0.5f, vp.y + std::max(py, (vs.y - blockH) * 0.12f));
 
     ImDrawList* fg = ImGui::GetForegroundDrawList();
     fg->AddRectFilled(top, ImVec2(top.x + blockW, top.y + blockH),
@@ -415,6 +459,9 @@ void DrawGrandPrixFinale(NetSession& net) {
     const std::string closeLabel = ScoreScreenCloseLabel();
     const ImVec2 dismissSize(TextW(font, fs * 0.65f, closeLabel.c_str()), fs * 0.65f);
     const ImVec2 dismissPos(top.x + blockW - px - dismissSize.x, top.y + py);
+    if (ImGui::IsMouseHoveringRect(top, ImVec2(top.x + blockW, top.y + blockH))) {
+        scrollOffset = std::clamp(scrollOffset - ImGui::GetIO().MouseWheel * lineH * 2.0f, 0.0f, maxScroll);
+    }
     const bool closePressed = ScoreScreenClosePressed() || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         ImGui::IsMouseHoveringRect(dismissPos, ImVec2(dismissPos.x + dismissSize.x + 8.0f * scale,
                                                       dismissPos.y + dismissSize.y + 4.0f * scale)));
@@ -425,11 +472,14 @@ void DrawGrandPrixFinale(NetSession& net) {
                 closeLabel.c_str());
     if (closePressed) {
         sDismissed = true;
+        scrollOffset = 0.0f;
         return;
     }
 
-    float y = top.y + py;
-    for (int i = 0; i < count; i++) {
+    fg->PushClipRect(ImVec2(top.x, top.y + py + lineH),
+                     ImVec2(top.x + blockW, top.y + py + lineH + listH), true);
+    float y = top.y + py + lineH - scrollOffset;
+    for (int i = 0; i < count - 1; i++) {
         ImU32 col;
         if (i == 0) {
             col = ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)); // heading
@@ -458,6 +508,8 @@ void DrawGrandPrixFinale(NetSession& net) {
         fg->AddText(font, fs, ImVec2(top.x + px, y), col, lines[i]);
         y += lineH;
     }
+    fg->PopClipRect();
+    fg->AddText(font, fs, ImVec2(top.x + px, top.y + py + lineH + listH), hintColor, lines[count - 1]);
 }
 
 // Net Battle uses the original N64 face animations, but its result list is a
@@ -939,8 +991,7 @@ void DrawBattleLiveBox(NetSession& net, float win) {
             const char* nm = net.Slot(slot).name;
             if ((puppet || humanHere) && net.Slot(slot).used && nm != nullptr && nm[0] != 0) {
                 sBattlePart.human[pid] = true;
-                strncpy(sBattlePart.name[pid], nm, kMaxNameLen - 1);
-                sBattlePart.name[pid][kMaxNameLen - 1] = 0;
+                snprintf(sBattlePart.name[pid], kMaxNameLen, "%.10s", nm);
             } else {
                 sBattlePart.human[pid] = false;
                 sBattlePart.name[pid][0] = 0;
@@ -996,6 +1047,7 @@ void DrawBattleLiveBox(NetSession& net, float win) {
     });
 
     ImFont* font = ImGui::GetFont();
+    win *= 0.75f;
     const float fs = ImGui::GetFontSize() * win;
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
     const float lineH = LineH(font, fs);
@@ -1016,8 +1068,21 @@ void DrawBattleLiveBox(NetSession& net, float win) {
     float nameColW = TextW(font, fs, "CPU");
     for (int i = 0; i < rowCount; i++) {
         if (rows[i].human) {
+            // Rows already contain the 10-character display cap; measure that
+            // exact text so the name column and Hits column stay aligned.
             nameColW = std::max(nameColW, TextW(font, fs, rows[i].name));
         }
+    }
+    // Match the ranking window: include occupied roster names even before their
+    // karts appear, using the same 10-character display limit.
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        const NetSlot& roster = net.Slot(slot);
+        if (!roster.used || roster.name[0] == '\0') {
+            continue;
+        }
+        char displayName[kMaxNameLen];
+        snprintf(displayName, sizeof(displayName), "%.10s", roster.name);
+        nameColW = std::max(nameColW, TextW(font, fs, displayName));
     }
     const float hitsColW = std::max(TextW(font, fs, "Hits"), TextW(font, fs, "999"));
     char header[48];
@@ -1030,23 +1095,34 @@ void DrawBattleLiveBox(NetSession& net, float win) {
     const float championshipW = ChampionshipWidth(net, champOrder, champN, font, fs);
     const float championshipH = champN ? (lineH + ImGui::GetStyle().ItemSpacing.y) * (champN + 1) : 0.0f;
     const float contentW = badgeColW + colGap + charColW + colGap + nameColW + colGap + hitsColW;
-    const float panelW = std::max(std::max(contentW, championshipW),
-                                  headerW + ImGui::GetStyle().WindowPadding.x * 2.0f) + 2.0f * pad;
-    const float panelH = (lineH + ImGui::GetStyle().ItemSpacing.y) * 2.0f + ImGui::GetStyle().ItemSpacing.y +
-                         6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) +
-                         championshipH + 2.0f * pad;
+    // The Hits column starts after the name column; include its own width and
+    // right padding so it is not clipped by the default battle window.
+    const float scrollbarAllowance = showChampionship ? ImGui::GetStyle().ScrollbarSize : 0.0f;
+    const float panelW = std::max(contentW, championshipW) + 2.0f * pad + scrollbarAllowance;
+    const float headerPanelW = headerW + ImGui::GetStyle().WindowPadding.x * 2.0f + 2.0f * pad + scrollbarAllowance;
+    const float defaultPanelW = std::max(panelW, headerPanelW);
+    const float defaultChampionshipH = showChampionship
+        ? (lineH + ImGui::GetStyle().ItemSpacing.y) * (kNumCharacters + 1)
+        : 0.0f;
+    const float defaultPanelH = (lineH + ImGui::GetStyle().ItemSpacing.y) * 2.0f + ImGui::GetStyle().ItemSpacing.y +
+                                6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) +
+                                defaultChampionshipH + 2.0f * pad;
+    const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
+    const float minPanelW = std::min(120.0f * scale, viewportSize.x);
+    const float minPanelH = 1.0f;
 
-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 16.0f * scale,
-                                   ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale));
-    ImGui::SetNextWindowSize(ImVec2(panelW, panelH));
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoNav;
+    // Match the ranking window: default to the full field/points height, top-left,
+    // and allow both mouse resizing directions without restoring old saved sizes.
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 12.0f * scale,
+                                   ImGui::GetMainViewport()->WorkPos.y + 12.0f * scale),
+                            ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(defaultPanelW, defaultPanelH), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(minPanelW, minPanelH), viewportSize);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(colGap, rowGap));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.82f));
-    if (ImGui::Begin("##NetBattleList", nullptr, flags)) {
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.72f));
+    if (ImGui::Begin("Battle", nullptr, flags)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float left = ImGui::GetCursorScreenPos().x;
         DrawScaledText(dl, font, fs, header, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
@@ -1064,7 +1140,7 @@ void DrawBattleLiveBox(NetSession& net, float win) {
 
             // Row band for this machine's own kart so you can find yourself.
             if (row.pid == 0) {
-                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + panelW - 2.0f * pad, rowMin.y + rowH),
+                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + ImGui::GetWindowSize().x - 2.0f * pad, rowMin.y + rowH),
                                   ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.16f)), 4.0f * scale);
             }
 
@@ -1122,7 +1198,7 @@ void DrawBattleLiveBox(NetSession& net, float win) {
                         hitsText);
 
             // Advance the cursor a full row; all content was absolute-drawn.
-            ImGui::Dummy(ImVec2(panelW - 2.0f * pad, rowH));
+            ImGui::Dummy(ImVec2(ImGui::GetWindowSize().x - 2.0f * pad, rowH));
         }
         if (showChampionship) {
             DrawChampionshipRows(net, champOrder, champN, font, fs);
@@ -1334,8 +1410,9 @@ void CollectRows(NetSession& net, RankRow (&rows)[kMaxPlayers], int& outCount) {
         const char* nm = roster.name;
         if ((puppet || humanHere) && roster.used && nm != nullptr && nm[0] != 0) {
             row.human = true;
-            strncpy(row.name, nm, kMaxNameLen - 1);
-            row.name[kMaxNameLen - 1] = 0;
+            // Keep the ranking column readable without letting long lobby names
+            // widen it or hide rows from the field.
+            snprintf(row.name, sizeof(row.name), "%.10s", nm);
         } else {
             row.human = false;
             row.name[0] = 0;
@@ -1390,6 +1467,7 @@ void DrawFeedBanners() {
 
 void NetOverlayWindow::Draw() {
     NetSession& net = NetSession::Instance();
+    DrawThunderWarnings();
 
     // The finale is a GAME event, not an HUD preference: it must show even when
     // the player has toggled the netplay overlay (gMultiplayer.Overlay) off. A
@@ -1426,6 +1504,10 @@ void NetOverlayWindow::Draw() {
     // Bugfix round 5: big "Playername WINS" during the timed win ceremony.
     DrawBattleWinBanner(net);
 
+    if (SessionRacesHere(net) &&
+        (gControllerOne->buttonPressed & (BTN_START | BTN_B)) == (BTN_START | BTN_B)) {
+        ToggleVisibility();
+    }
     if (!IsVisible()) {
         return;
     }
@@ -1454,11 +1536,10 @@ void NetOverlayWindow::Draw() {
     int rowCount = 0;
     CollectRows(net, rows, rowCount);
 
-    // The HUD scales with the WINDOW (see WindowScale) - on top of the UI-scale
-    // setting baked into the font - and its text is drawn through the font API at
-    // fs so it grows with the layout instead of staying at the widget size.
+    // The ranking HUD has its own scale so it can be smaller than the rest of
+    // the overlay without changing unrelated windows.
     ImFont* font = ImGui::GetFont();
-    const float win = WindowScale();
+    const float win = WindowScale() * 0.75f;
     const float fs = ImGui::GetFontSize() * win;
     const float scale = (font != nullptr && font->FontSize > 0.0f ? font->FontSize / 18.0f : 1.0f) * win;
     const float lineH = LineH(font, fs);
@@ -1484,6 +1565,16 @@ void NetOverlayWindow::Draw() {
         if (rows[i].human) {
             nameColW = std::max(nameColW, TextW(font, fs, rows[i].name));
         }
+    }
+    // The default width must fit names even before their karts appear.
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        const NetSlot& roster = net.Slot(slot);
+        if (!roster.used || roster.name[0] == '\0') {
+            continue;
+        }
+        char displayName[kMaxNameLen];
+        snprintf(displayName, sizeof(displayName), "%.10s", roster.name);
+        nameColW = std::max(nameColW, TextW(font, fs, displayName));
     }
     char header[32];
     snprintf(header, sizeof(header), "Players %d/%d", humans, (int) kMaxPlayers);
@@ -1511,26 +1602,32 @@ void NetOverlayWindow::Draw() {
     uint8_t champOrder[kNumCharacters];
     const uint8_t champN = showPoints ? net.GpStandings(champOrder) : 0;
     const float champW = ChampionshipWidth(net, champOrder, champN, font, fs);
-    const float champH =
-        champN ? blockH * 2.0f + rowGap + (float) champN * (lineH + ImGui::GetStyle().ItemSpacing.y) : 0.0f;
-
     const float panelW = std::max(
         std::max(badge + colGap + charColW + colGap + nameColW, std::max(finishW, champW)) + 2.0f * pad,
         headerW + 2.0f * pad + ImGui::GetStyle().WindowPadding.x * 2.0f);
-    const float panelH = blockH + 6.0f * scale + (float) std::max(rowCount, 1) * (rowH + rowGap) + finishH + champH +
-                         2.0f * pad;
+    const float defaultChampH = showPoints
+        ? blockH * 2.0f + rowGap + (float) kNumCharacters * (lineH + ImGui::GetStyle().ItemSpacing.y)
+        : 0.0f;
+    const float defaultPanelH = blockH + 6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) +
+                                finishH + defaultChampH + 2.0f * pad;
+    const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
+    const float minPanelW = std::min(120.0f * scale, viewportSize.x);
+    const float minPanelH = 1.0f;
 
-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 16.0f * scale,
-                                   ImGui::GetMainViewport()->WorkPos.y + 16.0f * scale));
-    ImGui::SetNextWindowSize(ImVec2(panelW, panelH));
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoNav;
+    // Set the full default once when the window appears, anchored at the top-left.
+    // Positive sizes disable ImGui auto-fit, so later manual resizing is not overwritten.
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->WorkPos.x + 12.0f * scale,
+                                   ImGui::GetMainViewport()->WorkPos.y + 12.0f * scale),
+                            ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(panelW, defaultPanelH), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(minPanelW, minPanelH), viewportSize);
+    // Do not restore the tiny size saved by the previous reduced-scale HUD.
+    // The window still supports mouse resizing for the current session.
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(colGap, 4.0f * scale));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.82f));
-    if (ImGui::Begin("##NetRankList", nullptr, flags)) {
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.06f, 0.72f));
+    if (ImGui::Begin("Ranking", &mIsVisible, flags)) {
         const float left = ImGui::GetCursorScreenPos().x;
         DrawScaledText(ImGui::GetWindowDrawList(), font, fs, header, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         ImGui::Dummy(ImVec2(0.0f, lineH));
@@ -1540,8 +1637,9 @@ void NetOverlayWindow::Draw() {
             ImDrawList* dl = ImGui::GetWindowDrawList();
 
             // Row band for this machine's own kart so you can find yourself.
+            const float rowWidth = ImGui::GetWindowSize().x - 2.0f * pad;
             if (row.pid == 0) {
-                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + panelW - 2.0f * pad, rowMin.y + rowH),
+                dl->AddRectFilled(rowMin, ImVec2(rowMin.x + rowWidth, rowMin.y + rowH),
                                   ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 0.16f)), 4.0f * scale);
             }
 
@@ -1572,7 +1670,7 @@ void NetOverlayWindow::Draw() {
             dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
 
             // Advance the cursor a full row; all content was absolute-drawn.
-            ImGui::Dummy(ImVec2(panelW - 2.0f * pad, rowH));
+            ImGui::Dummy(ImVec2(rowWidth, rowH));
         }
         DrawChampionshipRows(net, champOrder, champN, font, fs);
         DrawFinishRows(net, font, fs);

@@ -451,12 +451,16 @@ void DrawSessionWidgets(WidgetInfo& info) {
 
     static Role sPrevRole = Role::Offline;
     static bool sCharRestored = false;
+    static bool sGpRestored = false;
     if (net.GetRole() == Role::Offline) {
         sPrevRole = Role::Offline;
         sCharRestored = false;
+        sGpRestored = false;
     }
 
     if (net.GetRole() == Role::Offline) {
+        ImGui::Text("Client version: %s", SPAGHETTI_VERSION);
+        ImGui::TextUnformatted("Server version: not connected");
         // Stacked vertically: the menu column is too narrow for a one-row
         // name+host+ip+join layout (Join used to clip off-screen).
         // The name persists as soon as it differs from the stored value, so a typed
@@ -493,6 +497,9 @@ void DrawSessionWidgets(WidgetInfo& info) {
     } else {
         // Roster: who is in, and which character each of them locked.
         ImGui::Text("%s", net.GetRole() == Role::Host ? "Hosting" : "Joined");
+        ImGui::Text("Client version: %s", SPAGHETTI_VERSION);
+        ImGui::Text("Server version: %s",
+                    net.GetRole() == Role::Host ? SPAGHETTI_VERSION : net.ServerVersion());
         // The launcher auto-joins at boot, so the Offline-only name field above is
         // never reachable. Let the player rename themselves HERE, in the lobby: the
         // edit persists to the config AND is pushed to the live session (host updates
@@ -702,15 +709,10 @@ void DrawSessionWidgets(WidgetInfo& info) {
             // Guests get the frozen sequence with GpStart, so it is host-only UI here.
             if (net.GetRole() == Role::Host) {
                 static std::vector<uint32_t> sGpTracks;
-                static bool sGpTrackRestored = false;
-                static Role sGpRole = Role::Offline;
-                if (net.GetRole() != sGpRole) {
-                    sGpRole = net.GetRole();
-                    sGpTrackRestored = false;
-                }
-                if (!sGpTrackRestored) {
-                    sGpTrackRestored = true;
+                if (!sGpRestored) {
+                    sGpRestored = true;
                     sGpTracks = LoadGpTrackList();
+                    net.SetLobbyGpTracks(sGpTracks);
                     const long long savedClose = CVarGetInteger("gMultiplayer.GpCloseSeconds", 0);
                     if (savedClose != 0) {
                         net.SetGpCloseSeconds((uint16_t) savedClose);
@@ -745,6 +747,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     if (ImGui::SmallButton("Up")) {
                         std::swap(sGpTracks[i - 1], sGpTracks[i]);
                         SaveGpTrackList(sGpTracks);
+                        net.SetLobbyGpTracks(sGpTracks);
                         ImGui::EndDisabled();
                         ImGui::PopID();
                         break;
@@ -755,6 +758,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     if (ImGui::SmallButton("Down")) {
                         std::swap(sGpTracks[i], sGpTracks[i + 1]);
                         SaveGpTrackList(sGpTracks);
+                        net.SetLobbyGpTracks(sGpTracks);
                         ImGui::EndDisabled();
                         ImGui::PopID();
                         break;
@@ -764,6 +768,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     if (ImGui::SmallButton("X")) {
                         sGpTracks.erase(sGpTracks.begin() + i);
                         SaveGpTrackList(sGpTracks);
+                        net.SetLobbyGpTracks(sGpTracks);
                         ImGui::PopID();
                         break;
                     }
@@ -810,6 +815,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                                     }
                                     if (changed) {
                                         SaveGpTrackList(sGpTracks);
+                                        net.SetLobbyGpTracks(sGpTracks);
                                     }
                                 }
                                 ImGui::EndDisabled();
@@ -878,6 +884,20 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 ImGui::EndDisabled();
             } else if (net.GpActive()) {
                 ImGui::Text("Grand Prix: %d races", (int) net.GpNumRaces());
+            } else {
+                const auto& tracks = net.LobbyGpTracks();
+                if (!tracks.empty()) {
+                    ImGui::SeparatorText("Host Grand Prix maps");
+                    for (size_t i = 0; i < tracks.size(); i++) {
+                        std::string trackLabel = TrackNameForHash(tracks[i]);
+                        if (IsBattleArenaHash(tracks[i])) {
+                            trackLabel += " [battle]";
+                        }
+                        ImGui::Text("%zu. %s", i + 1, trackLabel.c_str());
+                    }
+                } else {
+                    ImGui::TextUnformatted("Host has not selected Grand Prix maps yet");
+                }
             }
         } else if (net.GetState() == SessionState::Racing && !net.BattleResultHold()) {
             ImGui::TextUnformatted("Race in progress...");

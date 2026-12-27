@@ -41,6 +41,19 @@ static void TestRoundTrips() {
     assert(h2.protocol == kProtocolVersion);
     assert(h2.modsetHash == 0xDEADBEEF);
 
+    WelcomePayload welcome{};
+    welcome.slot = 1;
+    strcpy(welcome.version, "1.0.2");
+    auto welcomeBytes = Pack(PacketType::Welcome, welcome);
+    assert(ParseHeader(welcomeBytes.data(), welcomeBytes.size(), fh));
+    WelcomePayload welcome2{};
+    assert(UnpackPayload(welcomeBytes.data() + kHeaderSize, fh.len, welcome2));
+    assert(welcome2.slot == 1 && strcmp(welcome2.version, "1.0.2") == 0);
+    assert(kProtocolVersion >= 37);
+    assert(!ReconnectWindowExpired(0, 10000, 5000));
+    assert(!ReconnectWindowExpired(1000, 5999, 5000));
+    assert(ReconnectWindowExpired(1000, 6000, 5000));
+
     // Rejoin reuses the existing Select packet to prefer the saved character.
     // The host remains authoritative and rejects a character already claimed.
     SelectPayload select{ 6 };
@@ -115,6 +128,14 @@ static void TestRoundTrips() {
     assert(ParseHeader(lb.data(), lb.size(), fh));
     assert(UnpackPayload(lb.data() + kHeaderSize, fh.len, l2));
     assert(l2.gameMode == (uint8_t) GameMode::Battle && l2.trackId == 42);
+    l.gpTrackCount = 2;
+    l.gpTrackHashes[0] = 0x11111111;
+    l.gpTrackHashes[1] = 0x22222222;
+    lb = Pack(PacketType::Lobby, l);
+    assert(ParseHeader(lb.data(), lb.size(), fh));
+    assert(UnpackPayload(lb.data() + kHeaderSize, fh.len, l2));
+    assert(l2.gpTrackCount == 2 && l2.gpTrackHashes[0] == 0x11111111 &&
+           l2.gpTrackHashes[1] == 0x22222222);
     assert(strcmp(l2.slots[0].name, "Host") == 0 && l2.slots[0].used == 1);
     assert(strcmp(l2.slots[5].name, "KartBoy99") == 0 && l2.slots[5].character == 7);
     assert(l2.slots[7].used == 0);

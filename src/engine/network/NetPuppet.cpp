@@ -1772,6 +1772,28 @@ void NetPuppet::TickGrandPrix(NetSession& net) {
         net.HostRecordGpFinish((uint8_t) (c >= 0 && c < (s32) kNumCharacters ? c : 0),
                                (uint32_t) (gCourseTimer * 100.0f + 0.5f));
     }
+
+    // Do not make drivers wait for CPU fillers after every human has finished.
+    // Use the frozen start mask, not the live lobby, so mid-race joins cannot
+    // change the finish condition.
+    bool allHumansFinished = true;
+    bool hasHuman = false;
+    const uint8_t startMask = net.StartMask();
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        if ((startMask & (1u << slot)) == 0) {
+            continue;
+        }
+        hasHuman = true;
+        const int8_t pid = PlayerIdForSlot(slot, net.LocalSlot());
+        if (pid < 0 || pid >= NUM_PLAYERS || (mFinishSeen & (1u << pid)) == 0) {
+            allHumansFinished = false;
+            break;
+        }
+    }
+    if (hasHuman && allHumansFinished) {
+        LUSLOG_DEBUG("[NetPuppet] TickGrandPrix all humans finished, skipping close timer");
+        net.HostFinishGpRace();
+    }
 }
 
 // Bug 33: host-authoritative time alive, indexed by lobby slot. Reset on every
@@ -4058,14 +4080,12 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
             continue; // unknown event kind
         }
         if (ev.itemId == (uint8_t) NetItem::Thunderbolt) {
-            // Instantaneous effect with no actor: strike every kart this
-            // machine simulates (never a puppet: its owner strikes itself on
-            // receipt of the same event, and the slowdown is simulated
-            // there). Mirrors use_thunder_item on the emitter's machine.
+            // Schedule the same warning everywhere. The shared player update
+            // releases the strike only on the machine that owns each kart.
             func_8009E5BC();
             for (s32 i = 0; i < NUM_PLAYERS; i++) {
-                if (i != pid && NetLocalDrivesPlayer(i)) {
-                    gPlayers[i].triggers |= LIGHTNING_STRIKE_TRIGGER;
+                if (i != pid && (gPlayers[i].type & PLAYER_EXISTS) != 0) {
+                    gPlayers[i].thunderCountdown = THUNDER_COUNTDOWN_TICKS;
                 }
             }
             continue;

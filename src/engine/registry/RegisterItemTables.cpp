@@ -54,7 +54,6 @@ void RegisterHumanItemTable(DataRegistry<RandomItemTable>& r) {
     table.Add("mk:triple_green_shell",   RANK_TWO, 10, 0.0f);
     table.Add("mk:red_shell",       RANK_TWO, 15, 0.0f);
     table.Add("mk:triple_red_shell",     RANK_TWO, 20, 0.0f);
-    table.Add("mk:thunderbolt",    RANK_TWO, 5, 0.0f);
     table.Add("mk:fake_item_box",  RANK_TWO, 5, 0.0f);
     table.Add("mk:star",           RANK_TWO, 5, 0.0f);
     table.Add("mk:boo",            RANK_TWO, 5, 0.0f);
@@ -65,7 +64,6 @@ void RegisterHumanItemTable(DataRegistry<RandomItemTable>& r) {
     table.Add("mk:triple_green_shell",   RANK_THREE, 10, 0.0f);
     table.Add("mk:red_shell",       RANK_THREE, 20, 0.0f);
     table.Add("mk:triple_red_shell",     RANK_THREE, 20, 0.0f);
-    table.Add("mk:thunderbolt",    RANK_THREE, 5, 0.0f);
     table.Add("mk:star",           RANK_THREE, 10, 0.0f);
     table.Add("mk:mushroom",       RANK_THREE, 5, 0.0f);
     table.Add("mk:triple_mushroom",RANK_THREE, 20, 0.0f);
@@ -74,7 +72,6 @@ void RegisterHumanItemTable(DataRegistry<RandomItemTable>& r) {
     table.Add("mk:red_shell",       RANK_FOUR, 15, 0.0f);
     table.Add("mk:triple_red_shell",     RANK_FOUR, 20, 0.0f);
     table.Add("mk:blue_spiny_shell",     RANK_FOUR, 5, 0.0f);
-    table.Add("mk:thunderbolt",    RANK_FOUR, 10, 0.0f);
     table.Add("mk:star",           RANK_FOUR, 15, 0.0f);
     table.Add("mk:mushroom",       RANK_FOUR, 5, 0.0f);
     table.Add("mk:triple_mushroom",RANK_FOUR, 20, 0.0f);
@@ -83,12 +80,12 @@ void RegisterHumanItemTable(DataRegistry<RandomItemTable>& r) {
     table.Add("mk:red_shell",       RANK_FIVE, 10, 0.0f);
     table.Add("mk:triple_red_shell",     RANK_FIVE, 20, 0.0f);
     table.Add("mk:blue_spiny_shell",     RANK_FIVE, 5, 0.0f);
-    table.Add("mk:thunderbolt",    RANK_FIVE, 10, 0.0f);
     table.Add("mk:star",           RANK_FIVE, 15, 0.0f);
     table.Add("mk:mushroom",       RANK_FIVE, 5, 0.0f);
     table.Add("mk:triple_mushroom",RANK_FIVE, 25, 0.0f);
     table.Add("mk:super_mushroom", RANK_FIVE, 10, 0.0f);
 
+    // Thunderbolt is a back-of-the-field item: sixth through eighth place only.
     table.Add("mk:triple_red_shell",     RANK_SIX, 20, 0.0f);
     table.Add("mk:blue_spiny_shell",     RANK_SIX, 10, 0.0f);
     table.Add("mk:thunderbolt",    RANK_SIX, 15, 0.0f);

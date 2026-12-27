@@ -738,19 +738,13 @@ void func_80058F78(void) {
                 render_hud_timer(PLAYER_ONE);
                 draw_simplified_lap_count(PLAYER_ONE);
                 func_8004EB38(0);
-                if (D_801657E6 != false) {
-                    if (CVarGetInteger("gEnableDigitalSpeedometer", false) == true) {
-                        render_digital_speedometer(PLAYER_ONE);
-                    }
-                    render_speedometer(PLAYER_ONE);
-                } else if (NetplaySessionActive() &&
-                           CVarGetInteger("gEnableDigitalSpeedometer", false) == true) {
-                    // Netplay: the analog dial + its R-cycle flag (D_801657E6) are
-                    // single-player only, and the needle feed never runs here, so the
-                    // analog speedometer cannot be shown. The digital readout is CC-honest
-                    // (scales with the resolved class) and is drawn on its own when the
-                    // player has it enabled, bypassing the 1P-only gate.
+                if (CVarGetInteger("gEnableDigitalSpeedometer", true) == true) {
+                    // The digital readout is independent of the analog HUD's R-button
+                    // state in both single-player and netplay.
                     render_digital_speedometer(PLAYER_ONE);
+                }
+                if (D_801657E6 != false) {
+                    render_speedometer(PLAYER_ONE);
                 }
             }
         }
