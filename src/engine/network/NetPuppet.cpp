@@ -243,21 +243,21 @@ extern "C" int NetplaySkipGridIndex(int gridIndex) {
     }
     // Solo test never receives a Start packet: fall back to the live roster
     // there, exactly like the character walk in OnRaceStart.
-    const uint8_t mask = net.StartMask() ? net.StartMask() : [&net]() {
-        uint8_t m = 0;
+    const uint16_t mask = net.StartMask() ? net.StartMask() : [&net]() {
+        uint16_t m = 0;
         for (uint8_t s = 0; s < SK::Net::kMaxPlayers; s++) {
             if (net.Slot(s).used) {
-                m |= (uint8_t) (1u << s);
+                m |= (uint16_t) (1u << s);
             }
         }
         return m;
     }();
-    if (mask & (uint8_t) (1u << row)) {
+    if (mask & (uint16_t) (1u << row)) {
         return 0;
     }
     uint8_t freeBefore = 0;
     for (uint8_t s = 0; s < (uint8_t) row; s++) {
-        if (!(mask & (uint8_t) (1u << s))) {
+        if (!(mask & (uint16_t) (1u << s))) {
             freeBefore++;
         }
     }
@@ -1778,7 +1778,7 @@ void NetPuppet::TickGrandPrix(NetSession& net) {
     // change the finish condition.
     bool allHumansFinished = true;
     bool hasHuman = false;
-    const uint8_t startMask = net.StartMask();
+    const uint16_t startMask = net.StartMask();
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         if ((startMask & (1u << slot)) == 0) {
             continue;
@@ -2321,17 +2321,17 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     // every other machine froze at Start; its own slot was still a free row
     // then, and gets the same spare character - which is precisely the one
     // the Handoff says the taken-over kart wears.
-    uint8_t usedMask = net.StartMask();
+    uint16_t usedMask = net.StartMask();
     if (usedMask == 0) {
         for (uint8_t s = 0; s < kMaxPlayers; s++) {
             if (net.Slot(s).used) {
-                usedMask |= (uint8_t) (1u << s);
+                usedMask |= (uint16_t) (1u << s);
             }
         }
     }
     uint32_t claimed = 0;
     for (uint8_t s = 0; s < kMaxPlayers; s++) {
-        if (usedMask & (uint8_t) (1u << s)) {
+        if (usedMask & (uint16_t) (1u << s)) {
             claimed |= 1u << (net.Slot(s).character & 7);
         }
     }
@@ -2344,7 +2344,7 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     uint8_t spare = 0;
     for (uint8_t row = 0; row < kMaxPlayers; row++) {
         const int8_t pid = PlayerIdForSlot(row, localSlot);
-        if (usedMask & (uint8_t) (1u << row)) {
+        if (usedMask & (uint16_t) (1u << row)) {
             gCharacterSelections[pid] = (s8) net.Slot(row).character;
             continue;
         }
@@ -4080,12 +4080,10 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
             continue; // unknown event kind
         }
         if (ev.itemId == (uint8_t) NetItem::Thunderbolt) {
-            // Schedule the same warning everywhere. The shared player update
-            // releases the strike only on the machine that owns each kart.
             func_8009E5BC();
             for (s32 i = 0; i < NUM_PLAYERS; i++) {
-                if (i != pid && (gPlayers[i].type & PLAYER_EXISTS) != 0) {
-                    gPlayers[i].thunderCountdown = THUNDER_COUNTDOWN_TICKS;
+                if (i != pid) {
+                    strike_thunder_player(&gPlayers[i], i);
                 }
             }
             continue;

@@ -20,6 +20,8 @@
 #include "engine/network/NetProtocol.h"
 #include "engine/network/NetSession.h"
 #include "menu_items.h"
+#include "engine/RaceManager.h"
+#include "engine/World.h"
 #include "port/Game.h" // gTrackRegistry
 #include "port/ui/PortMenu.h"
 
@@ -363,6 +365,157 @@ bool DrawCompactSlider(const char* label, int32_t* value, int32_t min, int32_t m
     return changed || *value != previousValue;
 }
 
+std::string ItemName(uint32_t id) {
+    for (const ItemInfo* info : gItemRegistry.GetAllInfo()) {
+        if (info != nullptr && info->Id == id) {
+            return info->Name;
+        }
+    }
+    return "Unknown item";
+}
+
+uint32_t DefaultDropPercent(uint8_t itemId, uint8_t rank) {
+    World* world = GetWorld();
+    if (world == nullptr) {
+        return 0;
+    }
+    RandomItemTable* table = world->GetRaceManager().GetHumanItemTable();
+    if (table == nullptr) {
+        table = gItemTableRegistry.Get("mk:human_grand_prix");
+    }
+    return table == nullptr ? 0 : table->DropPercent(itemId, rank);
+}
+
+void DrawItemRuleControls(NetSession& net) {
+    ImGui::SeparatorText("Item rules");
+    std::vector<SK::Net::ItemRule> rules(net.ItemRules(), net.ItemRules() + net.ItemRuleCount());
+    static int selectedItem = -1;
+    static int selectedRule = -1;
+    bool changed = false;
+    if (selectedRule >= (int) rules.size()) {
+        selectedRule = -1;
+    }
+
+    ImGui::TextUnformatted("Items without a rule use the default item table.");
+    if (ImGui::Button("Add rule")) {
+        ImGui::OpenPopup("Add item rule");
+    }
+    if (ImGui::BeginPopup("Add item rule")) {
+        for (const ItemInfo* info : gItemRegistry.GetAllInfo()) {
+            if (info == nullptr || info->Id >= 16) {
+                continue;
+            }
+            const bool alreadyRuled = std::any_of(rules.begin(), rules.end(), [&](const SK::Net::ItemRule& rule) {
+                return rule.itemId == info->Id;
+            });
+            ImGui::BeginDisabled(alreadyRuled || rules.size() >= SK::Net::kMaxItemRules);
+            if (ImGui::Selectable(info->Name.c_str())) {
+                selectedItem = (int) info->Id;
+                selectedRule = -1;
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (selectedItem >= 0 && selectedRule < 0) {
+        SK::Net::ItemRule rule{};
+        rule.itemId = (uint8_t) selectedItem;
+        rule.mode = (uint8_t) SK::Net::ItemRuleMode::Limit;
+        rule.rankMin = 0;
+        rule.rankMax = SK::Net::kMaxPlayers - 1;
+        for (uint8_t rank = 0; rank < SK::Net::kMaxPlayers; rank++) {
+            rule.rankWeight[rank] = (uint8_t) DefaultDropPercent(rule.itemId, rank);
+        }
+        rules.push_back(rule);
+        selectedRule = (int) rules.size() - 1;
+        selectedItem = -1;
+        changed = true;
+    }
+
+    ImGui::TextUnformatted("Custom rules:");
+    for (size_t i = 0; i < rules.size(); i++) {
+        ImGui::PushID((int) i);
+        const bool selected = selectedRule == (int) i;
+        if (ImGui::Selectable((ItemName(rules[i].itemId) + (rules[i].mode == (uint8_t) SK::Net::ItemRuleMode::Ban
+                                                                     ? " [Ban]"
+                                                                     : " [Limit]")).c_str(),
+                              selected)) {
+            selectedRule = (int) i;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("X")) {
+            rules.erase(rules.begin() + i);
+            selectedRule = -1;
+            changed = true;
+            ImGui::PopID();
+            break;
+        }
+        ImGui::PopID();
+    }
+
+    if (selectedRule >= 0 && selectedRule < (int) rules.size()) {
+        SK::Net::ItemRule& rule = rules[selectedRule];
+        const char* modeLabel = rule.mode == (uint8_t) SK::Net::ItemRuleMode::Ban ? "Ban" : "Limit";
+        if (ImGui::BeginCombo("Mode", modeLabel)) {
+            if (ImGui::Selectable("Limit", rule.mode != (uint8_t) SK::Net::ItemRuleMode::Ban)) {
+                rule.mode = (uint8_t) SK::Net::ItemRuleMode::Limit;
+                changed = true;
+            }
+            if (ImGui::Selectable("Ban", rule.mode == (uint8_t) SK::Net::ItemRuleMode::Ban)) {
+                rule.mode = (uint8_t) SK::Net::ItemRuleMode::Ban;
+                changed = true;
+            }
+            ImGui::EndCombo();
+        }
+        if (rule.mode == (uint8_t) SK::Net::ItemRuleMode::Ban) {
+            ImGui::TextDisabled("This item is banned for every rank and kart.");
+        } else {
+            int seconds = rule.globalSeconds;
+            if (DrawCompactSlider("Global cooldown", &seconds, 0, 300, "%d s")) {
+                rule.globalSeconds = (uint16_t) seconds;
+                changed = true;
+            }
+            ImGui::TextUnformatted("Drop chance by rank (0% = never; >0% = possible; default shown)");
+            for (uint8_t rank = 0; rank < SK::Net::kMaxPlayers; rank++) {
+                int weight = rule.rankWeight[rank];
+                const uint32_t defaultWeight = DefaultDropPercent(rule.itemId, rank);
+                if (DrawCompactSlider(("Rank " + std::to_string(rank + 1) + " (default " +
+                                       std::to_string(defaultWeight) + "%)").c_str(),
+                                      &weight, 0, 100, "%d%%")) {
+                    rule.rankWeight[rank] = (uint8_t) weight;
+                    changed = true;
+                }
+            }
+            if (ItemName(rule.itemId) == "Thunderbolt") {
+                ImGui::TextUnformatted("Default balance: ranks 2-4 set to 0%, ranks 6-8 raised.");
+                if (ImGui::SmallButton("Apply thunderbolt balance")) {
+                    rule.rankWeight[0] = 100;
+                    rule.rankWeight[1] = 0;
+                    rule.rankWeight[2] = 0;
+                    rule.rankWeight[3] = 0;
+                    rule.rankWeight[4] = 0;
+                    rule.rankWeight[5] = 50;
+                    rule.rankWeight[6] = 75;
+                    rule.rankWeight[7] = 100;
+                    changed = true;
+                }
+            }
+            int kartSeconds = rule.kartSeconds[0];
+            if (DrawCompactSlider("Per-kart cooldown (0 = disabled, applies to every kart)",
+                                  &kartSeconds, 0, 300, "%d s")) {
+                for (uint8_t slot = 0; slot < SK::Net::kMaxPlayers; slot++) {
+                    rule.kartSeconds[slot] = (uint16_t) kartSeconds;
+                }
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        net.SetItemRules(rules.data(), (uint8_t) rules.size());
+    }
+}
+
 int DrawCharacterPicker(NetSession& net, int localCharacter, const bool disabled[kNumCharacters],
                         const uint8_t* takeoverSlots, const char* emptyMessage) {
     bool anyAvailable = false;
@@ -699,6 +852,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                     ImGui::EndCombo();
                 }
+                DrawItemRuleControls(net);
             } else {
                 ImGui::Text("CPU opponents: %d", net.CpuCount());
                 ImGui::Text("CC speed: %d CC%s", (int) net.CcSpeed(),

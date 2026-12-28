@@ -46,14 +46,15 @@ public:
     RandomItemTable* GetCPUItemTable() { return mCPUItemTable; }
 protected:
     World& WorldContext;
-    RandomItemTable* mHumanItemTable;
-    RandomItemTable* mCPUItemTable;
+    RandomItemTable* mHumanItemTable = nullptr;
+    RandomItemTable* mCPUItemTable = nullptr;
     std::unordered_map<std::string, RandomItemTable> mItemTables;
 };
 
 #endif // __cplusplus
 
 EXTERN_C int16_t RaceManager_GetRandomHumanItem(uint32_t rank);
+EXTERN_C int16_t RaceManager_GetRandomHumanItemForPlayer(uint32_t rank, uint32_t playerId);
 EXTERN_C int16_t RaceManager_GetRandomCPUItem(uint32_t rank);
 
 #endif // RACE_MANAGER_H

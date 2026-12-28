@@ -53,6 +53,11 @@ void init_hud(void) {
             init_hud_three_four_player();
             break;
     }
+    if (NetplaySessionActive()) {
+        // Net races use the one-player HUD layout but contain the full kart grid.
+        // Shared object collision scans must cover every kart, including puppets.
+        D_8018D158 = NUM_PLAYERS;
+    }
     func_80070148();
 }
 

@@ -2199,6 +2199,10 @@ void evaluate_collision_for_players_and_actors(void) {
     size_t j;
     Player* phi_s1;
 
+    // Item-vs-item hits must resolve first: an orbiting triple Green Shell can
+    // otherwise absorb an incoming shell only after the kart already tumbled.
+    evaluate_collision_for_destructible_actors();
+
     for (i = 0; i < NUM_PLAYERS; i++) {
         phi_s1 = &gPlayers[i];
 
@@ -2646,7 +2650,6 @@ void update_course_actors(void) {
                 break;
         }
     }
-    evaluate_collision_for_destructible_actors();
     check_player_use_item();
 }
 

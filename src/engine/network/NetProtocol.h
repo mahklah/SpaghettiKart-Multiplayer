@@ -49,7 +49,10 @@ constexpr uint16_t kDefaultPort = 23516;
 // the results-screen countdown on clients as well as the host.
 // v36: LobbyPayload carries the host's Grand Prix map sequence for lobby display.
 // v37: WelcomePayload carries the server game version for the multiplayer menu.
-constexpr uint8_t kProtocolVersion = 37;
+// v38: Host item allow/guard rules and award notifications.
+// v39: Start slot masks use 16 bits so 12 lobby slots can be represented.
+// v40: Item rules use Ban/Limit modes; Limit retains value 1 and Ban uses value 2.
+constexpr uint8_t kProtocolVersion = 40;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -70,8 +73,10 @@ constexpr uint8_t kBattleEffectVerticalTumble = 1u;
 constexpr uint8_t kBattleHitStar = 10;
 constexpr uint8_t kBattleHitGhostBomb = 12;
 constexpr uint8_t kBattleHitBump = 13;
-constexpr uint8_t kMaxPlayers = 8; // engine limit: PLAYER_ONE..PLAYER_EIGHT
+constexpr uint8_t kMaxKartVariants = 12;
+constexpr uint8_t kMaxPlayers = 8; // current engine limit: PLAYER_ONE..PLAYER_EIGHT
 constexpr uint8_t kMaxGpTracks = 8;
+constexpr uint8_t kMaxItemRules = 16;
 
 inline bool ReconnectWindowExpired(uint64_t startedMs, uint64_t nowMs, uint64_t windowMs) {
     return startedMs != 0 && nowMs >= startedMs && nowMs - startedMs >= windowMs;
@@ -86,7 +91,41 @@ constexpr uint32_t kNetOuterLoopFps = 30;
 constexpr int kNetTicksPerOuterLoop = 2;
 constexpr uint32_t kNetLogicStepsPerSec = kNetOuterLoopFps * (uint32_t) kNetTicksPerOuterLoop;
 static_assert(kNetLogicStepsPerSec == 60, "netplay must preserve 60 logic steps/s");
-constexpr uint8_t kNumCharacters = 8; // Mario..Bowser, one per player max
+constexpr uint8_t kNumCharacters = 8; // base Mario..Bowser identities
+struct KartVariant {
+    uint8_t baseCharacter;
+    const char* name;
+    uint8_t color[3];
+};
+inline constexpr KartVariant kKartVariants[kMaxKartVariants] = {
+    { 0, "Mario", { 242, 71, 64 } },
+    { 1, "Luigi", { 77, 217, 107 } },
+    { 2, "Yoshi", { 154, 237, 96 } },
+    { 3, "Toad", { 107, 158, 255 } },
+    { 4, "D.k.", { 199, 133, 71 } },
+    { 5, "Wario", { 250, 217, 71 } },
+    { 6, "Peach", { 255, 173, 209 } },
+    { 7, "Bowser", { 255, 158, 46 } },
+    { 0, "Mario2", { 150, 35, 32 } },
+    { 1, "Luigi2", { 35, 120, 55 } },
+    { 2, "Yoshi2", { 110, 150, 45 } },
+    { 3, "Toad2", { 65, 100, 175 } },
+};
+inline constexpr uint8_t BaseCharacter(uint8_t variant) {
+    return variant < kMaxKartVariants ? kKartVariants[variant].baseCharacter : 0;
+}
+inline constexpr uint8_t VariantIndex(uint8_t baseCharacter, uint8_t duplicate = 0) {
+    uint8_t seen = 0;
+    for (uint8_t variant = 0; variant < kMaxKartVariants; variant++) {
+        if (kKartVariants[variant].baseCharacter == baseCharacter) {
+            if (seen == duplicate) {
+                return variant;
+            }
+            seen++;
+        }
+    }
+    return 0;
+}
 constexpr size_t kMaxNameLen = 16; // includes null terminator
 constexpr size_t kGameVersionLen = 32; // includes null terminator
 
@@ -330,6 +369,7 @@ enum class ItemEvent : uint8_t {
                    // extra = emitter's localSlot (echo-origin tag so the sender
                    // ignores its own relayed echo). No gameplay change: damage
                    // is still resolved locally on the owner machine.
+    Award = 10, // owner-local item award; peers record cooldown time on receipt
 };
 
 // Wire ids for replicated item entities; values match the game's ITEMS enum.
@@ -489,6 +529,19 @@ struct LobbySlot {
     uint8_t takeable;
 };
 
+enum class ItemRuleMode : uint8_t { Limit = 1, Ban = 2 };
+
+// kartSeconds[0] is the shared per-kart cooldown. All slots are normalized to it.
+struct ItemRule {
+    uint8_t itemId;
+    uint8_t mode;
+    uint16_t globalSeconds;
+    uint16_t kartSeconds[kMaxPlayers];
+    uint8_t rankMin;
+    uint8_t rankMax;
+    uint8_t rankWeight[kMaxPlayers];
+};
+
 struct LobbyPayload {
     uint8_t numSlots;
     uint8_t gameMode; // GameMode
@@ -500,6 +553,8 @@ struct LobbyPayload {
     // activate a GP; StartGrandPrix() remains the activation seam.
     uint8_t gpTrackCount;
     uint32_t gpTrackHashes[kMaxGpTracks];
+    uint8_t itemRuleCount;
+    ItemRule itemRules[kMaxItemRules];
     LobbySlot slots[kMaxPlayers];
 };
 
@@ -512,7 +567,7 @@ struct StartPayload {
     // (which free rows got a filler kart) must be decided from THIS mask, not
     // from the live roster, or a player who joins mid-race would shift every
     // spare character and free-row answer behind it.
-    uint8_t startMask;
+    uint16_t startMask;
     // Which Grand Prix race this Start arms; kNoSlot outside a Grand Prix. Riding
     // on the packet that arms EVERY race is what keeps the index honest on every
     // machine: it used to advance only on the host (AdvanceGpRace), so a client's
@@ -529,6 +584,8 @@ struct StartPayload {
     uint8_t battleHitLog;
     // v32: configured Battle match duration in seconds; zero means 300.
     uint16_t battleSeconds;
+    uint8_t itemRuleCount;
+    ItemRule itemRules[kMaxItemRules];
 };
 
 struct StatePayload {
@@ -975,7 +1032,7 @@ inline int8_t BattleCpuOnlyWinner(const int8_t balloons[kMaxPlayers], const bool
 // is first, known eliminations are then listed from last eliminated to first,
 // and any participants missing from a malformed/truncated payload are retained
 // as unrecorded survivors. participantMask is a bit per lobby slot.
-inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t participantMask,
+inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint16_t participantMask,
                                  uint8_t outOrder[kMaxPlayers]) {
     if (result.orderCount > 0) {
         bool seen[kMaxPlayers] = {};
@@ -983,13 +1040,13 @@ inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t partic
         const uint8_t limit = result.orderCount > kMaxPlayers ? kMaxPlayers : result.orderCount;
         for (uint8_t i = 0; i < limit; i++) {
             const uint8_t slot = result.orderSlots[i];
-            if (slot < kMaxPlayers && (participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot]) {
+            if (slot < kMaxPlayers && (participantMask & (uint16_t) (1u << slot)) != 0 && !seen[slot]) {
                 seen[slot] = true;
                 outOrder[count++] = slot;
             }
         }
         for (uint8_t slot = 0; slot < kMaxPlayers && count < kMaxPlayers; slot++) {
-            if ((participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot]) {
+            if ((participantMask & (uint16_t) (1u << slot)) != 0 && !seen[slot]) {
                 seen[slot] = true;
                 outOrder[count++] = slot;
             }
@@ -998,12 +1055,12 @@ inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t partic
     }
     const uint8_t eliminationCount = result.elimCount > kMaxPlayers ? kMaxPlayers : result.elimCount;
     bool seen[kMaxPlayers] = {};
-    uint8_t recorded = 0;
+    uint16_t recorded = 0;
     uint8_t count = 0;
     for (uint8_t i = 0; i < eliminationCount; i++) {
         const uint8_t slot = result.elimSlots[i];
         if (slot < kMaxPlayers) {
-            recorded |= (uint8_t) (1u << slot);
+            recorded |= (uint16_t) (1u << slot);
         }
     }
     const auto add = [&](uint8_t slot) {
@@ -1014,7 +1071,7 @@ inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t partic
     };
     add(result.winnerSlot);
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
-        if ((participantMask & (uint8_t) (1u << slot)) != 0 && (recorded & (uint8_t) (1u << slot)) == 0) {
+        if ((participantMask & (uint16_t) (1u << slot)) != 0 && (recorded & (uint16_t) (1u << slot)) == 0) {
             add(slot);
         }
     }
@@ -1030,7 +1087,7 @@ inline uint8_t BattleResultOrder(const BattleOverPayload& result, uint8_t partic
 // Timeout order: survivors first (most balloons, then lowest slot), followed by
 // eliminated karts from last eliminated to first. participantMask must be frozen
 // from the start grid, not recomputed from a roster changed by a later join.
-inline uint8_t BattleTimeoutOrder(const int8_t balloons[kMaxPlayers], uint8_t participantMask,
+inline uint8_t BattleTimeoutOrder(const int8_t balloons[kMaxPlayers], uint16_t participantMask,
                                   const uint8_t* elimSlots, uint8_t elimCount, uint8_t outOrder[kMaxPlayers]) {
     bool seen[kMaxPlayers] = {};
     bool eliminated[kMaxPlayers] = {};
@@ -1042,7 +1099,7 @@ inline uint8_t BattleTimeoutOrder(const int8_t balloons[kMaxPlayers], uint8_t pa
     }
     uint8_t count = 0;
     const auto add = [&](uint8_t slot) {
-        if (slot < kMaxPlayers && (participantMask & (uint8_t) (1u << slot)) != 0 && !seen[slot] &&
+        if (slot < kMaxPlayers && (participantMask & (uint16_t) (1u << slot)) != 0 && !seen[slot] &&
             count < kMaxPlayers) {
             seen[slot] = true;
             outOrder[count++] = slot;
@@ -1051,7 +1108,7 @@ inline uint8_t BattleTimeoutOrder(const int8_t balloons[kMaxPlayers], uint8_t pa
     for (;;) {
         uint8_t best = kNoSlot;
         for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
-            if ((participantMask & (uint8_t) (1u << slot)) == 0 || seen[slot] || eliminated[slot] ||
+            if ((participantMask & (uint16_t) (1u << slot)) == 0 || seen[slot] || eliminated[slot] ||
                 balloons[slot] < 0) {
                 continue;
             }
@@ -1176,6 +1233,79 @@ inline void Read(ByteReader& r, LobbySlot& p) {
     p.takeable = r.u8();
 }
 
+inline void Write(ByteWriter& w, const ItemRule& p) {
+    w.u8(p.itemId);
+    w.u8(p.mode);
+    w.u16(p.globalSeconds);
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        w.u16(p.kartSeconds[slot]);
+    }
+    w.u8(p.rankMin);
+    w.u8(p.rankMax);
+    for (uint8_t rank = 0; rank < kMaxPlayers; rank++) {
+        w.u8(p.rankWeight[rank]);
+    }
+}
+inline void Read(ByteReader& r, ItemRule& p) {
+    p.itemId = r.u8();
+    p.mode = r.u8();
+    p.globalSeconds = r.u16();
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        p.kartSeconds[slot] = r.u16();
+    }
+    p.rankMin = r.u8();
+    p.rankMax = r.u8();
+    for (uint8_t rank = 0; rank < kMaxPlayers; rank++) {
+        p.rankWeight[rank] = r.u8();
+    }
+}
+inline void SanitizeItemRule(ItemRule& rule) {
+    if (rule.mode != (uint8_t) ItemRuleMode::Limit && rule.mode != (uint8_t) ItemRuleMode::Ban) {
+        rule.mode = (uint8_t) ItemRuleMode::Limit;
+    }
+    rule.globalSeconds = std::min<uint16_t>(rule.globalSeconds, 3600);
+    rule.rankMin = std::min<uint8_t>(rule.rankMin, kMaxPlayers - 1);
+    rule.rankMax = std::min<uint8_t>(rule.rankMax, kMaxPlayers - 1);
+    if (rule.rankMin > rule.rankMax) {
+        const uint8_t tmp = rule.rankMin;
+        rule.rankMin = rule.rankMax;
+        rule.rankMax = tmp;
+    }
+    const uint16_t sharedKartSeconds = std::min<uint16_t>(rule.kartSeconds[0], 3600);
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        rule.kartSeconds[slot] = sharedKartSeconds;
+        rule.rankWeight[slot] = std::min<uint8_t>(rule.rankWeight[slot], 100);
+    }
+}
+inline void WriteItemRules(ByteWriter& w, const ItemRule* rules, uint8_t count) {
+    w.u8(count <= kMaxItemRules ? count : kMaxItemRules);
+    for (uint8_t i = 0; i < kMaxItemRules; i++) {
+        Write(w, rules[i]);
+    }
+}
+inline uint8_t ReadItemRules(ByteReader& r, ItemRule* rules) {
+    const uint8_t count = r.u8();
+    const uint8_t validCount = count <= kMaxItemRules ? count : 0;
+    for (uint8_t i = 0; i < kMaxItemRules; i++) {
+        Read(r, rules[i]);
+        SanitizeItemRule(rules[i]);
+    }
+    return validCount;
+}
+inline bool ItemRuleApplies(const ItemRule& rule, uint8_t rank, uint32_t roll) {
+    if (rule.mode == (uint8_t) ItemRuleMode::Ban) {
+        return false;
+    }
+    if (rank >= kMaxPlayers) {
+        return false;
+    }
+    return rule.rankWeight[rank] > 0 && roll < rule.rankWeight[rank];
+}
+inline bool ItemCooldownOpen(int32_t lastAwardMs, int32_t nowMs, uint16_t seconds) {
+    return seconds == 0 || lastAwardMs < 0 || nowMs < lastAwardMs ||
+           nowMs - lastAwardMs >= (int32_t) seconds * 1000;
+}
+
 inline void Write(ByteWriter& w, const LobbyPayload& p) {
     w.u8(p.numSlots);
     w.u8(p.gameMode);
@@ -1186,6 +1316,7 @@ inline void Write(ByteWriter& w, const LobbyPayload& p) {
     for (uint8_t i = 0; i < kMaxGpTracks; i++) {
         w.u32(p.gpTrackHashes[i]);
     }
+    WriteItemRules(w, p.itemRules, p.itemRuleCount);
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Write(w, p.slots[i]);
     }
@@ -1201,6 +1332,7 @@ inline void Read(ByteReader& r, LobbyPayload& p) {
     for (uint8_t i = 0; i < kMaxGpTracks; i++) {
         p.gpTrackHashes[i] = r.u32();
     }
+    p.itemRuleCount = ReadItemRules(r, p.itemRules);
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
         Read(r, p.slots[i]);
     }
@@ -1211,22 +1343,24 @@ inline void Write(ByteWriter& w, const StartPayload& p) {
     w.u32(p.trackId);
     w.u32(p.seed);
     w.u8(p.cpuCount);
-    w.u8(p.startMask);
+    w.u16(p.startMask);
     w.u8(p.gpRaceIndex);
     w.u16(p.ccSpeedTenths);
     w.u8(p.battleHitLog);
     w.u16(p.battleSeconds);
+    WriteItemRules(w, p.itemRules, p.itemRuleCount);
 }
 inline void Read(ByteReader& r, StartPayload& p) {
     p.gameMode = r.u8();
     p.trackId = r.u32();
     p.seed = r.u32();
     p.cpuCount = r.u8();
-    p.startMask = r.u8();
+    p.startMask = r.u16();
     p.gpRaceIndex = r.u8();
     p.ccSpeedTenths = r.u16();
     p.battleHitLog = r.u8();
     p.battleSeconds = r.u16();
+    p.itemRuleCount = ReadItemRules(r, p.itemRules);
 }
 
 inline void Write(ByteWriter& w, const StatePayload& p) {

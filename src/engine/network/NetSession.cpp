@@ -226,6 +226,9 @@ void NetSession::Leave() {
     memset(mGpPoints, 0, sizeof(mGpPoints));
     memset(mGpPresent, 0, sizeof(mGpPresent));
     mGameMode = GameMode::GrandPrix;
+    mItemRuleCount = 0;
+    memset(mItemRules, 0, sizeof(mItemRules));
+    ResetItemAwards();
     ResetBattleResult();
     mBattleExitToLobby = false;
     mBattleGhostQueue.clear();
@@ -262,8 +265,6 @@ bool NetSession::IsCharacterTaken(uint8_t character, uint8_t exceptSlot) const {
     return false;
 }
 
-// Host is authoritative: it just writes its own slot. Clients ask and wait for
-// the lobby snapshot to confirm, so the roster can never diverge.
 bool NetSession::SetCharacter(uint8_t character) {
     if (mRole == Role::Client) {
         if (IsCharacterTaken(character, mLocalSlot)) {
@@ -283,6 +284,9 @@ bool NetSession::SetCharacter(uint8_t character) {
     SendLobbySnapshot();
     return true;
 }
+
+// Host is authoritative: it just writes its own slot. Clients ask and wait for
+// the lobby snapshot to confirm, so the roster can never diverge.
 
 void NetSession::StartRace() {
     // A Grand Prix entry chooses its rules from its map: race tracks use the
@@ -312,14 +316,16 @@ void NetSession::ArmRaceHost(GameMode mode) {
     StartPayload start{};
     start.gameMode = (uint8_t) mode; // 0 = Versus/GP race, 1 = Battle (v25)
     start.battleSeconds = mBattleTimerDurationSeconds;
+    start.itemRuleCount = mItemRuleCount;
+    memcpy(start.itemRules, mItemRules, sizeof(start.itemRules));
     start.trackId = mTrackHash;
     start.seed = (uint32_t) (NowMs() ^ 0x5EED);
     start.cpuCount = mCpuCount;
     mRaceCpuCount = start.cpuCount;
-    uint8_t mask = 0;
+    uint16_t mask = 0;
     for (uint8_t s = 0; s < kMaxPlayers; s++) {
         if (mSlots[s].used) {
-            mask |= (uint8_t) (1u << s);
+            mask |= (uint16_t) (1u << s);
         }
     }
     start.startMask = mask;
@@ -330,6 +336,7 @@ void NetSession::ArmRaceHost(GameMode mode) {
     // cleared only between GP races, host-only, so a client entered race 2
     // still showing race 1's finish times - owner LAN report, 2026-11-28.)
     mGpFinishers.clear();
+    ResetItemAwards();
     ResetBattleResult(); // a previous battle's board is history once a race arms
     mBattleTimerDurationSeconds = start.battleSeconds != 0 ? start.battleSeconds : kBattleDefaultSeconds;
     mBattleTimerSeconds = mBattleTimerDurationSeconds;
@@ -456,7 +463,7 @@ void NetSession::HostFinishBattle(const BattleOverPayload& p) {
     result.elimCount = result.elimCount <= kMaxPlayers ? result.elimCount : (uint8_t) kMaxPlayers;
     result.orderCount = result.orderCount <= kMaxPlayers ? result.orderCount : (uint8_t) kMaxPlayers;
     if (result.orderCount == 0) {
-        uint8_t participants = BattleParticipantMask();
+        uint16_t participants = BattleParticipantMask();
         result.orderCount = BattleResultOrder(result, participants, result.orderSlots);
     }
     for (uint8_t i = 0; i < kMaxPlayers; i++) {
@@ -525,25 +532,25 @@ void NetSession::HostFinishBattle(const BattleOverPayload& p) {
     }
 }
 
-uint8_t NetSession::BattleParticipantMask() const {
-    uint8_t mask = mStartMask;
+uint16_t NetSession::BattleParticipantMask() const {
+    uint16_t mask = mStartMask;
     if (mask == 0) {
         for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
             if (mSlots[slot].used) {
-                mask |= (uint8_t) (1u << slot);
+                mask |= (uint16_t) (1u << slot);
             }
         }
     }
     // CPU fillers occupy free rows in ascending order from the frozen start
     // mask. Do not use the live roster, which a mid-race join can change.
-    const uint8_t startMask = mask;
+    const uint16_t startMask = mask;
     for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
         uint8_t freeBefore = 0;
         for (uint8_t earlier = 0; earlier < slot; earlier++) {
-            freeBefore += (startMask & (uint8_t) (1u << earlier)) == 0;
+            freeBefore += (startMask & (uint16_t) (1u << earlier)) == 0;
         }
         if (freeBefore < mRaceCpuCount) {
-            mask |= (uint8_t) (1u << slot);
+            mask |= (uint16_t) (1u << slot);
         }
     }
     return mask;
@@ -764,7 +771,7 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     mSpectatorNames.erase(it);
     mSlots[slot].used = true;
     mSlots[slot].peer = peer;
-    mMidRaceMask |= (uint8_t) (1u << slot); // host: keep its CPU broadcast until first State
+    mMidRaceMask |= (uint16_t) (1u << slot); // host: keep its CPU broadcast until first State
     strncpy(mSlots[slot].name, spectatorName.c_str(), kMaxNameLen - 1);
     mSlots[slot].name[kMaxNameLen - 1] = 0;
     mSlots[slot].character = handoff.character; // they take over that kart, look included
@@ -781,6 +788,8 @@ void NetSession::HandleTakeover(int peer, const TakeoverPayload& p) {
     StartPayload start{}; // replay of the frozen race parameters
     start.gameMode = (uint8_t) mGameMode;
     start.battleSeconds = mBattleTimerDurationSeconds;
+    start.itemRuleCount = mItemRuleCount;
+    memcpy(start.itemRules, mItemRules, sizeof(start.itemRules));
     start.trackId = mTrackHash;
     start.seed = mRaceSeed;
     start.cpuCount = mRaceCpuCount;
@@ -963,6 +972,55 @@ bool NetSession::ConsumeItemEvent(RemoteItemEvent& out) {
     return true;
 }
 
+int32_t NetSession::CurrentItemTimeMs() const {
+    const uint64_t now = NowMs();
+    if (mItemEpochMs == 0) {
+        mItemEpochMs = now;
+    }
+    return (int32_t) (now - mItemEpochMs);
+}
+
+int32_t NetSession::ItemAwardTimeMs(uint8_t itemId, uint8_t slot) const {
+    if (slot == kNoSlot) {
+        return mItemAwardMs[itemId];
+    }
+    return slot < kMaxPlayers ? mItemSlotAwardMs[slot][itemId] : -1;
+}
+
+void NetSession::RecordItemAward(uint8_t itemId, uint8_t slot) {
+    if (slot != kNoSlot && slot >= kMaxPlayers) {
+        return;
+    }
+    const int32_t now = CurrentItemTimeMs();
+    mItemAwardMs[itemId] = now;
+    if (slot != kNoSlot) {
+        mItemSlotAwardMs[slot][itemId] = now;
+    }
+}
+
+void NetSession::ResetItemAwards() {
+    mItemAwardMs.fill(-1);
+    for (auto& slotAwards : mItemSlotAwardMs) {
+        slotAwards.fill(-1);
+    }
+    mItemEpochMs = 0;
+}
+
+void NetSession::BroadcastItemAward(uint8_t itemId, uint8_t slot, uint8_t rank) {
+    if (mRole == Role::Offline || mState != SessionState::Racing || slot >= kMaxPlayers ||
+        (mRole == Role::Client && slot != mLocalSlot)) {
+        return;
+    }
+    RecordItemAward(itemId, slot);
+    EventPayload ev{};
+    ev.type = (uint8_t) ItemEvent::Award;
+    ev.slot = slot;
+    ev.itemId = itemId;
+    ev.targetSlot = kNoSlot;
+    ev.extra = rank;
+    BroadcastItemEvent(ev);
+}
+
 void NetSession::BroadcastItemEvent(const EventPayload& ev) {
     if (mState != SessionState::Racing) {
         return;
@@ -1027,14 +1085,15 @@ uint8_t NetSession::NumOccupiedSlots() const {
     return n;
 }
 
-// Picks the lowest character index no occupied slot holds.
+// CPU filler karts keep distinct base characters. Human selections may duplicate
+// the same base character in different color variants.
 uint8_t NetSession::FirstFreeCharacter(uint8_t exceptSlot) const {
     for (uint8_t c = 0; c < kNumCharacters; c++) {
         if (!IsCharacterTaken(c, exceptSlot)) {
             return c;
         }
     }
-    return 0; // all 8 taken; kMaxPlayers can't exceed that in practice
+    return 0;
 }
 
 // -------------------------------------------------------------- internals
@@ -1124,7 +1183,7 @@ void NetSession::HandleEvent(NetEvent& ev) {
                 case PacketType::Event: {
                     EventPayload p{};
                     if (UnpackPayload(ev.payload.data(), ev.payload.size(), p)) {
-                        HandleEventPacket(p);
+                        HandleEventPacket(p, ev.peer);
                     }
                     break;
                 }
@@ -1312,6 +1371,8 @@ void NetSession::HandleWelcome(const WelcomePayload& p) {
 void NetSession::HandleLobby(const LobbyPayload& p) {
     mTrackHash = p.trackId; // clients learn the host's track pick
     if (mRole == Role::Client) {
+        mItemRuleCount = p.itemRuleCount;
+        memcpy(mItemRules, p.itemRules, sizeof(mItemRules));
         mLobbyGpTracks.clear();
         const uint8_t n = std::min<uint8_t>(p.gpTrackCount, kMaxGpTracks);
         for (uint8_t i = 0; i < n; i++) {
@@ -1355,11 +1416,16 @@ void NetSession::FillRosterView(FeedSlot (&out)[kMaxPlayers]) const {
 }
 
 void NetSession::HandleStart(const StartPayload& p) {
+    if (mRole == Role::Client) {
+        mItemRuleCount = p.itemRuleCount;
+        memcpy(mItemRules, p.itemRules, sizeof(mItemRules));
+    }
     // A client still holding no slot is a spectator: this race has no row for it,
     // so building a race scene would invent a phantom driver. It keeps watching
     // the take-over list instead. (A mid-race joiner is assigned its slot by
     // HandleTakeover before its Start arrives, so it is not affected.)
     if (mRole == Role::Client && mLocalSlot == kNoSlot) {
+        ResetItemAwards();
         return;
     }
     mRaceSeed = p.seed;
@@ -1401,7 +1467,7 @@ void NetSession::HandleStart(const StartPayload& p) {
     // makes this rarely observable; gate anyway, the packets can straddle a
     // frame boundary.
     mAwaitHandoff = mRole == Role::Client && mLocalSlot != kNoSlot &&
-                    (p.startMask & (uint8_t) (1u << mLocalSlot)) == 0;
+                    (p.startMask & (uint16_t) (1u << mLocalSlot)) == 0;
     mMidRaceJoin = mAwaitHandoff;
     // Fresh race: drop the previous race's "Finished" board, exactly as the host
     // does in StartRace. The exception is the mid-race joiner, for whom this
@@ -1409,6 +1475,7 @@ void NetSession::HandleStart(const StartPayload& p) {
     // snapshot and a clear here would wipe the board it is joining mid-race.
     if (!mAwaitHandoff) {
         mGpFinishers.clear();
+        ResetItemAwards();
     }
     // v25 net Battle: a fresh Start closes the previous battle's result board
     // (the host does the same in ArmRaceHost). A mid-race joiner's Start is the
@@ -1431,6 +1498,19 @@ void NetSession::HandleHandoff(const HandoffPayload& p) {
     mHasHandoff = true;
     mAwaitHandoff = false;
     SetStatus("Taking over a kart mid-race");
+}
+
+void NetSession::SetItemRules(const ItemRule* rules, uint8_t count) {
+    if (mRole != Role::Host) {
+        return;
+    }
+    mItemRuleCount = rules == nullptr ? 0 : std::min<uint8_t>(count, kMaxItemRules);
+    memset(mItemRules, 0, sizeof(mItemRules));
+    for (uint8_t i = 0; i < mItemRuleCount; i++) {
+        mItemRules[i] = rules[i];
+        SanitizeItemRule(mItemRules[i]);
+    }
+    SendLobbySnapshot();
 }
 
 void NetSession::SetSelectedTrack(uint32_t trackHash) {
@@ -1955,7 +2035,19 @@ void NetSession::HandleState(const StatePayload& p) {
     }
 }
 
-void NetSession::HandleEventPacket(const EventPayload& p) {
+void NetSession::HandleEventPacket(const EventPayload& p, int peer) {
+    if (p.type == (uint8_t) ItemEvent::Award) {
+        // Award notifications update bookkeeping only; never queue actor events.
+        if (p.slot >= kMaxPlayers || p.itemId >= 16 ||
+            (peer >= 0 && SlotOfPeer(peer) != (int8_t) p.slot)) {
+            return;
+        }
+        RecordItemAward(p.itemId, p.slot);
+        if (mRole == Role::Host) {
+            mTransport.Broadcast(Pack(PacketType::Event, p), -1);
+        }
+        return;
+    }
     if (mRole == Role::Host) {
         if (p.type == (uint8_t) ItemEvent::Consume) {
             // Bugfix 2026-12-19: Consume names the item's OWNER slot, which can
@@ -2091,6 +2183,8 @@ void NetSession::SendLobbySnapshot() {
     LobbyPayload p{};
     p.numSlots = kMaxPlayers;
     p.gameMode = (uint8_t) mGameMode; // host's lobby intention (Versus/GP vs Battle)
+    p.itemRuleCount = mItemRuleCount;
+    memcpy(p.itemRules, mItemRules, sizeof(p.itemRules));
     p.trackId = mTrackHash;
     p.cpuCount = mCpuCount;
     p.gpTrackCount = (uint8_t) std::min(mLobbyGpTracks.size(), static_cast<size_t>(kMaxGpTracks));

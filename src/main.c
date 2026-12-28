@@ -71,7 +71,7 @@ struct Controller* gControllerSix = &gControllers[5];
 struct Controller* gControllerSeven = &gControllers[6];
 struct Controller* gControllerEight = &gControllers[7];
 
-Player gPlayers[NUM_PLAYERS];
+Player gPlayers[MAX_KART_SLOTS];
 Player* gPlayerOne = &gPlayers[0];
 Player* gPlayerTwo = &gPlayers[1];
 Player* gPlayerThree = &gPlayers[2];

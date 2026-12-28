@@ -137,6 +137,7 @@ enum PlayerId {
 };
 
 #define NUM_PLAYERS 8
+#define MAX_KART_SLOTS 12 // multiplayer allocation only; offline loops still use NUM_PLAYERS
 
 #define MARIO_SIZE 0.75f
 #define LUIGI_SIZE 0.75f

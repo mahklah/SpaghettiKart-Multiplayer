@@ -163,12 +163,12 @@ void AText::Tick() {
 
 void AText::FollowPlayer() {
     Pos[0] = gPlayers[PlayerIndex].pos[0] + WidthOffset;
-    // Battle balloons extend roughly 4-11 units above the kart. Keep the name
-    // above them instead of using the default 8-unit offset, which can overlap.
+    // Keep names clear of kart roofs, track hills, and Battle balloons.
     const float heightOffset = HeightOffset;
+    const float minHeight = NetplaySessionActive() ? 24.0f : (gModeSelection == BATTLE ? 12.0f : 0.0f);
     Pos[1] = gPlayers[PlayerIndex].pos[1] + heightOffset;
-    if (gModeSelection == BATTLE && heightOffset < 12.0f) {
-        Pos[1] += 12.0f - heightOffset;
+    if (heightOffset < minHeight) {
+        Pos[1] += minHeight - heightOffset;
     }
     Pos[2] = gPlayers[PlayerIndex].pos[2];
 
@@ -244,19 +244,23 @@ void AText::FollowPlayer() {
 }
 
 void AText::Draw(Camera* camera) {
-    switch(Mode) {
-        case STATIONARY:
-            break; // Do nothing
-        case FOLLOW_PLAYER:
-            if (PlayerIndex == camera->playerId) {
-                return; // Do not draw the local players own name
-            }
-            if ((gPlayers[PlayerIndex].effects & BOO_EFFECT) == BOO_EFFECT) {
-                FadeState = FADE_OUT;
-                AText::DrawText3D(camera);
-                return; // Skip expensive calculations below
-            }
-            break;
+    if (Mode == FOLLOW_PLAYER) {
+        if (PlayerIndex == camera->playerId) {
+            return; // Do not draw the local players own name
+        }
+        if ((gPlayers[PlayerIndex].effects & BOO_EFFECT) == BOO_EFFECT) {
+            FadeState = FADE_OUT;
+            AText::DrawText3D(camera);
+            return; // Skip expensive calculations below
+        }
+
+        // Player names must remain readable at every racing distance. The PC
+        // distance helper returns scaled squared horizontal distance, not the linear
+        // Close/Far values used by the old N64 LOD path; fading them here made nearby
+        // karts' names disappear and caused threshold flicker.
+        FadeState = NO_FADE;
+        AText::DrawText3D(camera);
+        return;
     }
 
     f32 distance = is_within_render_distance(camera->pos, (float*)&Pos[0], camera->rot[1], Close,
@@ -432,12 +436,11 @@ void AText::DrawText3D(Camera* camera) { // Based on func_80095BD0
     FVector drawScale = Scale;
 
     if (Mode == FOLLOW_PLAYER) {
-        // Keep follower name tags at a steadier screen size instead of letting
-        // them balloon when their kart is close to the camera. The reference
-        // distance is in world units; clamps avoid unreadable tiny/huge tags.
+        // World scale proportional to camera distance keeps names at a constant
+        // screen size. Tight clamps made distant names shrink and close names grow.
         const FVector offset(Pos[0] - camera->pos[0], Pos[1] - camera->pos[1], Pos[2] - camera->pos[2]);
         const float distance = offset.Magnitude();
-        const float distanceScale = std::clamp(distance / 600.0f, 0.25f, 4.0f);
+        const float distanceScale = std::clamp(distance / 600.0f, 0.05f, 20.0f);
         drawScale = drawScale * distanceScale;
     }
 
@@ -450,6 +453,10 @@ void AText::DrawText3D(Camera* camera) { // Based on func_80095BD0
 
     AddObjectMatrix(mtx, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
 
+    if (Mode == FOLLOW_PLAYER) {
+        // Name tags are HUD-like markers; track geometry must not make them flicker.
+        gSPClearGeometryMode(gDisplayListHead++, G_ZBUFFER);
+    }
     gSPDisplayList(gDisplayListHead++, (Gfx*)D_020077A8);
 
     for (CharacterList& tex : TextureList) {
@@ -489,6 +496,9 @@ void AText::DrawText3D(Camera* camera) { // Based on func_80095BD0
     }
 
     gSPDisplayList(gDisplayListHead++, (Gfx*)D_020077D8);
+    if (Mode == FOLLOW_PLAYER) {
+        gSPSetGeometryMode(gDisplayListHead++, G_ZBUFFER);
+    }
     FrameInterpolation_RecordCloseChild();
 }
 

@@ -16,6 +16,7 @@ public:
     RandomItemTable();
     bool Add(const std::string& resourceName, uint32_t rank, uint32_t weight, float distance);
     uint8_t Roll(uint32_t rank) const;
+    uint32_t DropPercent(uint8_t itemId, uint32_t rank) const;
     void Blacklist(const std::string& resourceName);
     bool IsBlacklisted(uint32_t id) const;
     void ClearBlacklist();

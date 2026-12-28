@@ -2389,7 +2389,7 @@ s16 func_8007AFB0(s32 objectIndex, s32 playerId) {
     UNUSED s32 pad[3];
     s16 randomItem;
 
-    randomItem = RaceManager_GetRandomHumanItem(gGPCurrentRaceRankByPlayerId[playerId]);
+    randomItem = RaceManager_GetRandomHumanItemForPlayer(gGPCurrentRaceRankByPlayerId[playerId], playerId);
 
     if (randomItem == ITEM_NONE) {
         play_sound2(SOUND_MENU_FILE_NOT_FOUND);

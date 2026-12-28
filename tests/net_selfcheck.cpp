@@ -1411,6 +1411,60 @@ static void TestBattleProtocol() {
 }
 
 // Nominal outer-loop cadence is independent of the selected presentation FPS.
+static void TestItemRules() {
+    LobbyPayload lobby{};
+    lobby.itemRuleCount = 1;
+    lobby.itemRules[0].itemId = (uint8_t) NetItem::Thunderbolt;
+    lobby.itemRules[0].mode = (uint8_t) ItemRuleMode::Limit;
+    lobby.itemRules[0].globalSeconds = 30;
+    lobby.itemRules[0].rankMin = 0;
+    lobby.itemRules[0].rankMax = kMaxPlayers - 1;
+    lobby.itemRules[0].kartSeconds[0] = 10;
+    for (uint8_t rank = 0; rank < kMaxPlayers; rank++) {
+        lobby.itemRules[0].rankWeight[rank] = rank < 5 ? 0 : (uint8_t) ((rank - 4) * 25);
+    }
+    auto bytes = Pack(PacketType::Lobby, lobby);
+    LobbyPayload received{};
+    assert(UnpackPayload(bytes.data() + kHeaderSize, bytes.size() - kHeaderSize, received));
+    assert(received.itemRuleCount == 1);
+    assert(received.itemRules[0].globalSeconds == 30);
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        assert(received.itemRules[0].kartSeconds[slot] == 10);
+    }
+    received.itemRules[0].kartSeconds[0] = 4000;
+    SanitizeItemRule(received.itemRules[0]);
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        assert(received.itemRules[0].kartSeconds[slot] == 3600);
+    }
+    received.itemRules[0].kartSeconds[0] = 10;
+    SanitizeItemRule(received.itemRules[0]);
+    assert(received.itemRules[0].rankWeight[7] == 75);
+    assert(!ItemRuleApplies(received.itemRules[0], 3, 0));
+    assert(ItemRuleApplies(received.itemRules[0], 5, 24));
+    assert(!ItemRuleApplies(received.itemRules[0], 5, 25));
+    received.itemRules[0].rankMin = 5;
+    received.itemRules[0].rankMax = 7;
+    assert(ItemRuleApplies(received.itemRules[0], 3, 0) == false);
+    received.itemRules[0].rankWeight[3] = 25;
+    assert(ItemRuleApplies(received.itemRules[0], 3, 24));
+    assert(ItemCooldownOpen(-1, 1000, 30));
+    assert(!ItemCooldownOpen(1000, 30999, 30));
+    assert(ItemCooldownOpen(1000, 31000, 30));
+    received.itemRules[0].mode = (uint8_t) ItemRuleMode::Ban;
+    assert(!ItemRuleApplies(received.itemRules[0], 5, 0));
+    assert(!ItemRuleApplies(received.itemRules[0], 3, 0));
+    received.itemRules[0].mode = 0;
+    SanitizeItemRule(received.itemRules[0]);
+    assert(received.itemRules[0].mode == (uint8_t) ItemRuleMode::Limit);
+    StartPayload start{};
+    start.itemRuleCount = kMaxItemRules;
+    auto startBytes = Pack(PacketType::Start, start);
+    StartPayload startReceived{};
+    assert(UnpackPayload(startBytes.data() + kHeaderSize, startBytes.size() - kHeaderSize, startReceived));
+    assert(startReceived.itemRuleCount == kMaxItemRules);
+    printf("item rules ok\n");
+}
+
 static void TestFixedPaceInvariant() {
     assert(kNetOuterLoopFps == 30);
     assert(kNetTicksPerOuterLoop == 2);
@@ -1439,9 +1493,35 @@ static void TestCharacterPreview() {
     printf("character preview CI8 decode ok\n");
 }
 
+static void TestKartVariants() {
+    assert(kMaxKartVariants == 12);
+    assert(kNumCharacters == 8);
+    for (uint8_t variant = 0; variant < kMaxKartVariants; variant++) {
+        assert(kKartVariants[variant].baseCharacter < kNumCharacters);
+        assert(VariantIndex(kKartVariants[variant].baseCharacter,
+                            variant >= 8 ? 1 : 0) == variant);
+    }
+    assert(BaseCharacter(8) == 0);
+    assert(BaseCharacter(9) == 1);
+    assert(VariantIndex(0, 1) == 8);
+    assert(VariantIndex(1, 1) == 9);
+    assert(VariantIndex(2, 2) == 0);
+    assert(kKartVariants[8].color[0] < kKartVariants[0].color[0]);
+    assert(kKartVariants[9].color[1] < kKartVariants[1].color[1]);
+    StartPayload maskStart{};
+    maskStart.startMask = (uint16_t) (1u << 11);
+    auto maskBytes = Pack(PacketType::Start, maskStart);
+    StartPayload maskReceived{};
+    assert(UnpackPayload(maskBytes.data() + kHeaderSize, maskBytes.size() - kHeaderSize, maskReceived));
+    assert(maskReceived.startMask == maskStart.startMask);
+    printf("kart variant identity and 12-slot mask ok\n");
+}
+
 int main() {
     TestFix16();
+    TestKartVariants();
     TestRoundTrips();
+    TestItemRules();
     TestTruncationGuard();
     TestKartBump();
     TestBye();

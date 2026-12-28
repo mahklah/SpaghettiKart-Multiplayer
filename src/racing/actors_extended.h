@@ -29,6 +29,7 @@ void func_802B2914(struct BananaBunchParent*, Player*, s16);
 s32 use_fake_itembox_item(Player*);
 s32 use_banana_item(Player*);
 void use_thunder_item(Player*);
+void strike_thunder_player(Player*, s32);
 void player_use_item(Player*);
 void check_player_use_item(void);
 void update_actor_green_shell(struct ShellActor*);

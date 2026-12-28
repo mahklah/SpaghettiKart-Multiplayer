@@ -29,6 +29,9 @@ extern "C" {
 #include "menu_items.h" // gCharacterCelebrateAnimation, gCharacterDefeatAnimation
 #include "spawn_players.h" // NetplayGridSpawnSeq
 #include "racing/race_logic.h" // gRaceState, RACE_*
+#include "code_800029B0.h" // gTimePlayerLastTouchedFinishLine
+#include "code_80005FD0.h" // gLapCountByPlayerId
+#include "code_80057C60.h" // D_8018D320 (race lap distance)
 extern s16 gPlayerBalloonCount[]; // v25 net Battle live balloon counts
 }
 
@@ -87,39 +90,6 @@ float LineH(ImFont* font, float fs) {
         return (font->Ascent + font->Descent) * (fs / font->FontSize);
     }
     return ImGui::GetTextLineHeight();
-}
-
-// Thunder has a real warning before the strike. Keep it independent of the
-// optional ranking overlay so a hidden HUD cannot hide the warning.
-void DrawThunderWarnings() {
-    char text[256] = "";
-    for (s32 pid = 0; pid < NUM_PLAYERS; pid++) {
-        const s16 countdown = gPlayers[pid].thunderCountdown;
-        if (countdown <= 0) {
-            continue;
-        }
-        const size_t used = strlen(text);
-        if (used >= sizeof(text) - 1) {
-            break;
-        }
-        const int seconds = (countdown + 59) / 60;
-        snprintf(text + used, sizeof(text) - used, " P%d:%ds", (int) pid + 1, seconds);
-    }
-    if (text[0] == '\0') {
-        return;
-    }
-
-    ImFont* font = ImGui::GetFont();
-    const float fs = ImGui::GetFontSize();
-    const ImVec2 textSize = ImGui::CalcTextSize(text);
-    const ImVec2 vp = ImGui::GetMainViewport()->WorkPos;
-    const ImVec2 vs = ImGui::GetMainViewport()->WorkSize;
-    const ImVec2 pos(vp.x + (vs.x - textSize.x) * 0.5f - 6.0f, vp.y + 6.0f);
-    const ImVec2 max(pos.x + textSize.x + 6.0f, pos.y + textSize.y + 6.0f);
-    ImDrawList* fg = ImGui::GetForegroundDrawList();
-    fg->AddRectFilled(pos, max, ImGui::GetColorU32(ImVec4(0.04f, 0.04f, 0.06f, 0.72f)), 4.0f);
-    fg->AddText(font, fs, ImVec2(pos.x + 6.0f, pos.y + 6.0f),
-                ImGui::GetColorU32(ImVec4(1.0f, 0.85f, 0.35f, 1.0f)), text);
 }
 
 // Show the physical inputs assigned to a logical button in the player's config.
@@ -1467,7 +1437,6 @@ void DrawFeedBanners() {
 
 void NetOverlayWindow::Draw() {
     NetSession& net = NetSession::Instance();
-    DrawThunderWarnings();
 
     // The finale is a GAME event, not an HUD preference: it must show even when
     // the player has toggled the netplay overlay (gMultiplayer.Overlay) off. A
@@ -1555,6 +1524,9 @@ void NetOverlayWindow::Draw() {
         humans += rows[i].human ? 1 : 0;
     }
 
+    const float lapColW = TextW(font, fs, "L2/3");
+    const float timeColW = TextW(font, fs, "0:00.00");
+
     // Column widths from the widest strings actually in use.
     float charColW = 0.0f;
     for (uint8_t c = 0; c < kNumCharacters; c++) {
@@ -1602,8 +1574,9 @@ void NetOverlayWindow::Draw() {
     uint8_t champOrder[kNumCharacters];
     const uint8_t champN = showPoints ? net.GpStandings(champOrder) : 0;
     const float champW = ChampionshipWidth(net, champOrder, champN, font, fs);
+    const float liveRowW = badge + colGap + charColW + colGap + nameColW + colGap + lapColW + colGap + timeColW;
     const float panelW = std::max(
-        std::max(badge + colGap + charColW + colGap + nameColW, std::max(finishW, champW)) + 2.0f * pad,
+        std::max(liveRowW, std::max(finishW, champW)) + 2.0f * pad,
         headerW + 2.0f * pad + ImGui::GetStyle().WindowPadding.x * 2.0f);
     const float defaultChampH = showPoints
         ? blockH * 2.0f + rowGap + (float) kNumCharacters * (lineH + ImGui::GetStyle().ItemSpacing.y)
@@ -1668,6 +1641,19 @@ void NetOverlayWindow::Draw() {
             const float textY = rowMin.y + (rowH - lineH) * 0.5f;
             dl->AddText(font, fs, ImVec2(charX, textY), charCol, kCharacterNames[row.character]);
             dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
+
+            const s32 completedLaps = gLapCountByPlayerId[row.pid] < 0 ? 0 : gLapCountByPlayerId[row.pid];
+            char lapText[12];
+            snprintf(lapText, sizeof(lapText), "L%d/%d", completedLaps, D_8018D320);
+            const float lapX = nameX + nameColW + colGap;
+            dl->AddText(font, fs, ImVec2(lapX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)), lapText);
+
+            // gTimePlayerLastTouchedFinishLine is the engine's per-kart race clock
+            // timestamp; playerHUD only covers four karts and is not safe here.
+            char timeText[16];
+            GpFormatTime((uint32_t) (gTimePlayerLastTouchedFinishLine[row.pid] * 100.0f + 0.5f), timeText, sizeof(timeText));
+            const float timeX = lapX + lapColW + colGap;
+            dl->AddText(font, fs, ImVec2(timeX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)), timeText);
 
             // Advance the cursor a full row; all content was absolute-drawn.
             ImGui::Dummy(ImVec2(rowWidth, rowH));

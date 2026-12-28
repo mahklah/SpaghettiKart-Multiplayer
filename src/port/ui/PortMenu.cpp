@@ -226,6 +226,11 @@ void PortMenu::AddSettings() {
     path.sidebarName = "Graphics";
     AddSidebarEntry("Settings", "Graphics", 3);
     AddWidget(path, "Renderer API (Needs reload)", WIDGET_VIDEO_BACKEND);
+#if defined(__linux__)
+    AddWidget(path, "Default Linux Font (Needs reload)", WIDGET_CVAR_CHECKBOX)
+        .CVar("gLinuxDefaultFont")
+        .Options(CheckboxOptions().Tooltip("Uses ImGui's built-in default font instead of custom font resources."));
+#endif
 
     AddWidget(path, "Internal Resolution: %.0f%%", WIDGET_CVAR_SLIDER_FLOAT)
         .CVar(CVAR_INTERNAL_RESOLUTION)

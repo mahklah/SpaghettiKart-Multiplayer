@@ -267,12 +267,17 @@ GameEngine::GameEngine() {
     loader->RegisterResourceFactory(std::make_shared<MK64::ResourceFactoryBinaryMinimapV0>(), RESOURCE_FORMAT_BINARY,
                                     "Minimap", static_cast<uint32_t>(MK64::ResourceType::Minimap), 0);
 
-    fontMono = CreateFontWithSize(16.0f, "fonts/Inconsolata-Regular.ttf");
-    fontMonoLarger = CreateFontWithSize(20.0f, "fonts/Inconsolata-Regular.ttf");
-    fontMonoLargest = CreateFontWithSize(24.0f, "fonts/Inconsolata-Regular.ttf");
-    fontStandard = CreateFontWithSize(16.0f, "fonts/Montserrat-Regular.ttf");
-    fontStandardLarger = CreateFontWithSize(20.0f, "fonts/Montserrat-Regular.ttf");
-    fontStandardLargest = CreateFontWithSize(24.0f, "fonts/Montserrat-Regular.ttf");
+#if defined(__linux__)
+    const bool useDefaultFont = CVarGetInteger("gLinuxDefaultFont", 0) != 0;
+#else
+    constexpr bool useDefaultFont = false;
+#endif
+    fontMono = CreateFontWithSize(16.0f, useDefaultFont ? "" : "fonts/Inconsolata-Regular.ttf");
+    fontMonoLarger = CreateFontWithSize(20.0f, useDefaultFont ? "" : "fonts/Inconsolata-Regular.ttf");
+    fontMonoLargest = CreateFontWithSize(24.0f, useDefaultFont ? "" : "fonts/Inconsolata-Regular.ttf");
+    fontStandard = CreateFontWithSize(16.0f, useDefaultFont ? "" : "fonts/Montserrat-Regular.ttf");
+    fontStandardLarger = CreateFontWithSize(20.0f, useDefaultFont ? "" : "fonts/Montserrat-Regular.ttf");
+    fontStandardLargest = CreateFontWithSize(24.0f, useDefaultFont ? "" : "fonts/Montserrat-Regular.ttf");
     ImGui::GetIO().FontDefault = fontMono;
 }
 

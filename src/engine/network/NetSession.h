@@ -107,7 +107,7 @@ public:
     // final order and broadcasts the elimination order and result stats.
     bool BattleResultHold() const { return mState == SessionState::BattleResultHold; }
     void HostFinishBattle(const BattleOverPayload& result);
-    uint8_t BattleParticipantMask() const;
+    uint16_t BattleParticipantMask() const;
     // Battle match clock: independent of the race finish-line closing timer.
     bool BattleTimerActive() const { return mBattleTimerActive; }
     uint32_t BattleTimerRemainingMs() const;
@@ -326,6 +326,19 @@ public:
     uint32_t RaceTrackHash() const { return mTrackHash; } // authoritative after Start
     uint32_t RaceSeed() const { return mRaceSeed; }
 
+    // Host-owned item rules, replicated through Lobby and Start payloads.
+    void SetItemRules(const ItemRule* rules, uint8_t count);
+    uint8_t ItemRuleCount() const { return mItemRuleCount; }
+    const ItemRule* ItemRules() const { return mItemRules; }
+
+    // Award notifications are bookkeeping only; they never enter mItemEvents.
+    int32_t CurrentItemTimeMs() const;
+    // kNoSlot queries the item-global timestamp; a valid slot queries that kart.
+    int32_t ItemAwardTimeMs(uint8_t itemId, uint8_t slot = kNoSlot) const;
+    void RecordItemAward(uint8_t itemId, uint8_t slot);
+    void ResetItemAwards();
+    void BroadcastItemAward(uint8_t itemId, uint8_t slot, uint8_t rank);
+
     // ---- game thread ----
     void Tick(); // drain transport, run state machine; call every frame
 
@@ -390,18 +403,18 @@ public:
     // which free rows hold filler karts, which spare characters they wear -
     // must derive from this, never from the live roster: a mid-race joiner
     // shifts the live roster but not the grid everyone is already racing on.
-    uint8_t StartMask() const { return mStartMask; }
+    uint16_t StartMask() const { return mStartMask; }
 
     // Continuity while a mid-race joiner's scene is still loading: the host
     // keeps broadcasting its AI filler kart for that row until the joiner's
     // own first State packet lands.
-    uint8_t MidRaceMask() const { return mMidRaceMask; }
+    uint16_t MidRaceMask() const { return mMidRaceMask; }
     // Client that received a Start whose startMask does not include its own
     // slot: a mid-race join. The puppet layer holds the race scene back until
     // the Handoff lands, so the character table and spawn use the briefing.
     bool AwaitingHandoff() const { return mAwaitHandoff; }
     bool MidRaceAdmitted(uint8_t slot) const {
-        return slot < kMaxPlayers && (mMidRaceMask & (uint8_t) (1u << slot)) != 0;
+        return slot < kMaxPlayers && (mMidRaceMask & (uint16_t) (1u << slot)) != 0;
     }
     uint64_t LastStateMs(uint8_t slot) const {
         return slot < kMaxPlayers ? mRemote[slot].lastUpdateMs : 0;
@@ -431,6 +444,7 @@ public:
 
 private:
     NetSession() {
+        ResetItemAwards();
         ResetStampedRanks(); // 0 would render as "1st" before the first stamp
         for (int8_t& character : mBattleResultCharacters) {
             character = -1;
@@ -443,7 +457,7 @@ private:
     void HandleLobby(const LobbyPayload& p);
     void HandleStart(const StartPayload& p);
     void HandleState(const StatePayload& p);
-    void HandleEventPacket(const EventPayload& p);
+    void HandleEventPacket(const EventPayload& p, int peer = -1);
     void HandleSelect(int peer, const SelectPayload& p);
     // Host: a client renamed its slot (lobby name edit). Writes the new name into
     // the sender's slot and rebroadcasts the roster.
@@ -507,6 +521,12 @@ private:
     int mHostPeer = 0; // client: the single peer id is 0
     uint32_t mRaceSeed = 0;
     uint32_t mTrackHash = 0;
+    uint8_t mItemRuleCount = 0;
+    ItemRule mItemRules[kMaxItemRules] = {};
+    // Race-relative steady milliseconds; -1 means no award has been recorded.
+    std::array<int32_t, 256> mItemAwardMs = {};
+    std::array<std::array<int32_t, 256>, kMaxPlayers> mItemSlotAwardMs = {};
+    mutable uint64_t mItemEpochMs = 0;
     uint32_t mStartSeq = 0; // bumped on every armed race (Start sent or received)
     uint8_t mCpuCount = kMaxPlayers - 1;
     // Frozen for the current race. Participant and result mapping must not use
@@ -517,8 +537,8 @@ private:
     bool mSoloTest = false;
     bool mHasPendingPause = false;
     uint8_t mPendingPaused = 0;
-    uint8_t mStartMask = 0;  // occupied slots at race start (v9 grid freeze)
-    uint8_t mMidRaceMask = 0; // slots admitted while Racing (v9 continuity)
+    uint16_t mStartMask = 0;  // occupied slots at race start (v9 grid freeze)
+    uint16_t mMidRaceMask = 0; // slots admitted while Racing (v9 continuity)
     HandoffPayload mHandoff{};
     bool mHasHandoff = false;
     bool mAwaitHandoff = false; // client: Start seen, Handoff not yet

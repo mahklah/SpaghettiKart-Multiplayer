@@ -9,7 +9,9 @@
 #include "engine/editor/Editor.h"
 #include "engine/editor/SceneManager.h"
 #include "engine/RandomItemTable.h"
+#include "engine/network/NetPuppet.h"
 #include "engine/network/NetSession.h" // GpActive()
+#include "racing/math_util.h"
 #include "racing/race_logic.h" // NetplaySessionActive
 
 extern "C" {
@@ -212,6 +214,47 @@ extern "C" int16_t RaceManager_GetRandomHumanItem(uint32_t rank) {
     }
 
     return table->Roll(rank);
+}
+
+extern "C" int16_t RaceManager_GetRandomHumanItemForPlayer(uint32_t rank, uint32_t playerId) {
+    auto& raceManager = GetWorld()->GetRaceManager();
+    auto* table = raceManager.GetHumanItemTable();
+    if (table == nullptr) {
+        return ITEM_NONE;
+    }
+
+    const int16_t rolled = table->Roll(rank);
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline || rolled == ITEM_NONE || playerId >= SK::Net::kMaxPlayers) {
+        return rolled;
+    }
+
+    const uint8_t slot = playerId == 0 ? net.LocalSlot()
+                                       : (uint8_t) (playerId <= net.LocalSlot() ? playerId - 1 : playerId);
+    const uint8_t wireRank = rank < SK::Net::kMaxPlayers ? (uint8_t) rank : SK::Net::kNoRank;
+    const SK::Net::ItemRule* rule = nullptr;
+    for (uint8_t i = net.ItemRuleCount(); i > 0; i--) {
+        if (net.ItemRules()[i - 1].itemId == (uint8_t) rolled) {
+            rule = &net.ItemRules()[i - 1];
+            break;
+        }
+    }
+    if (rule != nullptr) {
+        if (!SK::Net::ItemRuleApplies(*rule, wireRank, random_int(100))) {
+            return ITEM_NONE;
+        }
+        if (rule->mode == (uint8_t) SK::Net::ItemRuleMode::Ban) {
+            return ITEM_NONE;
+        }
+        if (!SK::Net::ItemCooldownOpen(net.ItemAwardTimeMs((uint8_t) rolled), net.CurrentItemTimeMs(),
+                                       rule->globalSeconds) ||
+            !SK::Net::ItemCooldownOpen(net.ItemAwardTimeMs((uint8_t) rolled, slot), net.CurrentItemTimeMs(),
+                                       rule->kartSeconds[0])) {
+            return ITEM_NONE;
+        }
+    }
+    net.BroadcastItemAward((uint8_t) rolled, slot, wireRank);
+    return rolled;
 }
 
 extern "C" int16_t RaceManager_GetRandomCPUItem(uint32_t rank) {

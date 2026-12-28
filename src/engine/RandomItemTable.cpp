@@ -86,6 +86,27 @@ uint8_t RandomItemTable::Roll(uint32_t rank) const {
     [[unlikely]] return ITEM_NONE;
 }
 
+uint32_t RandomItemTable::DropPercent(uint8_t itemId, uint32_t rank) const {
+    if (rank >= mTable.size()) {
+        return 0;
+    }
+    uint32_t totalWeight = 0;
+    uint32_t itemWeight = 0;
+    for (const ItemEntry& entry : mTable.at(rank)) {
+        if (IsBlacklisted(entry.Id)) {
+            continue;
+        }
+        totalWeight += entry.Weight;
+        if (entry.Id == itemId) {
+            itemWeight += entry.Weight;
+        }
+    }
+    if (totalWeight == 0 || itemWeight == 0) {
+        return 0;
+    }
+    return std::min<uint32_t>(100, (itemWeight * 100 + totalWeight / 2) / totalWeight);
+}
+
 void RandomItemTable::Blacklist(const std::string& resourceName) {
     const ItemInfo* info = gItemRegistry.GetInfo(resourceName);
     if (!info) {
