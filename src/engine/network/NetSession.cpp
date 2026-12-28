@@ -20,6 +20,10 @@ namespace SK::Net {
 
 namespace {
 
+std::string ItemRuleConfigKey(uint8_t index) {
+    return "gMultiplayer.ItemRule" + std::to_string(index);
+}
+
 uint64_t NowMs() {
     return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -78,6 +82,34 @@ NetSession& NetSession::Instance() {
 }
 
 // ------------------------------------------------------------- UI actions
+
+void NetSession::SaveItemRulesToConfig() {
+    for (uint8_t i = 0; i < kMaxItemRules; i++) {
+        const std::string key = ItemRuleConfigKey(i);
+        if (i < mItemRuleCount) {
+            CVarSetString(key.c_str(), SerializeItemRule(mItemRules[i]).c_str());
+        } else {
+            CVarClear(key.c_str());
+        }
+    }
+    CVarSave();
+}
+
+void NetSession::LoadItemRulesFromConfig() {
+    ItemRule rules[kMaxItemRules] = {};
+    uint8_t count = 0;
+    for (uint8_t i = 0; i < kMaxItemRules; i++) {
+        const std::string key = ItemRuleConfigKey(i);
+        const char* text = CVarGetString(key.c_str(), "");
+        ItemRule rule{};
+        if (text[0] != '\0' && ParseItemRule(text, rule)) {
+            rules[count++] = rule;
+        } else if (text[0] != '\0') {
+            SPDLOG_WARN("[NetSession] Ignoring invalid saved item rule at {}", key);
+        }
+    }
+    SetItemRules(rules, count);
+}
 
 bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
     // "Host game" while already hosting/joined means "start over": leave the old
@@ -138,6 +170,7 @@ bool NetSession::HostGame(const std::string& playerName, uint16_t port) {
     SetGpResultSeconds((uint16_t) (savedResultSeconds >= 1 && savedResultSeconds <= 60
                                        ? savedResultSeconds
                                        : kGpDefaultResultSeconds));
+    LoadItemRulesFromConfig();
     SetStatus("Hosting");
     return true;
 }
@@ -1510,6 +1543,7 @@ void NetSession::SetItemRules(const ItemRule* rules, uint8_t count) {
         mItemRules[i] = rules[i];
         SanitizeItemRule(mItemRules[i]);
     }
+    SaveItemRulesToConfig();
     SendLobbySnapshot();
 }
 

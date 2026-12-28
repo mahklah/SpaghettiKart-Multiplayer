@@ -328,6 +328,8 @@ public:
 
     // Host-owned item rules, replicated through Lobby and Start payloads.
     void SetItemRules(const ItemRule* rules, uint8_t count);
+    void SaveItemRulesToConfig();
+    void LoadItemRulesFromConfig();
     uint8_t ItemRuleCount() const { return mItemRuleCount; }
     const ItemRule* ItemRules() const { return mItemRules; }
 

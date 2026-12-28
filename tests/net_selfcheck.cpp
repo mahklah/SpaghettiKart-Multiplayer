@@ -1423,6 +1423,21 @@ static void TestItemRules() {
     for (uint8_t rank = 0; rank < kMaxPlayers; rank++) {
         lobby.itemRules[0].rankWeight[rank] = rank < 5 ? 0 : (uint8_t) ((rank - 4) * 25);
     }
+    SanitizeItemRule(lobby.itemRules[0]);
+    const std::string encodedRule = SerializeItemRule(lobby.itemRules[0]);
+    ItemRule restoredRule{};
+    assert(ParseItemRule(encodedRule.c_str(), restoredRule));
+    assert(restoredRule.itemId == lobby.itemRules[0].itemId);
+    assert(restoredRule.mode == lobby.itemRules[0].mode);
+    assert(restoredRule.globalSeconds == lobby.itemRules[0].globalSeconds);
+    assert(restoredRule.rankMin == lobby.itemRules[0].rankMin);
+    assert(restoredRule.rankMax == lobby.itemRules[0].rankMax);
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        assert(restoredRule.kartSeconds[slot] == lobby.itemRules[0].kartSeconds[slot]);
+        assert(restoredRule.rankWeight[slot] == lobby.itemRules[0].rankWeight[slot]);
+    }
+    ItemRule invalidRule{};
+    assert(!ParseItemRule("not a rule", invalidRule));
     auto bytes = Pack(PacketType::Lobby, lobby);
     LobbyPayload received{};
     assert(UnpackPayload(bytes.data() + kHeaderSize, bytes.size() - kHeaderSize, received));

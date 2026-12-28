@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // ultra64.h (pulled in by every game header) #defines u8/u16/u32, which would
@@ -1259,6 +1260,52 @@ inline void Read(ByteReader& r, ItemRule& p) {
         p.rankWeight[rank] = r.u8();
     }
 }
+inline void SanitizeItemRule(ItemRule& rule);
+
+inline std::string SerializeItemRule(const ItemRule& rule) {
+    char text[256];
+    snprintf(text, sizeof(text), "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u", (unsigned) rule.itemId,
+             (unsigned) rule.mode, (unsigned) rule.globalSeconds, (unsigned) rule.kartSeconds[0],
+             (unsigned) rule.rankMin, (unsigned) rule.rankMax,
+             (unsigned) rule.rankWeight[0], (unsigned) rule.rankWeight[1], (unsigned) rule.rankWeight[2],
+             (unsigned) rule.rankWeight[3], (unsigned) rule.rankWeight[4], (unsigned) rule.rankWeight[5],
+             (unsigned) rule.rankWeight[6], (unsigned) rule.rankWeight[7]);
+    return text;
+}
+
+inline bool ParseItemRule(const char* text, ItemRule& rule) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    unsigned int v[14] = {};
+    int consumed = 0;
+    if (sscanf(text, "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u%n", &v[0], &v[1], &v[2], &v[3], &v[4],
+               &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &consumed) != 14 ||
+        text[consumed] != '\0' || v[0] >= 16 || (v[1] != (uint8_t) ItemRuleMode::Limit &&
+                                                  v[1] != (uint8_t) ItemRuleMode::Ban) ||
+        v[2] > 3600 || v[3] > 3600 || v[4] >= kMaxPlayers || v[5] >= kMaxPlayers) {
+        return false;
+    }
+    for (uint8_t i = 6; i < 14; i++) {
+        if (v[i] > 100) {
+            return false;
+        }
+    }
+    rule.itemId = (uint8_t) v[0];
+    rule.mode = (uint8_t) v[1];
+    rule.globalSeconds = (uint16_t) v[2];
+    for (uint8_t slot = 0; slot < kMaxPlayers; slot++) {
+        rule.kartSeconds[slot] = (uint16_t) v[3];
+    }
+    rule.rankMin = (uint8_t) v[4];
+    rule.rankMax = (uint8_t) v[5];
+    for (uint8_t rank = 0; rank < kMaxPlayers; rank++) {
+        rule.rankWeight[rank] = (uint8_t) v[6 + rank];
+    }
+    SanitizeItemRule(rule);
+    return true;
+}
+
 inline void SanitizeItemRule(ItemRule& rule) {
     if (rule.mode != (uint8_t) ItemRuleMode::Limit && rule.mode != (uint8_t) ItemRuleMode::Ban) {
         rule.mode = (uint8_t) ItemRuleMode::Limit;
