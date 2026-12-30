@@ -18,6 +18,9 @@
 #include "sounds.h"
 #include "port/Game.h"
 
+int NetBattleDebugEnabled(void);
+void NetBattleLog(const char* line);
+
 void copy_collision(struct Collision* src, struct Collision* dest) {
     dest->unk30 = src->unk30;
     dest->unk32 = src->unk32;
@@ -941,12 +944,25 @@ void use_thunder_item(Player* player) {
 
 // Handles item use
 void player_use_item(Player* player) {
+    const s32 playerId = player - gPlayerOne;
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item use pid=%d item=%d type=%x button=%x",
+                 playerId, (int) player->currentItemCopy, (unsigned) player->type,
+                 (unsigned) gControllers[playerId].buttonPressed);
+        NetBattleLog(line);
+    }
     // Bug 19: keep item use blocked even if another caller bypasses the normal
     // prevent_item_use gate. This is the shared consumption boundary.
     if (prevent_item_use(player)) {
+        if (NetBattleDebugEnabled()) {
+            char line[160];
+            snprintf(line, sizeof(line), "item use blocked pid=%d item=%d type=%x", playerId,
+                     (int) player->currentItemCopy, (unsigned) player->type);
+            NetBattleLog(line);
+        }
         return;
     }
-    s32 playerId = player - gPlayerOne;
 
     switch (player->currentItemCopy) {
         case ITEM_GREEN_SHELL:
@@ -1026,6 +1042,13 @@ void check_player_use_item(void) {
             if (((player->type & PLAYER_HUMAN) != 0) && (player->currentItemCopy != ITEM_NONE) &&
                 ((player->type & PLAYER_START_SEQUENCE) == 0)) {
                 if ((controller->buttonPressed & Z_TRIG) != 0) {
+                    if (NetBattleDebugEnabled()) {
+                        char line[192];
+                        snprintf(line, sizeof(line), "item use input pid=%d item=%d button=%x type=%x",
+                                 (int) (player - gPlayerOne), (int) player->currentItemCopy,
+                                 (unsigned) controller->buttonPressed, (unsigned) player->type);
+                        NetBattleLog(line);
+                    }
                     controller->buttonPressed &= ~Z_TRIG;
                     player_use_item(player);
                 }

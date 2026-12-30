@@ -1055,28 +1055,18 @@ void DrawBattleLiveBox(NetSession& net, float win) {
         nameColW = std::max(nameColW, TextW(font, fs, displayName));
     }
     const float hitsColW = std::max(TextW(font, fs, "Hits"), TextW(font, fs, "999"));
+    const float pointsColW = TextW(font, fs, "999 pts");
     char header[48];
     snprintf(header, sizeof(header), "BATTLE");
     const float headerW = TextW(font, fs, header);
 
-    const bool showChampionship = net.GpActive() && CVarGetInteger("gMultiplayer.GpRevealPoints", 1) != 0;
-    uint8_t champOrder[kNumCharacters];
-    const uint8_t champN = showChampionship ? net.GpStandings(champOrder) : 0;
-    const float championshipW = ChampionshipWidth(net, champOrder, champN, font, fs);
-    const float championshipH = champN ? (lineH + ImGui::GetStyle().ItemSpacing.y) * (champN + 1) : 0.0f;
-    const float contentW = badgeColW + colGap + charColW + colGap + nameColW + colGap + hitsColW;
-    // The Hits column starts after the name column; include its own width and
-    // right padding so it is not clipped by the default battle window.
-    const float scrollbarAllowance = showChampionship ? ImGui::GetStyle().ScrollbarSize : 0.0f;
-    const float panelW = std::max(contentW, championshipW) + 2.0f * pad + scrollbarAllowance;
-    const float headerPanelW = headerW + ImGui::GetStyle().WindowPadding.x * 2.0f + 2.0f * pad + scrollbarAllowance;
+    const bool showPoints = net.GpActive();
+    const float contentW = badgeColW + colGap + charColW + colGap + nameColW + colGap + hitsColW + colGap + pointsColW;
+    const float panelW = contentW + 2.0f * pad;
+    const float headerPanelW = headerW + ImGui::GetStyle().WindowPadding.x * 2.0f + 2.0f * pad;
     const float defaultPanelW = std::max(panelW, headerPanelW);
-    const float defaultChampionshipH = showChampionship
-        ? (lineH + ImGui::GetStyle().ItemSpacing.y) * (kNumCharacters + 1)
-        : 0.0f;
     const float defaultPanelH = (lineH + ImGui::GetStyle().ItemSpacing.y) * 2.0f + ImGui::GetStyle().ItemSpacing.y +
-                                6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) +
-                                defaultChampionshipH + 2.0f * pad;
+                                6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) + 2.0f * pad;
     const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
     const float minPanelW = std::min(120.0f * scale, viewportSize.x);
     const float minPanelH = 1.0f;
@@ -1103,6 +1093,10 @@ void DrawBattleLiveBox(NetSession& net, float win) {
                     ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Balloons");
         dl->AddText(font, fs, ImVec2(left + badgeColW + colGap + charColW + colGap + nameColW + colGap, capY),
                     ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Hits");
+        dl->AddText(font, fs, ImVec2(left + badgeColW + colGap + charColW + colGap + nameColW + colGap + hitsColW +
+                                         colGap,
+                                     capY),
+                    ImGui::GetColorU32(ImVec4(0.78f, 0.80f, 0.86f, 1.0f)), "Points");
         ImGui::Dummy(ImVec2(0.0f, lineH));
         for (int i = 0; i < rowCount; i++) {
             const BattleRow& row = rows[i];
@@ -1166,12 +1160,14 @@ void DrawBattleLiveBox(NetSession& net, float win) {
                         ImGui::GetColorU32(row.hits > 0 ? ImVec4(1.0f, 0.85f, 0.35f, 1.0f)
                                                         : ImVec4(0.55f, 0.56f, 0.60f, 1.0f)),
                         hitsText);
+            const float pointsX = hitsX + hitsColW + colGap;
+            char pointsText[24];
+            snprintf(pointsText, sizeof(pointsText), "%u pts", (unsigned) net.GpPointsByChar(row.character));
+            dl->AddText(font, fs, ImVec2(pointsX, textY),
+                        ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)), pointsText);
 
             // Advance the cursor a full row; all content was absolute-drawn.
             ImGui::Dummy(ImVec2(ImGui::GetWindowSize().x - 2.0f * pad, rowH));
-        }
-        if (showChampionship) {
-            DrawChampionshipRows(net, champOrder, champN, font, fs);
         }
     }
     ImGui::End();
@@ -1525,7 +1521,8 @@ void NetOverlayWindow::Draw() {
     }
 
     const float lapColW = TextW(font, fs, "L2/3");
-    const float timeColW = TextW(font, fs, "0:00.00");
+    const float timeColW = TextW(font, fs, "0:00.00  +0.00s");
+    const float pointsColW = TextW(font, fs, "00/00 pts");
 
     // Column widths from the widest strings actually in use.
     float charColW = 0.0f;
@@ -1561,28 +1558,21 @@ void NetOverlayWindow::Draw() {
     // the old gate leaked the last GP's points and finish board into the very
     // next net Versus race on the same session (owner report: "not resetting
     // after finishing a GP then starting a new versus").
-    // gMultiplayer.GpRevealPoints also lets a host hide all live scoring and
-    // hold the numbers for the finale; the finale board itself is never gated.
+    // Championship points stay visible during a GP.
     const bool gpLive = net.GpActive();
-    const bool showPoints = gpLive && CVarGetInteger("gMultiplayer.GpRevealPoints", 1) != 0;
+    const bool showPoints = gpLive;
 
     const uint8_t finished = showPoints ? net.GpFinishCount() : 0;
     const float finishW = FinishBoardWidth(net, scale, colGap, font, fs);
     const float finishH =
         finished ? blockH * 2.0f + rowGap + (float) finished * (lineH + ImGui::GetStyle().ItemSpacing.y) : 0.0f;
 
-    uint8_t champOrder[kNumCharacters];
-    const uint8_t champN = showPoints ? net.GpStandings(champOrder) : 0;
-    const float champW = ChampionshipWidth(net, champOrder, champN, font, fs);
-    const float liveRowW = badge + colGap + charColW + colGap + nameColW + colGap + lapColW + colGap + timeColW;
+    const float liveRowW = badge + colGap + charColW + colGap + nameColW + colGap + lapColW +
+                           colGap + timeColW + colGap + pointsColW;
     const float panelW = std::max(
-        std::max(liveRowW, std::max(finishW, champW)) + 2.0f * pad,
+        std::max(liveRowW, finishW) + 2.0f * pad,
         headerW + 2.0f * pad + ImGui::GetStyle().WindowPadding.x * 2.0f);
-    const float defaultChampH = showPoints
-        ? blockH * 2.0f + rowGap + (float) kNumCharacters * (lineH + ImGui::GetStyle().ItemSpacing.y)
-        : 0.0f;
-    const float defaultPanelH = blockH + 6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) +
-                                finishH + defaultChampH + 2.0f * pad;
+    const float defaultPanelH = blockH + 6.0f * scale + (float) kMaxPlayers * (rowH + rowGap) + finishH + 2.0f * pad;
     const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
     const float minPanelW = std::min(120.0f * scale, viewportSize.x);
     const float minPanelH = 1.0f;
@@ -1642,23 +1632,54 @@ void NetOverlayWindow::Draw() {
             dl->AddText(font, fs, ImVec2(charX, textY), charCol, kCharacterNames[row.character]);
             dl->AddText(font, fs, ImVec2(nameX, textY), nameCol, row.human ? row.name : "CPU");
 
-            const s32 completedLaps = gLapCountByPlayerId[row.pid] < 0 ? 0 : gLapCountByPlayerId[row.pid];
+            const s32 completedLaps = NetPuppet::Instance().LiveCompletedLaps(row.pid);
+            const uint32_t lapTotal =
+                completedLaps > 0 ? NetPuppet::Instance().LiveLapCompletionCs(row.pid, completedLaps - 1) : 0;
+            uint32_t leaderTotal = 0;
+            if (completedLaps > 0) {
+                for (int other = 0; other < rowCount; ++other) {
+                    if (NetPuppet::Instance().LiveCompletedLaps(rows[other].pid) < completedLaps) {
+                        continue;
+                    }
+                    const uint32_t completion =
+                        NetPuppet::Instance().LiveLapCompletionCs(rows[other].pid, completedLaps - 1);
+                    if (completion != 0 && (leaderTotal == 0 || completion < leaderTotal)) {
+                        leaderTotal = completion;
+                    }
+                }
+            }
+            char timeText[40];
+            if (lapTotal != 0) {
+                GpFormatTime(lapTotal, timeText, sizeof(timeText));
+            } else {
+                snprintf(timeText, sizeof(timeText), "--:--.--");
+            }
+            const uint32_t gapCs = GpRelativeGapCs(lapTotal, leaderTotal);
+            if (gapCs != 0) {
+                char gapText[24];
+                snprintf(gapText, sizeof(gapText), "  +%u.%02us", gapCs / 100, gapCs % 100);
+                strncat(timeText, gapText, sizeof(timeText) - strlen(timeText) - 1);
+            }
+
             char lapText[12];
             snprintf(lapText, sizeof(lapText), "L%d/%d", completedLaps, D_8018D320);
             const float lapX = nameX + nameColW + colGap;
             dl->AddText(font, fs, ImVec2(lapX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)), lapText);
-
-            // gTimePlayerLastTouchedFinishLine is the engine's per-kart race clock
-            // timestamp; playerHUD only covers four karts and is not safe here.
-            char timeText[16];
-            GpFormatTime((uint32_t) (gTimePlayerLastTouchedFinishLine[row.pid] * 100.0f + 0.5f), timeText, sizeof(timeText));
             const float timeX = lapX + lapColW + colGap;
-            dl->AddText(font, fs, ImVec2(timeX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)), timeText);
+            dl->AddText(font, fs, ImVec2(timeX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)),
+                        timeText);
+
+            char pointsText[32] = "--";
+            if (showPoints) {
+                snprintf(pointsText, sizeof(pointsText), "%u pts", (unsigned) net.GpPointsByChar(row.character));
+            }
+            const float pointsX = timeX + timeColW + colGap;
+            dl->AddText(font, fs, ImVec2(pointsX, textY), ImGui::GetColorU32(ImVec4(0.82f, 0.86f, 0.92f, 1.0f)),
+                        pointsText);
 
             // Advance the cursor a full row; all content was absolute-drawn.
             ImGui::Dummy(ImVec2(rowWidth, rowH));
         }
-        DrawChampionshipRows(net, champOrder, champN, font, fs);
         DrawFinishRows(net, font, fs);
     }
     ImGui::End();

@@ -53,7 +53,8 @@ constexpr uint16_t kDefaultPort = 23516;
 // v38: Host item allow/guard rules and award notifications.
 // v39: Start slot masks use 16 bits so 12 lobby slots can be represented.
 // v40: Item rules use Ban/Limit modes; Limit retains value 1 and Ban uses value 2.
-constexpr uint8_t kProtocolVersion = 40;
+// v41: StatePayload carries the owner's completed-lap total for the live overlay.
+constexpr uint8_t kProtocolVersion = 41;
 // v27 Battle win ceremony (Bugfix round 5): after the host's BattleOver the
 // race scene waits kBattleWinLeadMs, shows the big "X WINS" banner for
 // kBattleWinShowMs, waits kBattleWinTailMs more, then returns to the menu.
@@ -533,6 +534,7 @@ struct LobbySlot {
 enum class ItemRuleMode : uint8_t { Limit = 1, Ban = 2 };
 
 // kartSeconds[0] is the shared per-kart cooldown. All slots are normalized to it.
+// globalSeconds is a legacy wire/config field only; global cooldown was removed and it is ignored.
 struct ItemRule {
     uint8_t itemId;
     uint8_t mode;
@@ -680,6 +682,11 @@ struct StatePayload {
     // v29: vertical-tumble/explosion-crash effect used by the ghost-bomb hit
     // reaction. Peers need it to render the same launch as the owner.
     uint8_t battleEffect;
+    // v41: display-only owner-reported completed-lap count and cumulative
+    // completion timestamps for laps 1..3, in centiseconds. Zero means that lap
+    // was not completed; this never feeds ranking or final race results.
+    uint32_t completedLaps;
+    uint32_t lapTimeCs[3];
 };
 
 // One-shot briefing for a client that joins a race already in progress: the
@@ -897,6 +904,12 @@ inline void GpAwardPoints(const uint8_t placeByChar[kNumCharacters], const uint8
             totalsByChar[c] += points[placeByChar[c]];
         }
     }
+}
+
+// Relative gap for the live overlay. A zero leader total means that no valid
+// comparison exists at this completed lap; equal totals have no positive gap.
+inline uint32_t GpRelativeGapCs(uint32_t lapTotal, uint32_t leaderTotal) {
+    return leaderTotal != 0 && lapTotal > leaderTotal ? lapTotal - leaderTotal : 0;
 }
 
 // Render a race-clock time (centiseconds, the unit the HUD timer uses - see
@@ -1437,6 +1450,10 @@ inline void Write(ByteWriter& w, const StatePayload& p) {
     w.u8(p.balloonStatus);        // v25 battle: packed 3x2-bit status
     w.u8(p.battleAlpha);          // v25 battle: fade alpha
     w.u8(p.battleEffect);         // v29: vertical-tumble hit reaction
+    w.u32(p.completedLaps);       // v41: owner-reported completed laps
+    for (uint8_t lap = 0; lap < 3; lap++) {
+        w.u32(p.lapTimeCs[lap]);  // v41: live completed-lap display timestamps
+    }
 }
 inline void Read(ByteReader& r, StatePayload& p) {
     p.slot = r.u8();
@@ -1465,6 +1482,10 @@ inline void Read(ByteReader& r, StatePayload& p) {
     p.balloonStatus = r.u8();
     p.battleAlpha = r.u8();
     p.battleEffect = r.u8();
+    p.completedLaps = r.u32();
+    for (uint8_t lap = 0; lap < 3; lap++) {
+        p.lapTimeCs[lap] = r.u32();
+    }
 }
 
 inline void Write(ByteWriter& w, const HandoffPayload& p) {

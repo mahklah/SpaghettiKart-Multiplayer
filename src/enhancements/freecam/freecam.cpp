@@ -404,9 +404,6 @@ void freecam_update_controller(void) {
     fController.rightRawStickX = gControllerPads[0].right_stick_x;
     fController.rightRawStickY = gControllerPads[0].right_stick_y;
 
-    if ((gControllerPads[0].button & 4) != 0) {
-        gControllerPads[0].button |= Z_TRIG;
-    }
     fController.buttonPressed = gControllerPads[0].button & (gControllerPads[0].button ^ fController.button);
     fController.buttonDepressed = fController.button & (gControllerPads[0].button ^ fController.button);
     fController.button = gControllerPads[0].button;

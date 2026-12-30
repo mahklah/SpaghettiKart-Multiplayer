@@ -48,6 +48,9 @@
 #include "engine/RaceManager.h"
 #include "engine/sky/Sky.h"
 
+int NetBattleDebugEnabled(void);
+void NetBattleLog(const char* line);
+
 float OTRGetAspectRatio(void);
 
 //! @todo unused?
@@ -2347,6 +2350,13 @@ void func_8007ABFC(s32 playerId, s32 itemId) {
     if (playerHUD[playerId].raceCompleteBool == false) {
         itemWindow = gItemWindowObjectByPlayerId[playerId];
         if (func_80072354(itemWindow, 4) != 0) {
+            if (NetBattleDebugEnabled()) {
+                char line[192];
+                snprintf(line, sizeof(line), "item pickup pid=%d window=%d item=%d flags=%x state=%d",
+                         playerId, itemWindow, itemId, (unsigned) gObjectList[itemWindow].unk_058,
+                         (int) gObjectList[itemWindow].state);
+                NetBattleLog(line);
+            }
             init_object(itemWindow, 0);
             if (itemId != ITEM_NONE) {
                 playerHUD[playerId].itemOverride = itemId;
@@ -2365,6 +2375,13 @@ void consume_item(s32 playerId) {
     player = &gPlayerOne[playerId];
     objectIndex = gItemWindowObjectByPlayerId[playerId];
     itemWindow = (ItemWindowObjects*) &gObjectList[objectIndex];
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item consume pid=%d window=%d item=%d playerItem=%d flags=%x state=%d",
+                 playerId, objectIndex, (int) itemWindow->currentItem, (int) player->currentItemCopy,
+                 (unsigned) itemWindow->unk_058, (int) itemWindow->itemDisplayState);
+        NetBattleLog(line);
+    }
     if (itemWindow->currentItem == ITEM_SUPER_MUSHROOM) {
         if (func_80072354(objectIndex, 2) != 0) {
             func_800722A4(objectIndex, 2);
@@ -2389,15 +2406,15 @@ s16 func_8007AFB0(s32 objectIndex, s32 playerId) {
     UNUSED s32 pad[3];
     s16 randomItem;
 
-    randomItem = RaceManager_GetRandomHumanItemForPlayer(gGPCurrentRaceRankByPlayerId[playerId], playerId);
-
-    if (randomItem == ITEM_NONE) {
-        play_sound2(SOUND_MENU_FILE_NOT_FOUND);
-    }
-
     if (playerHUD[playerId].itemOverride != 0) {
         randomItem = (s16) playerHUD[playerId].itemOverride;
         playerHUD[playerId].itemOverride = 0;
+        const s32 rank = gGPCurrentRaceRankByPlayerId[playerId];
+        if (!RaceManager_ItemRuleAllowsItem((uint32_t) rank, (uint32_t) playerId, (uint8_t) randomItem)) {
+            randomItem = ITEM_NONE;
+        }
+    } else {
+        randomItem = RaceManager_GetRandomHumanItemForPlayer(gGPCurrentRaceRankByPlayerId[playerId], playerId);
     }
 
     func_800729B4(objectIndex, (s32) randomItem);
@@ -2571,10 +2588,34 @@ void func_8007B34C(s32 playerId) {
             func_80072E54(temp_s0, 1, 4, 1, 0x00000010, 1);
             break;
         case 6:
-            object->textureListIndex = func_8007AFB0(temp_s0, playerId);
+            {
+                const s16 item = func_8007AFB0(temp_s0, playerId);
+                if (item == ITEM_NONE) {
+                    // No eligible item: reset the window without a reward or buzz.
+                    func_80072428(temp_s0);
+                    object->type = ITEM_NONE;
+                    object->unk_0A2 = ITEM_NONE;
+                    object->textureListIndex = 0;
+                    ((ItemWindowObjects*) object)->currentItem = ITEM_NONE;
+                    object->unk_04C = -1;
+                    object->unk_0D6 = 0;
+                    object->activeTLUT = gItemWindowTLUTs[0];
+                    object->activeTexture = gItemWindowTextures[0];
+                    sp38->currentItemCopy = ITEM_NONE;
+                    return;
+                }
+                object->textureListIndex = (u8) item;
+            }
             object->unk_04C = 8;
             object->unk_0D6 = 2;
             object_next_state(temp_s0);
+            if (NetBattleDebugEnabled()) {
+                char line[192];
+                snprintf(line, sizeof(line), "item awarded pid=%d window=%d item=%d type=%d state=%d",
+                         playerId, temp_s0, (int) object->textureListIndex, (int) object->unk_0A2,
+                         (int) object->state);
+                NetBattleLog(line);
+            }
             func_800C9018((u8) playerId, SOUND_ARG_LOAD(0x01, 0x00, 0xFE, 0x1C));
             func_800C8F80((u8) playerId, SOUND_ARG_LOAD(0x01, 0x00, 0xFE, 0x47));
             break;
@@ -2653,6 +2694,13 @@ void func_8007B34C(s32 playerId) {
             break;
     }
     if (func_80072320(temp_s0, 2) != 0) {
+        if (NetBattleDebugEnabled()) {
+            char line[192];
+            snprintf(line, sizeof(line), "item window timer pid=%d window=%d item=%d type=%d flags=%x state=%d anim=%d",
+                     playerId, temp_s0, (int) object->unk_0A2, (int) object->type,
+                     (unsigned) object->unk_058, (int) object->state, (int) object->animationTimer);
+            NetBattleLog(line);
+        }
         if (object->animationTimer == 0) {
             consume_item(playerId);
         } else {

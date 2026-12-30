@@ -25,6 +25,8 @@ call "%VCVARS%" >nul 2>&1 || goto novcvars
 
 cl /nologo /EHsc /std:c++17 /Fo"%TEMP%\\" /Fe"%TEMP%\net_selfcheck.exe" tests\net_selfcheck.cpp src\engine\network\NetFeed.cpp >> "%LOG%" 2>&1 || goto fail
 "%TEMP%\net_selfcheck.exe" >> "%LOG%" 2>&1 || goto fail
+cl /nologo /EHsc /std:c++17 /I. /Iinclude /Isrc /Fe"%TEMP%\item_table_selfcheck.exe" tests\item_table_selfcheck.cpp >> "%LOG%" 2>&1 || goto fail
+"%TEMP%\item_table_selfcheck.exe" >> "%LOG%" 2>&1 || goto fail
 cl /nologo /EHsc /std:c++17 /Fo"%TEMP%\\" /Fe"%TEMP%\tcp_transport_selfcheck.exe" /D_CRT_SECURE_NO_WARNINGS /I src /I src/engine /I vcpkg_installed/x64-windows-static/include tests\tcp_transport_selfcheck.cpp src\engine\network\TcpTransport.cpp /link vcpkg_installed/x64-windows-static/lib/spdlog.lib vcpkg_installed/x64-windows-static/lib/fmt.lib ws2_32.lib >> "%LOG%" 2>&1 || goto fail
 "%TEMP%\tcp_transport_selfcheck.exe" >> "%LOG%" 2>&1 || goto fail
 

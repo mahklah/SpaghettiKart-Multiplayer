@@ -28,6 +28,12 @@ public:
 
     void Tick(); // call every frame after thread5_iteration()
 
+    // Display-only live lap timestamps, recorded only on the kart's owner.
+    void RecordLapCompletion(int playerId, int lap, float completionSeconds);
+    void RecordLapRegression(int playerId, int lap);
+    uint32_t LiveLapCompletionCs(int playerId, int lap) const;
+    int LiveCompletedLaps(int playerId) const;
+
 private:
     NetPuppet() = default;
 
@@ -65,6 +71,8 @@ private:
     uint32_t mStartSeqSeen = 0; // Start counter value the current race was entered on
     uint32_t mFinishSeen = 0;   // bit per playerId already logged as finished
     uint32_t mLapCompletionCs[kMaxPlayers][3] = {};
+    uint32_t mLiveLapCompletionCs[kMaxPlayers][3] = {}; // owner-reported, overlay only
+    int32_t mLiveCompletedLaps[kMaxPlayers] = {};       // owner-reported, overlay only
     int32_t mLastLapCount[kMaxPlayers] = {};
     // True only once THIS machine's race has actually gone green. The session's
     // Start counter bumps while the previous race's scene is still loaded (the GP

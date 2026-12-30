@@ -335,8 +335,8 @@ public:
 
     // Award notifications are bookkeeping only; they never enter mItemEvents.
     int32_t CurrentItemTimeMs() const;
-    // kNoSlot queries the item-global timestamp; a valid slot queries that kart.
-    int32_t ItemAwardTimeMs(uint8_t itemId, uint8_t slot = kNoSlot) const;
+    // Per-kart cooldown timestamp. There is no race-wide/global cooldown timer.
+    int32_t ItemAwardTimeMs(uint8_t itemId, uint8_t slot) const;
     void RecordItemAward(uint8_t itemId, uint8_t slot);
     void ResetItemAwards();
     void BroadcastItemAward(uint8_t itemId, uint8_t slot, uint8_t rank);
@@ -525,8 +525,7 @@ private:
     uint32_t mTrackHash = 0;
     uint8_t mItemRuleCount = 0;
     ItemRule mItemRules[kMaxItemRules] = {};
-    // Race-relative steady milliseconds; -1 means no award has been recorded.
-    std::array<int32_t, 256> mItemAwardMs = {};
+    // Per-kart race-relative steady milliseconds; -1 means no award was recorded.
     std::array<std::array<int32_t, 256>, kMaxPlayers> mItemSlotAwardMs = {};
     mutable uint64_t mItemEpochMs = 0;
     uint32_t mStartSeq = 0; // bumped on every armed race (Start sent or received)

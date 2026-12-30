@@ -1014,25 +1014,17 @@ int32_t NetSession::CurrentItemTimeMs() const {
 }
 
 int32_t NetSession::ItemAwardTimeMs(uint8_t itemId, uint8_t slot) const {
-    if (slot == kNoSlot) {
-        return mItemAwardMs[itemId];
-    }
     return slot < kMaxPlayers ? mItemSlotAwardMs[slot][itemId] : -1;
 }
 
 void NetSession::RecordItemAward(uint8_t itemId, uint8_t slot) {
-    if (slot != kNoSlot && slot >= kMaxPlayers) {
+    if (slot >= kMaxPlayers) {
         return;
     }
-    const int32_t now = CurrentItemTimeMs();
-    mItemAwardMs[itemId] = now;
-    if (slot != kNoSlot) {
-        mItemSlotAwardMs[slot][itemId] = now;
-    }
+    mItemSlotAwardMs[slot][itemId] = CurrentItemTimeMs();
 }
 
 void NetSession::ResetItemAwards() {
-    mItemAwardMs.fill(-1);
     for (auto& slotAwards : mItemSlotAwardMs) {
         slotAwards.fill(-1);
     }

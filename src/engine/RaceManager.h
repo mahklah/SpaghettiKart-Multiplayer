@@ -4,6 +4,7 @@
 #include "defines.h"
 
 #ifdef __cplusplus
+#include <unordered_map>
 #include "engine/RandomItemTable.h"
 extern "C" {
 #endif
@@ -53,8 +54,17 @@ protected:
 
 #endif // __cplusplus
 
+#ifdef __cplusplus
+std::vector<uint8_t> RaceManager_EligibleItems(uint32_t rank, uint32_t playerId);
+extern "C" {
+#endif
+uint8_t RaceManager_GetEligibleItems(uint32_t rank, uint32_t playerId, uint8_t* outItems, uint8_t maxCount);
+#ifdef __cplusplus
+}
+#endif
 EXTERN_C int16_t RaceManager_GetRandomHumanItem(uint32_t rank);
 EXTERN_C int16_t RaceManager_GetRandomHumanItemForPlayer(uint32_t rank, uint32_t playerId);
-EXTERN_C int16_t RaceManager_GetRandomCPUItem(uint32_t rank);
+EXTERN_C int16_t RaceManager_GetRandomCPUItem(uint32_t rank, int32_t playerId);
+EXTERN_C int RaceManager_ItemRuleAllowsItem(uint32_t rank, uint32_t playerId, uint8_t itemId);
 
 #endif // RACE_MANAGER_H

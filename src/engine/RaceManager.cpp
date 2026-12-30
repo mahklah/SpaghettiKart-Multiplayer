@@ -202,6 +202,124 @@ void RaceManager::SetItemTables() {
     }
     printf("[RaceManager] Selected human item probability table %s\n", humanTableName.value_or("none").c_str());
     printf("[RaceManager] Selected cpu item probability table %s\n", cpuTableName.value_or("none").c_str());
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item tables mode=%d players=%d human=%s cpu=%s humanNull=%d cpuNull=%d",
+                 (int) gModeSelection, (int) gPlayerCountSelection1, humanTableName.value_or("none").c_str(),
+                 cpuTableName.value_or("none").c_str(), mHumanItemTable == nullptr ? 1 : 0,
+                 mCPUItemTable == nullptr ? 1 : 0);
+        NetBattleLog(line);
+    }
+}
+
+namespace {
+std::vector<std::pair<uint8_t, uint32_t>> ItemWeightOverrides(uint32_t rank, int32_t playerId) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline || playerId < 0 || playerId >= (int32_t) SK::Net::kMaxPlayers ||
+        rank >= SK::Net::kMaxPlayers) {
+        return {};
+    }
+
+    const uint8_t slot = playerId == 0 ? net.LocalSlot()
+                                       : (uint8_t) (playerId <= net.LocalSlot() ? playerId - 1 : playerId);
+    std::vector<std::pair<uint8_t, uint32_t>> weightOverrides;
+    for (uint8_t i = 0; i < net.ItemRuleCount(); ++i) {
+        const SK::Net::ItemRule& rule = net.ItemRules()[i];
+        const bool cooldownOpen = SK::Net::ItemCooldownOpen(
+            net.ItemAwardTimeMs(rule.itemId, slot), net.CurrentItemTimeMs(), rule.kartSeconds[slot]);
+        const uint32_t weight = rule.mode != (uint8_t) SK::Net::ItemRuleMode::Ban && cooldownOpen
+                                    ? rule.rankWeight[rank]
+                                    : 0;
+        weightOverrides.emplace_back(rule.itemId, weight);
+    }
+    return weightOverrides;
+}
+
+int16_t RollItemForPlayer(RandomItemTable* table, uint32_t rank, int32_t playerId) {
+    auto& net = SK::Net::NetSession::Instance();
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item roll pid=%d rank=%u rules=%u table=%p", playerId, (unsigned) rank,
+                 (unsigned) net.ItemRuleCount(), (void*) table);
+        NetBattleLog(line);
+    }
+    if (net.GetRole() == SK::Net::Role::Offline || playerId < 0 || playerId >= (int32_t) SK::Net::kMaxPlayers) {
+        return table->Roll(rank);
+    }
+
+    const uint8_t slot = playerId == 0 ? net.LocalSlot()
+                                       : (uint8_t) (playerId <= net.LocalSlot() ? playerId - 1 : playerId);
+    const uint8_t wireRank = rank < SK::Net::kMaxPlayers ? (uint8_t) rank : SK::Net::kNoRank;
+
+    // Filter eligibility before selection. Banned, zero-percent, and cooling-down
+    // items never enter the roll. The caller must also validate any forced grant.
+    const auto weightOverrides = ItemWeightOverrides(rank, playerId);
+    const int16_t rolled = table->RollWithOverrides(rank, weightOverrides);
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item roll result pid=%d rank=%u rolled=%d slot=%d", playerId,
+                 (unsigned) rank, (int) rolled, (int) slot);
+        NetBattleLog(line);
+    }
+    if (rolled == ITEM_NONE) {
+        return ITEM_NONE;
+    }
+
+    net.BroadcastItemAward((uint8_t) rolled, slot, wireRank);
+    return rolled;
+}
+} // namespace
+
+int RaceManager_ItemRuleAllowsItem(uint32_t rank, uint32_t playerId, uint8_t itemId) {
+    if (itemId == ITEM_NONE || rank >= SK::Net::kMaxPlayers || playerId >= SK::Net::kMaxPlayers) {
+        return 0;
+    }
+
+    auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline) {
+        return 1;
+    }
+
+    const uint8_t slot = playerId == 0 ? net.LocalSlot()
+                                       : (uint8_t) (playerId <= net.LocalSlot() ? playerId - 1 : playerId);
+    const uint8_t wireRank = (uint8_t) rank;
+    for (uint8_t i = 0; i < net.ItemRuleCount(); ++i) {
+        const SK::Net::ItemRule& rule = net.ItemRules()[i];
+        if (rule.itemId != itemId) {
+            continue;
+        }
+        if (rule.mode == (uint8_t) SK::Net::ItemRuleMode::Ban || rule.rankWeight[wireRank] == 0 ||
+            !SK::Net::ItemCooldownOpen(net.ItemAwardTimeMs(itemId, slot), net.CurrentItemTimeMs(),
+                                       rule.kartSeconds[slot])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+std::vector<uint8_t> RaceManager_EligibleItems(uint32_t rank, uint32_t playerId) {
+    auto& raceManager = GetWorld()->GetRaceManager();
+    RandomItemTable* table = raceManager.GetHumanItemTable();
+    if (table == nullptr) {
+        return {};
+    }
+    return table->EligibleItems(rank, ItemWeightOverrides(rank, (int32_t) playerId));
+}
+
+extern "C" uint8_t RaceManager_GetEligibleItems(uint32_t rank, uint32_t playerId, uint8_t* outItems,
+                                                 uint8_t maxCount) {
+    const auto items = RaceManager_EligibleItems(rank, playerId);
+    if (outItems == nullptr || maxCount == 0) {
+        return (uint8_t) items.size();
+    }
+    size_t count = items.size();
+    if (count > maxCount) {
+        count = maxCount;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        outItems[i] = items[i];
+    }
+    return (uint8_t) count;
 }
 
 extern "C" int16_t RaceManager_GetRandomHumanItem(uint32_t rank) {
@@ -213,7 +331,14 @@ extern "C" int16_t RaceManager_GetRandomHumanItem(uint32_t rank) {
         return ITEM_NONE;
     }
 
-    return table->Roll(rank);
+    // The playerId-only compatibility API is used by Boo reward selection.
+    // Offline behavior remains the ordinary table roll; multiplayer uses the
+    // host rules and the host's local slot.
+    const auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline) {
+        return table->Roll(rank);
+    }
+    return RollItemForPlayer(table, rank, 0);
 }
 
 extern "C" int16_t RaceManager_GetRandomHumanItemForPlayer(uint32_t rank, uint32_t playerId) {
@@ -223,41 +348,12 @@ extern "C" int16_t RaceManager_GetRandomHumanItemForPlayer(uint32_t rank, uint32
         return ITEM_NONE;
     }
 
-    const int16_t rolled = table->Roll(rank);
-    auto& net = SK::Net::NetSession::Instance();
-    if (net.GetRole() == SK::Net::Role::Offline || rolled == ITEM_NONE || playerId >= SK::Net::kMaxPlayers) {
-        return rolled;
-    }
-
-    const uint8_t slot = playerId == 0 ? net.LocalSlot()
-                                       : (uint8_t) (playerId <= net.LocalSlot() ? playerId - 1 : playerId);
-    const uint8_t wireRank = rank < SK::Net::kMaxPlayers ? (uint8_t) rank : SK::Net::kNoRank;
-    const SK::Net::ItemRule* rule = nullptr;
-    for (uint8_t i = net.ItemRuleCount(); i > 0; i--) {
-        if (net.ItemRules()[i - 1].itemId == (uint8_t) rolled) {
-            rule = &net.ItemRules()[i - 1];
-            break;
-        }
-    }
-    if (rule != nullptr) {
-        if (!SK::Net::ItemRuleApplies(*rule, wireRank, random_int(100))) {
-            return ITEM_NONE;
-        }
-        if (rule->mode == (uint8_t) SK::Net::ItemRuleMode::Ban) {
-            return ITEM_NONE;
-        }
-        if (!SK::Net::ItemCooldownOpen(net.ItemAwardTimeMs((uint8_t) rolled), net.CurrentItemTimeMs(),
-                                       rule->globalSeconds) ||
-            !SK::Net::ItemCooldownOpen(net.ItemAwardTimeMs((uint8_t) rolled, slot), net.CurrentItemTimeMs(),
-                                       rule->kartSeconds[0])) {
-            return ITEM_NONE;
-        }
-    }
-    net.BroadcastItemAward((uint8_t) rolled, slot, wireRank);
-    return rolled;
+    // Forced grants are validated by the item-window caller; this API also accepts
+    // CPU IDs beyond the four-entry playerHUD array.
+    return RollItemForPlayer(table, rank, (int32_t) playerId);
 }
 
-extern "C" int16_t RaceManager_GetRandomCPUItem(uint32_t rank) {
+extern "C" int16_t RaceManager_GetRandomCPUItem(uint32_t rank, int32_t playerId) {
     auto& raceManager = GetWorld()->GetRaceManager();
     auto* table = raceManager.GetCPUItemTable();
     if (nullptr == table) {
@@ -265,5 +361,11 @@ extern "C" int16_t RaceManager_GetRandomCPUItem(uint32_t rank) {
         return ITEM_NONE;
     }
 
-    return table->Roll(rank);
+    // CPU item selection must obey the same host rules as human item boxes.
+    // Offline retains the ordinary table roll.
+    const auto& net = SK::Net::NetSession::Instance();
+    if (net.GetRole() == SK::Net::Role::Offline) {
+        return table->Roll(rank);
+    }
+    return RollItemForPlayer(table, rank, playerId);
 }

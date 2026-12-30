@@ -77,6 +77,9 @@ static void TestRoundTrips() {
 
     StatePayload s{ 3, 2, 7, 0b101, 0x2A, 0x60, -12345, 18000, -7, ToFix16(-314.15f), ToFix16(25.5f),
                     ToFix16(9999.99f), ToFix16(-1234.5f), 0x1234, 0x03, 0x09, 4, -7000, -900, 2, 0x64, 4096 };
+    s.completedLaps = 2;
+    s.lapTimeCs[0] = 3000;
+    s.lapTimeCs[1] = 6600;
     auto sb = Pack(PacketType::State, s);
     StatePayload s2{};
     assert(ParseHeader(sb.data(), sb.size(), fh));
@@ -113,6 +116,16 @@ static void TestRoundTrips() {
     // v24 engine-sound input: the audio engine reads unk_098 as an f32 scale
     // (0..~4100 on a 150cc kart), so the wire holds the rounded value as u16.
     assert(s2.enginePitch == 4096);
+    // v41: owner-reported completed laps and all live timestamps survive the round trip.
+    assert(s2.completedLaps == 2);
+    assert(s2.lapTimeCs[0] == 3000 && s2.lapTimeCs[1] == 6600 && s2.lapTimeCs[2] == 0);
+    assert(kProtocolVersion >= 41);
+    // The owner's example: +6 after one 30/36-second lap pair, +12 after two.
+    assert(GpRelativeGapCs(3600, 3000) == 600);
+    assert(GpRelativeGapCs(7200, 6000) == 1200);
+    assert(GpRelativeGapCs(6000, 6000) == 0);
+    assert(GpRelativeGapCs(0, 3000) == 0);
+    assert(GpRelativeGapCs(3600, 0) == 0);
 
     LobbyPayload l{};
     l.numSlots = kMaxPlayers;

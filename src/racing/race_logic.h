@@ -85,6 +85,10 @@ int NetCeremonyLoopPinned(void);
 // Non-zero when the local machine simulates this player (its own human, or an
 // AI kart while hosting) and therefore owns its item events (NetPuppet.cpp).
 int NetLocalDrivesPlayer(s32 playerId);
+// Record an actual completed-lap timestamp for the live overlay. Puppets do not
+// record their own copies; the kart owner's State packet supplies the value.
+void NetRecordLapCompletion(s32 playerId, s32 lap, f32 completionSeconds);
+void NetRecordLapRegression(s32 playerId, s32 lap);
 // Non-zero while playerId is a network puppet (position streamed from another
 // machine): local item entities must not damage it, because the hit resolves
 // organically on the machine that owns the kart (NetPuppet.cpp).

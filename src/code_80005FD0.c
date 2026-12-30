@@ -1527,11 +1527,19 @@ void update_player_path_completion(s32 playerId, Player* player) {
                 cpu_ItemStrategy[playerId].numItemUse = 0;
                 if ((D_8016348C == 0) && !(player->type & PLAYER_CINEMATIC_MODE)) {
                     gTimePlayerLastTouchedFinishLine[playerId] = func_80009258(playerId, previousPlayerZ, playerZ);
+                    if (NetplaySessionActive() && gLapCountByPlayerId[playerId] > 0 &&
+                        gLapCountByPlayerId[playerId] <= 3) {
+                        NetRecordLapCompletion(playerId, gLapCountByPlayerId[playerId],
+                                               gTimePlayerLastTouchedFinishLine[playerId]);
+                    }
                 }
             }
         }
         if ((var_t0 != 0) && (previousPlayerZ <= gPathStartZ) && (gPathStartZ < playerZ)) {
             gLapCountByPlayerId[playerId]--;
+            if (NetplaySessionActive()) {
+                NetRecordLapRegression(playerId, gLapCountByPlayerId[playerId]);
+            }
             update_player_completion(playerId);
         }
     }
@@ -7163,13 +7171,13 @@ void cpu_use_item_strategy(s32 playerId) {
                 (CVarGetInteger("gHarderCPU", 0) == true) && !NetplaySessionActive()) {
 
                 cpu_decisions_branch_item(playerId, &cpuStrategy->branch,
-                                          RaceManager_GetRandomCPUItem(gGPCurrentRaceRankByPlayerId[playerId]));
+                                          RaceManager_GetRandomCPUItem(gGPCurrentRaceRankByPlayerId[playerId], playerId));
                 // Stock CPU Items
             } else if ((((playerId * 20) + 100) < gNumPathPointsTraversed[playerId]) && (cpuStrategy->timer >= 0x259) &&
                        (cpuStrategy->numItemUse < 3) && (gLapCountByPlayerId[playerId] < 3)) {
                 cpu_decisions_branch_item(
                     playerId, &cpuStrategy->branch,
-                    RaceManager_GetRandomCPUItem(gGPCurrentRaceRankByPlayerId[playerId]));
+                    RaceManager_GetRandomCPUItem(gGPCurrentRaceRankByPlayerId[playerId], playerId));
             } else {
                 func_8001ABE0(playerId, cpuStrategy);
             }

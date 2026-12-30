@@ -437,14 +437,16 @@ void DrawItemRuleControls(NetSession& net) {
     for (size_t i = 0; i < rules.size(); i++) {
         ImGui::PushID((int) i);
         const bool selected = selectedRule == (int) i;
-        if (ImGui::Selectable((ItemName(rules[i].itemId) + (rules[i].mode == (uint8_t) SK::Net::ItemRuleMode::Ban
-                                                                     ? " [Ban]"
-                                                                     : " [Limit]")).c_str(),
-                              selected)) {
+        const std::string label = ItemName(rules[i].itemId) +
+                                  (rules[i].mode == (uint8_t) SK::Net::ItemRuleMode::Ban ? " [Ban]" : " [Limit]");
+        const float deleteWidth = ImGui::CalcTextSize("X").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float ruleWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - deleteWidth -
+                                                   ImGui::GetStyle().ItemSpacing.x);
+        if (ImGui::Selectable(label.c_str(), selected, 0, ImVec2(ruleWidth, 0.0f))) {
             selectedRule = (int) i;
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("X")) {
+        if (ImGui::SmallButton("X##ItemRule")) {
             rules.erase(rules.begin() + i);
             selectedRule = -1;
             changed = true;
@@ -471,11 +473,6 @@ void DrawItemRuleControls(NetSession& net) {
         if (rule.mode == (uint8_t) SK::Net::ItemRuleMode::Ban) {
             ImGui::TextDisabled("This item is banned for every rank and kart.");
         } else {
-            int seconds = rule.globalSeconds;
-            if (DrawCompactSlider("Global cooldown", &seconds, 0, 300, "%d s")) {
-                rule.globalSeconds = (uint16_t) seconds;
-                changed = true;
-            }
             ImGui::TextUnformatted("Drop chance by rank (0% = never; >0% = possible; default shown)");
             for (uint8_t rank = 0; rank < SK::Net::kMaxPlayers; rank++) {
                 int weight = rule.rankWeight[rank];
@@ -484,20 +481,6 @@ void DrawItemRuleControls(NetSession& net) {
                                        std::to_string(defaultWeight) + "%)").c_str(),
                                       &weight, 0, 100, "%d%%")) {
                     rule.rankWeight[rank] = (uint8_t) weight;
-                    changed = true;
-                }
-            }
-            if (ItemName(rule.itemId) == "Thunderbolt") {
-                ImGui::TextUnformatted("Default balance: ranks 2-4 set to 0%, ranks 6-8 raised.");
-                if (ImGui::SmallButton("Apply thunderbolt balance")) {
-                    rule.rankWeight[0] = 100;
-                    rule.rankWeight[1] = 0;
-                    rule.rankWeight[2] = 0;
-                    rule.rankWeight[3] = 0;
-                    rule.rankWeight[4] = 0;
-                    rule.rankWeight[5] = 50;
-                    rule.rankWeight[6] = 75;
-                    rule.rankWeight[7] = 100;
                     changed = true;
                 }
             }
@@ -919,7 +902,7 @@ void DrawSessionWidgets(WidgetInfo& info) {
                     }
                     ImGui::EndDisabled();
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("X")) {
+                    if (ImGui::SmallButton("X##GrandPrixMap")) {
                         sGpTracks.erase(sGpTracks.begin() + i);
                         SaveGpTrackList(sGpTracks);
                         net.SetLobbyGpTracks(sGpTracks);
@@ -1019,16 +1002,6 @@ void DrawSessionWidgets(WidgetInfo& info) {
                 if (DrawCompactSlider("Battle timer", &battleSecs, 30, 600, "%d s")) {
                     net.SetBattleSeconds((uint16_t) battleSecs);
                     CVarSetInteger("gMultiplayer.BattleSeconds", battleSecs);
-                    CVarSave();
-                }
-                // Hide the live scoring (the points panel and the finished
-                // board in the race overlay) and hold all of it for the finale
-                // instead. Scoring itself is unaffected. Each machine keeps
-                // its own choice: it is a pure display toggle, so the two
-                // screens may differ without any desync risk.
-                bool reveal = CVarGetInteger("gMultiplayer.GpRevealPoints", 1) != 0;
-                if (ImGui::Checkbox("Reveal points during the GP", &reveal)) {
-                    CVarSetInteger("gMultiplayer.GpRevealPoints", reveal ? 1 : 0);
                     CVarSave();
                 }
                 ImGui::BeginDisabled(sGpTracks.empty());

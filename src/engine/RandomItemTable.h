@@ -1,7 +1,10 @@
 #pragma once
 
-#include <libultraship/libultraship.h>
+#include <cstdint>
+#include <string>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 /**
  * Uses weighted random picking
@@ -16,6 +19,11 @@ public:
     RandomItemTable();
     bool Add(const std::string& resourceName, uint32_t rank, uint32_t weight, float distance);
     uint8_t Roll(uint32_t rank) const;
+    // Custom rules replace an item's weight, or add it when absent. Items without
+    // an override keep their normal weight; 100% is a weight, not a guarantee.
+    uint8_t RollWithOverrides(uint32_t rank, const std::vector<std::pair<uint8_t, uint32_t>>& weightOverrides) const;
+    std::vector<uint8_t> EligibleItems(uint32_t rank,
+                                       const std::vector<std::pair<uint8_t, uint32_t>>& weightOverrides) const;
     uint32_t DropPercent(uint8_t itemId, uint32_t rank) const;
     void Blacklist(const std::string& resourceName);
     bool IsBlacklisted(uint32_t id) const;
@@ -31,4 +39,8 @@ protected:
     // Rank         index        item_id,   chance
     std::vector<std::vector<ItemEntry>> mTable;
     std::unordered_set<uint32_t> mBlacklist;
+
+private:
+    std::vector<ItemEntry> FilteredItems(uint32_t rank,
+                                         const std::vector<std::pair<uint8_t, uint32_t>>& weightOverrides) const;
 };

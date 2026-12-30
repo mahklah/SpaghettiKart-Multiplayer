@@ -299,6 +299,7 @@ extern "C" int NetLocalDrivesPlayer(s32 playerId) {
 // Called by use_thunder_item (actors_extended.c): tell the other machines to
 // strike their own karts. No actor and no position involved. Offline races
 // no-op inside BroadcastItemEvent (session not Racing).
+static std::string BattleSlotDisplayName(SK::Net::NetSession& net, uint8_t slot);
 extern "C" void NetBroadcastThunder(s32 playerId) {
     auto& net = SK::Net::NetSession::Instance();
     if (net.GetRole() == SK::Net::Role::Offline || !NetLocalDrivesPlayer(playerId)) {
@@ -311,6 +312,8 @@ extern "C" void NetBroadcastThunder(s32 playerId) {
     ev.itemId = (uint8_t) SK::Net::NetItem::Thunderbolt;
     ev.targetSlot = SK::Net::kNoSlot;
     net.BroadcastItemEvent(ev);
+    SK::Net::NetFeed::Instance().Announce(BattleSlotDisplayName(net, ev.slot) +
+                                         " hit everyone with Thunderbolt");
 }
 
 // destroy_destructable_actor hook: forwards to the puppet layer, which decides
@@ -802,6 +805,13 @@ AText* LiveTag(AText* tag) {
 
 StatePayload SnapshotKart(Player* pl) {
     StatePayload p{};
+    const s32 snapshotPid = pl - gPlayers;
+    if (snapshotPid >= 0 && snapshotPid < kMaxPlayers) {
+        p.completedLaps = (uint32_t) NetPuppet::Instance().LiveCompletedLaps(snapshotPid);
+        for (int lap = 0; lap < 3; lap++) {
+            p.lapTimeCs[lap] = NetPuppet::Instance().LiveLapCompletionCs(snapshotPid, lap);
+        }
+    }
     p.x = ToFix16(pl->pos[0]);
     p.y = ToFix16(pl->pos[1]);
     p.z = ToFix16(pl->pos[2]);
@@ -1098,6 +1108,73 @@ static void DropHeldActorsOf(int pid, uint8_t itemId); // defined with the Boo h
 NetPuppet& NetPuppet::Instance() {
     static NetPuppet instance;
     return instance;
+}
+
+void NetPuppet::RecordLapCompletion(int playerId, int lap, float completionSeconds) {
+    if (playerId < 0 || playerId >= kMaxPlayers || !NetLocalDrivesPlayer(playerId)) {
+        if (NetBattleDebugEnabled()) {
+            char line[160];
+            snprintf(line, sizeof(line), "lap complete ignored pid=%d lap=%d reason=not-owner", playerId, lap);
+            NetBattleLog(line);
+        }
+        return;
+    }
+    const int completed = lap < 0 ? 0 : (lap > 3 ? 3 : lap);
+    mLiveCompletedLaps[playerId] = completed;
+    for (int i = completed; i < 3; i++) {
+        mLiveLapCompletionCs[playerId][i] = 0;
+    }
+    if (completed > 0) {
+        if (completionSeconds < 0.0f) {
+            completionSeconds = 0.0f;
+        }
+        mLiveLapCompletionCs[playerId][completed - 1] = (uint32_t) (completionSeconds * 100.0f + 0.5f);
+    }
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "lap complete pid=%d lap=%d completion=%.3f stored=%u", playerId, completed,
+                 (double) completionSeconds, completed > 0 ? mLiveLapCompletionCs[playerId][completed - 1] : 0);
+        NetBattleLog(line);
+    }
+}
+
+void NetPuppet::RecordLapRegression(int playerId, int lap) {
+    if (playerId < 0 || playerId >= kMaxPlayers || !NetLocalDrivesPlayer(playerId)) {
+        return;
+    }
+    const int completed = lap < 0 ? 0 : (lap > 3 ? 3 : lap);
+    mLiveCompletedLaps[playerId] = completed;
+    for (int i = completed; i < 3; i++) {
+        mLiveLapCompletionCs[playerId][i] = 0;
+    }
+    if (NetBattleDebugEnabled()) {
+        char line[160];
+        snprintf(line, sizeof(line), "lap regression pid=%d completed=%d cleared_from=%d", playerId, completed,
+                 completed);
+        NetBattleLog(line);
+    }
+}
+
+int NetPuppet::LiveCompletedLaps(int playerId) const {
+    if (playerId < 0 || playerId >= kMaxPlayers) {
+        return 0;
+    }
+    return mLiveCompletedLaps[playerId];
+}
+
+uint32_t NetPuppet::LiveLapCompletionCs(int playerId, int lap) const {
+    if (playerId < 0 || playerId >= kMaxPlayers || lap < 0 || lap >= 3) {
+        return 0;
+    }
+    return mLiveLapCompletionCs[playerId][lap];
+}
+
+extern "C" void NetRecordLapCompletion(s32 playerId, s32 lap, f32 completionSeconds) {
+    NetPuppet::Instance().RecordLapCompletion(playerId, lap, completionSeconds);
+}
+
+extern "C" void NetRecordLapRegression(s32 playerId, s32 lap) {
+    NetPuppet::Instance().RecordLapRegression(playerId, lap);
 }
 
 int8_t NetPuppet::SlotToPlayerId(uint8_t slot, uint8_t localSlot) {
@@ -2111,6 +2188,8 @@ void NetPuppet::OnRaceStart(NetSession& net) {
     mFinishSeen = 0;
     mRaceArmed = false;
     memset(mLapCompletionCs, 0, sizeof(mLapCompletionCs));
+    memset(mLiveLapCompletionCs, 0, sizeof(mLiveLapCompletionCs));
+    memset(mLiveCompletedLaps, 0, sizeof(mLiveCompletedLaps));
     memset(mLastLapCount, 0, sizeof(mLastLapCount));
     // v25 net Battle: fresh field, fresh battle-end tracking.
     mBattlePartsKnown = false;
@@ -2693,6 +2772,12 @@ void NetPuppet::UpdatePuppets(NetSession& net) {
             mTargetEngine[slot] = rs.snap.enginePitch;
             mHasTarget[slot] = true;
             pl->lapCount = rs.snap.lap;
+            if (pid >= 0 && pid < kMaxPlayers) {
+                mLiveCompletedLaps[pid] = (int32_t) rs.snap.completedLaps;
+                for (int lap = 0; lap < 3; lap++) {
+                    mLiveLapCompletionCs[pid][lap] = rs.snap.lapTimeCs[lap];
+                }
+            }
             // Mirror the remote kart's item window for HUD, Boo targeting, and events.
             mSlotKnownItem[slot] = rs.snap.windowItem;
             // Puppets skip player physics, so mirror only the tumble states the
@@ -3660,7 +3745,8 @@ bool NetPuppet::ReleaseHeldReplica(const EventPayload& ev, int8_t pid) {
                 // Bunch child: mirror drop_banana_in_banana_bunch bookkeeping
                 // so the parent's chain and counter stay consistent.
                 s16 parentIndex = b->parentIndex;
-                if (parentIndex >= 0) {
+                // Remote events can arrive after the parent actor was removed.
+                if (parentIndex >= 0 && (size_t) parentIndex < CM_GetActorSize()) {
                     struct BananaBunchParent* parent = (struct BananaBunchParent*) GET_ACTOR(parentIndex);
                     if (parent->type == ACTOR_BANANA_BUNCH) {
                         parent->bananasAvailable -= 1;
@@ -3669,7 +3755,7 @@ bool NetPuppet::ReleaseHeldReplica(const EventPayload& ev, int8_t pid) {
                         }
                     }
                 }
-                if (b->elderIndex != -1) {
+                if (b->elderIndex >= 0 && (size_t) b->elderIndex < CM_GetActorSize()) {
                     ((struct BananaActor*) GET_ACTOR(b->elderIndex))->youngerIndex = -1;
                 }
             }
@@ -3713,7 +3799,8 @@ bool NetPuppet::ReleaseHeldReplica(const EventPayload& ev, int8_t pid) {
             } else {
                 add_green_shell_in_unexpired_actor_list(CM_FindActorIndex(rep));
             }
-            if (ev.targetSlot != kNoSlot && s->parentIndex >= 0) {
+            if (ev.targetSlot != kNoSlot && s->parentIndex >= 0 &&
+                (size_t) s->parentIndex < CM_GetActorSize()) {
                 TripleShellParent* parent = (TripleShellParent*) GET_ACTOR(s->parentIndex);
                 if (parent->type == ACTOR_TRIPLE_GREEN_SHELL || parent->type == ACTOR_TRIPLE_RED_SHELL) {
                     if (ev.targetSlot < 3) {
@@ -3832,6 +3919,11 @@ void NetPuppet::ClearLocalItem(int pid, uint8_t itemId) {
     if (pid < 0 || pid >= NUM_PLAYERS) {
         return;
     }
+    if (NetBattleDebugEnabled()) {
+        char line[192];
+        snprintf(line, sizeof(line), "item clear network pid=%d item=%d", pid, (int) itemId);
+        NetBattleLog(line);
+    }
     const s32 window = gItemWindowObjectByPlayerId[pid];
     if (window >= 0) {
         ItemWindowObjects* win = (ItemWindowObjects*) &gObjectList[window];
@@ -3941,6 +4033,12 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
     while (net.ConsumeItemEvent(item)) {
         const EventPayload& ev = item.ev;
         const int8_t pid = PlayerIdForSlot(ev.slot, net.LocalSlot());
+        if (NetBattleDebugEnabled()) {
+            char line[192];
+            snprintf(line, sizeof(line), "item event type=%u slot=%d pid=%d item=%d target=%d",
+                     (unsigned) ev.type, (int) ev.slot, (int) pid, (int) ev.itemId, (int) ev.targetSlot);
+            NetBattleLog(line);
+        }
         if (ev.type == (uint8_t) ItemEvent::BattleHit) {
             // v26 hit feed. The relayed echo of our own emit carries our localSlot
             // in `extra`; skip it so one hit counts/shows once. The relay already
@@ -4080,6 +4178,8 @@ void NetPuppet::ApplyRemoteItems(NetSession& net) {
             continue; // unknown event kind
         }
         if (ev.itemId == (uint8_t) NetItem::Thunderbolt) {
+            SK::Net::NetFeed::Instance().Announce(BattleSlotDisplayName(net, ev.slot) +
+                                                 " hit everyone with Thunderbolt");
             func_8009E5BC();
             for (s32 i = 0; i < NUM_PLAYERS; i++) {
                 if (i != pid) {
